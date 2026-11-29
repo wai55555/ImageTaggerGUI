@@ -81,7 +81,7 @@ def _base_dir(base_dir: Path | None) -> Path:
         return Path(base_dir)
     # constants を import すると frozen 判定込みの BASE_DIR が得られる。循環 import を
     # 避けるため関数内 import。
-    from constants import BASE_DIR
+    from constants import WRITABLE_BASE_DIR as BASE_DIR
 
     return BASE_DIR
 
@@ -386,6 +386,12 @@ def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> None:
             if dst.is_file() and dst.stat().st_size == src.stat().st_size:
                 continue
             capi.mkdir(parents=True, exist_ok=True)
+            # REQ-9.5 / U-10: 上書き前に既存ファイル（多くは pip 管理下の DLL）を
+            # `.bak` へ退避する。復元は uninstall／修復導線で、かつ「現在の dst が
+            # 我々のコピーと一致するときだけ」行う（他者が上書きしていたら触らない）。
+            backup = dst.with_name(dst.name + ".bak")
+            if dst.is_file() and not backup.exists():
+                shutil.copy2(dst, backup)
             tmp = dst.with_name(dst.name + ".part")
             shutil.copy2(src, tmp)
             os.replace(tmp, dst)

@@ -11,7 +11,7 @@ from datetime import datetime
 import hashlib
 import configparser
 
-from constants import BASE_DIR
+from constants import WRITABLE_BASE_DIR as BASE_DIR
 
 LOG_FILE_PATH = BASE_DIR / "debug_log.txt"
 # 未捕捉例外は debug_log.txt とは別の error_log.txt に書く。write_debug_log() は

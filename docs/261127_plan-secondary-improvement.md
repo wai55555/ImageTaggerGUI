@@ -1076,6 +1076,31 @@ DL 経路の入力検証を GPU 経路と同水準に揃える。方針は §1.2
 
 ---
 
+**Phase 9 実装記録（2026-11-29）**
+
+- REQ-9.1／9.2（U-7 の決定どおり）: `.github/workflows/ci.yml` を追加。Windows
+  ランナーで `ruff check .`／`pyright`／`python -m pytest -q` を実行し、
+  **フルビルド（PyInstaller）は行わない**。リリースビルドの前提チェックは
+  `tests/test_phase9_release_prereqs.py` が pytest として担う
+  （`gpu_components.json` のスキーマ・URL/sha256・name 一意性、spec が要求する
+  データの存在、CI 定義そのものの検査）。
+- REQ-9.3: 配布物の整合は上記テストの「必須データの存在」で固定。
+- REQ-9.4（U-5 の決定）: `constants.WRITABLE_BASE_DIR` を追加。起動時に exe 隣へ
+  書き込み probe を行い、不可なら `%LOCALAPPDATA%\ImageTaggerGUI`（POSIX は
+  `XDG_DATA_HOME` か `~/.local/share`）へ**設定・ログ・VLM JSON・`gpu_runtime/` を
+  リダイレクト**する。`models/` はリダイレクトしない（容量と再 DL のため）。
+  移行は行わない。どちらを使っているかは起動ログ（debug）と GUI ログ
+  （`MainWindow.Info_Storage_Redirected`、9 言語）で示す。
+- REQ-9.5（U-10 の決定）: `_mirror_capi_files` は `os.replace` の前に既存 DLL を
+  `.bak` へ退避する。`uninstall()` は「現在の dst が我々のコピー（gpu_runtime/ 側）と
+  一致するときだけ」削除し、`.bak` があれば戻す。他者が上書きしていたら触らずログに残す。
+  R10-2（staging の名前衝突）は計画段階で重複 name を拒否する検査を追加。
+  R10-3（uninstall の例外範囲）と R10-5（進捗前提）は現行実装を確認し、変更不要と判断。
+- REQ-9.6（設計文書）: 実装記録は本書の各 Phase 末尾と `docs/261129_*.md`（Phase 2/3 の
+  棚卸し・意味論）に集約し、計測条件（付録 C.3）と Phase 8A の実測（Phase 8A 節）を
+  repo 内に残した。README には手動配置モデルの節を追加（R16-4）。
+- §9.1: `pytest` **1147 passed / 3 skipped**、`ruff` 419、`pyright` 80。
+
 ### Phase 10 — 最終検証と台帳クローズ
 
 **目的**: 全 Phase の成果を通しで検証し、台帳を閉じて二次改修の完了を確定させる。

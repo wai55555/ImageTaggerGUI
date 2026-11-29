@@ -41,6 +41,7 @@ def get_resource_dir() -> Path:
     return _project_root_for_source()
 
 # --- Path Constants ---
+APP_DIR_NAME = "ImageTaggerGUI"
 BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else _project_root_for_source()
 
 # RESOURCE_DIR is where bundled, non-user-editable resources are located.
@@ -54,9 +55,48 @@ LANG_DIR = BASE_DIR / "lang"
 # to LANG_DIR on startup; this stays as the fallback if that copy could not be made.
 LANG_RESOURCE_DIR = RESOURCE_DIR / "lang"
 
-# User-facing paths are relative to BASE_DIR
-CONFIG_PATH = BASE_DIR / "config.ini"
-LOG_FILE_PATH = BASE_DIR / "debug_log.txt"
+# --- 書き込み可能なユーザーデータ置き場（REQ-9.4 / U-5） -------------------------
+#
+# 既定は exe 隣（zip 配布）。exe 隣が書き込み不可（Program Files 配下など）の
+# ときだけ、設定・ログ・VLM JSON・gpu_runtime/ をユーザー領域へ回す。
+# models/ は容量が大きく再 DL も高価なので回さない（DL 時に明示エラーにする）。
+
+
+def _user_data_dir() -> Path:
+    """OS ごとのユーザー領域（移行はしない。新規作成のみ）。"""
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / APP_DIR_NAME
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / APP_DIR_NAME
+    return Path.home() / ".local" / "share" / APP_DIR_NAME
+
+
+def _is_writable(directory: Path) -> bool:
+    probe = directory / f".write_probe_{os.getpid()}"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            if probe.exists():
+                probe.unlink()
+        except OSError:
+            pass
+
+
+WRITABLE_BASE_DIR = BASE_DIR if _is_writable(BASE_DIR) else _user_data_dir()
+# 設定・ログ・VLM JSON の置き場が exe 隣から退避されたか（起動ログ・About 用）。
+PATHS_REDIRECTED = WRITABLE_BASE_DIR != BASE_DIR
+
+# User-facing paths are relative to WRITABLE_BASE_DIR（exe 隣が書けるなら同じ場所）
+CONFIG_PATH = WRITABLE_BASE_DIR / "config.ini"
+LOG_FILE_PATH = WRITABLE_BASE_DIR / "debug_log.txt"
 
 # --- Model-related constants ---
 MODEL_SIZE_BYTES = 1271365853
@@ -81,8 +121,9 @@ def _log_seed_failure(src: Path, dest: Path, error: Exception) -> None:
         write_debug_log(
             f"bundled seed: failed to copy {src} -> {dest}: {type(error).__name__}: {error}"
         )
-    except Exception:
-        pass
+    except Exception as log_error:
+        # REQ-8C.3: 握り潰さず最低限は残す（ここで再帰しないよう print は使わない）。
+        print(f"bundled seed: could not log the failure ({log_error!r})")
 
 
 def _seed_bundled_dir(resource_dir: Path, dest_root: Path) -> None:

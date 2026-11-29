@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from constants import BASE_DIR
+from constants import WRITABLE_BASE_DIR as BASE_DIR
 from utils import write_debug_log
 from vlm_connections import VlmConnection, default_builtin_connections, normalize_model_id
 from vlm_models import (

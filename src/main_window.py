@@ -387,6 +387,16 @@ class MainWindow(QMainWindow):
         self._tag_button_min_width = 100
         self._tag_button_min_height = 25
 
+    def _report_storage_location(self) -> None:
+        """REQ-9.4 / U-5: 設定・ログの保存先が exe 隣か退避先かを 1 行で知らせる。"""
+        write_debug_log(
+            f"storage base: {constants.WRITABLE_BASE_DIR} "
+            f"(redirected={constants.PATHS_REDIRECTED}, exe-adjacent={constants.BASE_DIR})")
+        if constants.PATHS_REDIRECTED:
+            self.update_log(self.locale_manager.get_string(
+                "MainWindow", "Info_Storage_Redirected",
+                path=str(constants.WRITABLE_BASE_DIR)), "orange")
+
     def _report_vlm_config_problems(self) -> None:
         """REQ-4.2: 壊れた VLM JSON を「黙って空」にしない（起動時の GUI ログ）。"""
         problems = vlm_config.load_problems()
@@ -399,6 +409,7 @@ class MainWindow(QMainWindow):
 
     def initial_load(self):
         """Performs the initial loading of images and tags after the main window is shown."""
+        self._report_storage_location()
         self._report_vlm_config_problems()
         self.tag_translation_map = self._load_shared_tag_translation_map()
         # REQ-8D.1 / R16-1: config 由来の存在しないフォルダを作り直さない。
