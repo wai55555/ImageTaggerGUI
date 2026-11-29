@@ -8,13 +8,22 @@
 from __future__ import annotations
 
 import copy
-
 from typing import Callable
 
 from PySide6.QtCore import QThread, Slot
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 import vlm_config
@@ -22,7 +31,9 @@ import vlm_models
 import vlm_secrets
 from vlm_connections import default_builtin_connections
 from vlm_model_list import (
-    ModelCatalogEntry, catalog_entry_from_id, filter_vlm_catalog,
+    ModelCatalogEntry,
+    catalog_entry_from_id,
+    filter_vlm_catalog,
 )
 from vlm_worker import VlmModelListWorker
 
@@ -97,6 +108,12 @@ class ProfileEditorDialog(QDialog):
             self._rows[prov] = {"inc": inc, "mid": mid, "fetch": fetch, "status": status}
 
         box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        # REQ-8B.5 / R16-7: 入力欄の Enter で Save が走らないようにする。
+        for button in box.buttons():
+            # QAbstractButton には既定ボタンの概念が無い（QPushButton だけ）。
+            if isinstance(button, QPushButton):
+                button.setAutoDefault(False)
+                button.setDefault(False)
         box.accepted.connect(self._on_save)
         box.rejected.connect(self.reject)
         root.addWidget(box)

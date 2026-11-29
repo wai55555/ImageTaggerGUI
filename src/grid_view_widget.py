@@ -191,6 +191,9 @@ class ImageEditCellWidget(QWidget):
         # 同じ画像の場合はタグページを保持、異なる画像の場合のみリセット
         if prev_path != image_path:
             self._current_tag_page = 0
+            # REQ-8B.4 / R12-8: 未確定のタグ入力を持ち越さない（キャプション欄の
+            # 既存の扱いと揃える）。同じ画像の再描画では消さない。
+            self.add_tag_line.clear()
         self._update_tag_display()
     
     def _get_translation_index(self, language: str) -> int:
@@ -701,7 +704,25 @@ class GridViewWidget(QWidget):
                 tags_lower_cache=self._tag_cache_lower,
             )
 
+    def _clamp_current_page(self) -> None:
+        """現在ページを必ず範囲内へ収める（REQ-8B.2 / R2-11）。"""
+        total_pages = max(1, (len(self._filtered_image_paths) + 8) // 9)
+        self._current_page = max(0, min(self._current_page, total_pages - 1))
+
+    def _invalidate_viewer_dialog(self) -> None:
+        """一覧の差し替えで拡大表示を無効化する（REQ-8B.2 / R14-2）。"""
+        dialog = self._image_viewer_dialog
+        self._image_viewer_dialog = None
+        self._current_dialog_image_index = -1
+        if dialog is not None:
+            try:
+                dialog.close()
+            except RuntimeError:
+                pass
+            dialog.deleteLater()
+
     def _display_page(self):
+        self._clamp_current_page()
         start_index = self._current_page * 9
         page_paths = self._filtered_image_paths[start_index : start_index + 9]
 
@@ -747,15 +768,22 @@ class GridViewWidget(QWidget):
         """
         return self._filtered_image_paths or self._image_paths
 
-    def _load_image_into_dialog(self, index: int):
+    def _load_image_into_dialog(self, index: int) -> bool:
+        """指定位置の画像をダイアログへ読み込む。成功したときだけ True。
+
+        REQ-8B.2 / R4-10: 読み込みに失敗したら False を返し、呼び出し側は
+        `_current_dialog_image_index` を進めない（失敗画像を飛ばして次へ進むと、
+        表示中の画像とインデックスがずれる）。
+        """
         paths = self._dialog_image_paths()
         if not (0 <= index < len(paths)) or not self._image_viewer_dialog:
-            return
+            return False
 
         path = paths[index]
         pixmap = QPixmap(str(path))
         if pixmap.isNull():
-            return
+            write_debug_log(f"grid viewer: could not load {path}; keeping the current index")
+            return False
 
         # Set initial size and position only if it's the first time showing
         if not self._image_viewer_dialog.isVisible():
@@ -772,19 +800,22 @@ class GridViewWidget(QWidget):
             self._image_viewer_dialog.move(screen_rect.center() - self._image_viewer_dialog.rect().center())
         
         self._image_viewer_dialog.setPixmap(pixmap)
+        return True
 
     # --- ADDED: Slots for handling navigation signals from the dialog ---
     @Slot()
     def _navigate_dialog_image_next(self):
-        if self._current_dialog_image_index < len(self._dialog_image_paths()) - 1:
-            self._current_dialog_image_index += 1
-            self._load_image_into_dialog(self._current_dialog_image_index)
+        paths = self._dialog_image_paths()
+        target = self._current_dialog_image_index + 1
+        # REQ-8B.2 / R4-10: 失敗したらインデックスを進めない
+        if target < len(paths) and self._load_image_into_dialog(target):
+            self._current_dialog_image_index = target
 
     @Slot()
     def _navigate_dialog_image_prev(self):
-        if self._current_dialog_image_index > 0:
-            self._current_dialog_image_index -= 1
-            self._load_image_into_dialog(self._current_dialog_image_index)
+        target = self._current_dialog_image_index - 1
+        if target >= 0 and self._load_image_into_dialog(target):
+            self._current_dialog_image_index = target
 
     # --- ADDED: Cleanup slot for when the dialog is closed ---
     @Slot()
@@ -797,7 +828,18 @@ class GridViewWidget(QWidget):
 
 
     # ... (rest of the file is unchanged) ...
+    def _editing_text(self) -> bool:
+        """グリッド内のテキスト入力にフォーカスがあるか（REQ-8B.4 / R16-8）。"""
+        focus = QApplication.focusWidget()
+        return (focus is not None
+                and isinstance(focus, (QLineEdit, QTextEdit))
+                and self.isAncestorOf(focus))
+
     def wheelEvent(self, event: QWheelEvent):
+        if self._editing_text():
+            # 編集中はページを飛ばさず、通常のスクロールに任せる。
+            super().wheelEvent(event)
+            return
         delta = event.angleDelta().y()
         if delta > 0:
             self.prev_page()
@@ -817,6 +859,9 @@ class GridViewWidget(QWidget):
         self.search_line_edit.clear()
         self._filtered_image_paths = list(image_paths)
         self._current_page = 0
+        # REQ-8B.2 / R14-2: 一覧が差し替わったら、開いている拡大表示は無効化する
+        # （前の一覧の画像を表示したまま操作を続けない）。
+        self._invalidate_viewer_dialog()
         self._display_page()
     def prev_page(self):
         if self._current_page > 0:

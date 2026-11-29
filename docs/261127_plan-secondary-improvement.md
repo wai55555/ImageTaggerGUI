@@ -931,7 +931,36 @@ DL 経路の入力検証を GPU 経路と同水準に揃える。方針は §1.2
 - REQ-8B.1（F）: 拡大ダイアログと前後ナビの正を `_filtered_image_paths` に統一した
   （`GridViewWidget._dialog_image_paths()`）。検索フィルタ中に拡大・移動しても
   別画像へずれないことを `tests/test_phase8b_grid_viewer.py` で固定した。
-- REQ-8B.2〜8B.6: 未着手（次段で実施）。
+- REQ-8B.2（R4-10／R14-2／R2-11）: ダイアログの読み込みが失敗したら
+  `_current_dialog_image_index` を進めない（`_load_image_into_dialog` が bool を返す）。
+  一覧の差し替え（`load_images`）で開いているダイアログを閉じて参照を落とす
+  （`_invalidate_viewer_dialog`）。ページ番号は `_display_page` の入口で
+  `_clamp_current_page()` により常に範囲内へ収める。
+- REQ-8B.3（R2-5／R9-5）: ドロップは「ローカルファイル URL がちょうど 1 件」だけを
+  受理する述語に統一（`MainWindow._dropped_path` / `PathLineEdit._accepted_folder`）。
+  非ローカル URL を `toLocalFile()` で空文字にした結果 `Path("")` = CWD を読み直す
+  経路が消えた。`PathLineEdit` はフォルダのみ受理（パス欄としての意味を変えない）。
+- REQ-8B.4（R12-8／R16-8）: セルが別画像へ再利用されるとき `add_tag_line` を消す
+  （半入力の持ち越し防止）。グリッド内のテキスト編集中はホイールでページを飛ばさない。
+- REQ-8B.5: 下表のとおり各件の現行／変更後／理由を明記した。
+- REQ-8B.6（R25-2／R2-6／R4-11／R4-12）: ASK 確認は入力フォルダからの相対パスを表示。
+  R2-6 の cp1252 化けデッドコードは既に存在しないことをテストで固定（grep 検査）。
+  R4-12 は無選択時の Up で先頭行を選ぶよう対称化。R4-11 は実装の意味
+  （リサイズでフィットへ戻す）を docstring に明記して一致させた。
+- テスト: `tests/test_phase8b_interactions.py`（15 件）。
+- §9.1: `pytest` **1128 passed / 3 skipped**、`ruff` 420、`pyright` 80。
+
+**REQ-8B.5 の挙動変更（現行／変更後／理由）**
+
+| ID | 現行 | 変更後 | 理由 |
+|---|---|---|---|
+| R16-5 | 画像表示の更新は `itemClicked` 経由のみ | `currentItemChanged` でも追随（同一画像は二重読みしない） | キーボードやプログラム的な選択で「表示中」と「現在」が乖離する |
+| R16-6 | アプリレベルの Undo/Redo ショートカットが無い | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` を追加 | 一貫した操作。処理中と部分成功の扱いは Phase 3 の意味論（`_perform_undo/redo`）に従う |
+| R16-7 | 入力欄の Enter で Save が走る | Save/Cancel を非既定（`setAutoDefault(False)`）に | 入力確定と保存の混同を避ける |
+| R16-9 | どこでホイールを回しても画像が切り替わる | スライダー・コンボ・入力欄・リスト上では切り替えない | 設定操作中の意図しない画像切替を防ぐ |
+| R16-10 | `Ctrl+↑↓` の長押しで 1 回しか動かない | オートリピートでも 1 回ずつ移動 | 期待どおりの連続移動 |
+| R9-4 | 未処理キーも `accept()` する | 処理したキーだけ `accept()` | 親への委譲結果を尊重する |
+| R4-12 | 無選択時の Up はイベントを飲むだけ | 先頭行を選ぶ（Down と対称） | 同じ操作で挙動が食い違わない |
 
 
 **対象**: F、R2-5、R2-6、R2-11、R4-10、R4-11、R4-12、R9-4、R9-5、R12-8、R14-2、R16-5、R16-6、R16-7、R16-8、R16-9、R16-10、R25-2

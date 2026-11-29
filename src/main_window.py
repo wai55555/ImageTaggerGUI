@@ -24,12 +24,15 @@ from PySide6.QtGui import (
     QDropEvent,
     QImage,
     QKeyEvent,
+    QKeySequence,
     QPalette,
     QPixmap,
     QResizeEvent,
+    QShortcut,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -39,6 +42,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
@@ -149,6 +153,7 @@ def _os_language_raw() -> str:
 # 更新チェックのリリースページを開くのに使う（実装は startup_prompts）。
 # 既存テストが main_window.webbrowser.open を差し替えるため、ここでも束縛する。
 import webbrowser  # noqa: F401
+
 import worker_host
 
 
@@ -240,6 +245,14 @@ class MainWindow(QMainWindow):
         self.ui = Ui_MainWindow()
         self.ui.setup_ui(self)
         
+        # REQ-8B.5 / R16-6: アプリレベルの Undo/Redo ショートカット。Phase 3 の
+        # 意味論（3 値・処理中は不可）は _perform_undo/_perform_redo 側が持つ。
+        for sequence, handler in (
+                (QKeySequence.StandardKey.Undo, self._perform_undo),
+                (QKeySequence.StandardKey.Redo, self._perform_redo),
+                (QKeySequence("Ctrl+Shift+Z"), self._perform_redo)):
+            QShortcut(QKeySequence(sequence), self).activated.connect(handler)
+
         self.language_combo.currentIndexChanged.connect(self.toggle_tag_language)
         self.model_combo.currentIndexChanged.connect(self._on_model_combo_changed)
         self.task_combo.currentIndexChanged.connect(self._on_task_combo_changed)
@@ -298,6 +311,8 @@ class MainWindow(QMainWindow):
         self._current_image_tags: list[str] = []
         self._current_image_tag_page: int = 0
         self._original_image_pixmap: QPixmap | None = None
+        # REQ-8B.5 / R16-5: 表示中の画像パス（同じ画像の二重読み込みを避ける）。
+        self._displayed_image_path: Path | None = None
         self.tag_buttons: list[QPushButton] = []
         self.tag_buttons_for_image: list[QPushButton] = []
 
@@ -688,6 +703,7 @@ class MainWindow(QMainWindow):
             
             pixmap = QPixmap.fromImage(image)
             self._original_image_pixmap = pixmap
+            self._displayed_image_path = image_path
             
             scaled_pixmap = pixmap.scaled(
                 self.image_label.size(),
@@ -968,6 +984,7 @@ class MainWindow(QMainWindow):
         self.image_label.clear()
         self.image_label.setText(self.locale_manager.get_string("MainWindow", "Image_Not_Selected"))
         self._original_image_pixmap = None
+        self._displayed_image_path = None
         self._current_image_tags = []
         self._current_image_tag_page = 0
         self._display_image_tag_page()
@@ -1191,9 +1208,9 @@ class MainWindow(QMainWindow):
             if watched in (self.add_single_tag_line, self.add_tag_line, self.add_tag_line_append):
                 if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                     if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
-                        if not event.isAutoRepeat():
-                            delta = -1 if event.key() == Qt.Key.Key_Up else 1
-                            self.navigate_image_list(delta)
+                        # REQ-8B.5 / R16-10: オートリピートも 1 回ずつ移動させる。
+                        delta = -1 if event.key() == Qt.Key.Key_Up else 1
+                        self.navigate_image_list(delta)
                         return True # Event handled, stop further processing
         
         # Handle right-click on tag buttons
@@ -1233,10 +1250,31 @@ class MainWindow(QMainWindow):
 
 
 
+    # ホイールを自分で消費する（＝画像ナビに使わせない）ウィジェット。
+    # REQ-8B.5 / R16-9: スライダーやフォーカス中のコンボ・入力欄の上で回したときに
+    # 画像が切り替わらないようにする。
+    _WHEEL_CONSUMING_TYPES = (
+        QSlider, QComboBox, QAbstractSpinBox, QTextEdit, QLineEdit, QListWidget,
+    )
+
+    def _wheel_target_consumes(self, event: QWheelEvent) -> bool:
+        widget = self.childAt(event.position().toPoint())
+        while widget is not None and widget is not self:
+            if isinstance(widget, self._WHEEL_CONSUMING_TYPES):
+                return True
+            widget = widget.parentWidget()
+        focus = QApplication.focusWidget()
+        return (focus is not None
+                and isinstance(focus, self._WHEEL_CONSUMING_TYPES)
+                and self.isAncestorOf(focus))
+
     def wheelEvent(self, event: QWheelEvent):
         write_debug_log(f"DEBUG: wheelEvent - angleDelta: {event.angleDelta().y()}")
         """Handles mouse wheel events for image navigation."""
         if self.image_list.geometry().contains(event.position().toPoint()):
+             super().wheelEvent(event)
+             return
+        if self._wheel_target_consumes(event):
              super().wheelEvent(event)
              return
         
@@ -1248,9 +1286,19 @@ class MainWindow(QMainWindow):
         event.accept()
     
     @Slot()
-    def select_image_item(self, item: QListWidgetItem):
-        write_debug_log(f"DEBUG: select_image_item - item: {item.text()}")
-        """Slot for when an item in the image list is clicked."""
+    def select_image_item(self, item: QListWidgetItem | None):
+        write_debug_log(f"DEBUG: select_image_item - item: {item.text() if item else None}")
+        """Slot for when the current image in the list changes.
+
+        REQ-8B.5 / R16-5: itemClicked だけでなく currentItemChanged でも呼ぶ。
+        キーボードやプログラム的な選択変更でも表示中画像が追随する。同じ画像を
+        二重に読み込まないよう、表示中のパスと一致したら何もしない。
+        """
+        if item is None:
+            return
+        image_path = Path(self.settings.paths.input_dir) / item.data(Qt.ItemDataRole.UserRole + 1)
+        if image_path == self._displayed_image_path and self._original_image_pixmap is not None:
+            return
         self._clear_highlight()
         self._load_and_fit_image(item)
 
@@ -1296,35 +1344,49 @@ class MainWindow(QMainWindow):
             self.update_log(self.locale_manager.get_string(
                 "MainWindow", "Error_Invalid_Folder_Path", folder_path=folder_path), "red")
 
+    def _dropped_path(self, event) -> tuple[str, str | None] | None:
+        """ドロップから (フォルダ, 選択するファイル名) を求める。受理できないときは None。
+
+        REQ-8B.3 / R2-5・R9-5: ローカルファイル URL がちょうど 1 件のときだけ受理し、
+        受理条件（dragEnter）と drop の処理を同じ規則にする。非ローカル URL を
+        `toLocalFile()` で空文字にしてしまうと `Path("")` が CWD を指し、現在の
+        フォルダを読み直してしまう。
+        """
+        if not event.mimeData().hasUrls():
+            return None
+        urls = event.mimeData().urls()
+        if len(urls) != 1 or not urls[0].isLocalFile():
+            return None
+        raw = urls[0].toLocalFile()
+        if not raw:
+            return None
+        path = Path(raw)
+        if path.is_dir():
+            return str(path), None
+        if path.suffix.lower() in constants.IMAGE_EXTENSIONS:
+            return str(path.parent), path.name
+        if path.suffix.lower() == '.txt':
+            for ext in constants.IMAGE_EXTENSIONS:
+                if path.with_suffix(ext).is_file():
+                    return str(path.parent), path.with_suffix(ext).name
+            return str(path.parent), None
+        return None
+
     def dragEnterEvent(self, event: QDragEnterEvent):
         write_debug_log(f"DEBUG: dragEnterEvent - hasUrls: {event.mimeData().hasUrls()}")
         """Handles drag enter events to accept valid file types."""
-        if event.mimeData().hasUrls():
-            path = Path(event.mimeData().urls()[0].toLocalFile())
-            if path.is_dir() or path.suffix.lower() in constants.IMAGE_EXTENSIONS + ['.txt']:
-                event.acceptProposedAction()
+        if self._dropped_path(event) is not None:
+            event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent):
         write_debug_log(f"DEBUG: dropEvent - hasUrls: {event.mimeData().hasUrls()}")
         """Handles drop events to load folders or files."""
-        path = Path(event.mimeData().urls()[0].toLocalFile())
-        folder_path, file_to_select = None, None
-
-        if path.is_dir():
-            folder_path = str(path)
-        elif path.suffix.lower() in constants.IMAGE_EXTENSIONS:
-            folder_path, file_to_select = str(path.parent), path.name
-        elif path.suffix.lower() == '.txt':
-            folder_path = str(path.parent)
-            for ext in constants.IMAGE_EXTENSIONS:
-                img_path = path.with_suffix(ext)
-                if img_path.is_file():
-                    file_to_select = img_path.name
-                    break
-        
-        if folder_path:
-            self._handle_folder_drop(folder_path, file_to_select)
-            event.acceptProposedAction()
+        accepted = self._dropped_path(event)
+        if accepted is None:
+            return
+        folder_path, file_to_select = accepted
+        self._handle_folder_drop(folder_path, file_to_select)
+        event.acceptProposedAction()
 
     def resizeEvent(self, event: QResizeEvent):
         write_debug_log(f"DEBUG: resizeEvent - size: {event.size().width()}x{event.size().height()}")
@@ -2138,7 +2200,13 @@ class MainWindow(QMainWindow):
 
         msg = QMessageBox(self)
         msg.setWindowTitle(self.locale_manager.get_string("MainWindow", "Overwrite_Confirmation_Title"))
-        msg.setText(self.locale_manager.get_string("MainWindow", "Overwrite_Confirmation_Message", path_name=file_path.name))
+        # REQ-8B.6 / R25-2: どのファイルか分かるよう、入力フォルダからの相対パスで示す。
+        try:
+            shown_path = str(file_path.relative_to(Path(self.settings.paths.input_dir)))
+        except ValueError:
+            shown_path = str(file_path)
+        msg.setText(self.locale_manager.get_string(
+            "MainWindow", "Overwrite_Confirmation_Message", path_name=shown_path))
         msg.setIcon(QMessageBox.Icon.Question)
 
         btn_yes = msg.addButton(self.locale_manager.get_string("MainWindow", "Overwrite"), QMessageBox.ButtonRole.YesRole)

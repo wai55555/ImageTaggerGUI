@@ -11,19 +11,34 @@ from urllib.parse import urlparse
 
 from PySide6.QtCore import QThread, Slot
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
-    QVBoxLayout, QWidget,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
 )
 
 import vlm_secrets
-from vlm_connections import (
-    RetryPolicy,
-    ConnectionKind, ConnectionLocality, VlmConnection, normalize_model_id, resolve_custom_kind,
-)
-from vlm_scrub import strip_url_userinfo
 from vlm_config import new_connection_id
+from vlm_connections import (
+    ConnectionKind,
+    ConnectionLocality,
+    RetryPolicy,
+    VlmConnection,
+    normalize_model_id,
+    resolve_custom_kind,
+)
 from vlm_model_list import ModelCatalogEntry, catalog_entry_from_id, filter_vlm_catalog
+from vlm_scrub import strip_url_userinfo
 from vlm_worker import VlmModelListWorker
 
 GetString = Callable[..., str]
@@ -149,6 +164,13 @@ class CustomConnectionDialog(QDialog):
         buttons.accepted.connect(self._on_save)
         buttons.rejected.connect(self.reject)
         self._save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
+        # REQ-8B.5 / R16-7: 入力欄の Enter で Save が走らないようにする
+        # （既定ボタン化を止め、Enter はフィールド側の確定に使う）。
+        for button in buttons.buttons():
+            # QAbstractButton には既定ボタンの概念が無い（QPushButton だけ）。
+            if isinstance(button, QPushButton):
+                button.setAutoDefault(False)
+                button.setDefault(False)
         root.addWidget(buttons)
 
         self.auth_type_combo.currentIndexChanged.connect(self._sync_auth_rows)

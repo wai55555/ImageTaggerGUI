@@ -133,11 +133,12 @@ def wait_for_thread_stop(thread, timeout: float = 5.0) -> bool:
     return not thread.isRunning()
 
 
-def QThread(*args, **kwargs):
+def new_qthread(*args, **kwargs):
     """QThread を main_window のモジュール属性から遅延解決して生成する。
 
     既存テストが `main_window.QThread` を差し替えて生成を観察しているため、
     切り出し後も同じ差し替えが効くようにする（挙動は変えない）。
+    型注釈と衝突しないよう、関数名は `QThread` にしない。
     """
     return _ui("QThread")(*args, **kwargs)
 
@@ -194,7 +195,7 @@ class WorkerHost:
         # 「失敗のみ」モード用のセッション失敗集合を渡す（他モードでは無視される）。
         failed_paths = list(self.mw._batch_failed_paths)
 
-        self.mw._tagger_thread = QThread()
+        self.mw._tagger_thread = new_qthread()
         snapshot = self.mw._settings_snapshot()
         if use_vlm:
             self.mw._tagger_worker = _ui("VlmCaptionWorker")(
@@ -293,7 +294,7 @@ class WorkerHost:
         self.mw._update_ui_for_processing(True, 'downloading')
         self.mw.update_log(self.mw.locale_manager.get_string("MainWindow", "Starting_Model_Download"), "black")
 
-        self.mw._download_thread = QThread()
+        self.mw._download_thread = new_qthread()
         self.mw._downloader_worker = _ui("DownloaderWorker")(self.mw.locale_manager.get_string, model_id=self.mw.settings.model.model_id)
         self.mw._downloader_worker.moveToThread(self.mw._download_thread)
 
@@ -325,7 +326,7 @@ class WorkerHost:
         self.mw._is_bulk_deleting = True
         self.mw.update_log(self.mw.locale_manager.get_string("MainWindow", "Starting_Bulk_Tag_Operation", mode=mode), "blue")
 
-        self.mw._bulk_tag_thread = QThread()
+        self.mw._bulk_tag_thread = new_qthread()
         worker = _ui("BulkTagWorker")(self.mw.locale_manager.get_string)
         self.mw._bulk_tag_worker = worker
         worker.moveToThread(self.mw._bulk_tag_thread)

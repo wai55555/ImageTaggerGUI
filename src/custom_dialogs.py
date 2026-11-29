@@ -354,7 +354,14 @@ class ImageViewerDialog(QDialog):
         super().mouseReleaseEvent(event)
 
     def resizeEvent(self, event: QResizeEvent):
-        # In both modes, the view needs to be updated on resize
+        """リサイズ時の再描画。
+
+        R4-11: docstring と実装が食い違っていた（ドラッグ中もリセットされる）。
+        ズーム／パンモードでは、ラベルサイズが変わると倍率とオフセットの基準が
+        変わるため、**リサイズのたびにフィットへ戻す**のが実装の意味である
+        （ドラッグ中のリサイズで位置が戻るのは意図した挙動）。ここを変えると
+        倍率の基準がずれるため、挙動はそのままとし、説明を実装に合わせる。
+        """
         if self._zoom_and_pan_enabled:
             self.reset_view()
         else:
@@ -372,7 +379,9 @@ class ImageViewerDialog(QDialog):
         elif self._zoom_and_pan_enabled and key == Qt.Key.Key_R:
             self.reset_view()
         else:
+            # REQ-8B.5 / R9-4: 処理しないキーは accept しない（親へ委譲した結果を尊重）。
             super().keyPressEvent(event)
+            return
         event.accept()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
