@@ -30,10 +30,11 @@ def _count_ruff() -> int:
     proc = subprocess.run(
         [sys.executable, "-m", "ruff", "check", ".", "--output-format=json"],
         cwd=ROOT, capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
     )
     if proc.returncode not in (0, 1):
         raise SystemExit(f"ruff failed to run: {proc.stderr.strip()}")
-    if not proc.stdout.strip():
+    if not (proc.stdout or "").strip():
         # 0 件なら ruff は "[]" を返す。空は「動かなかった」とみなす。
         raise SystemExit(f"ruff produced no output (stderr: {proc.stderr.strip()})")
     try:
@@ -46,11 +47,12 @@ def _count_pyright() -> int:
     proc = subprocess.run(
         [sys.executable, "-m", "pyright", "--outputjson"],
         cwd=ROOT, capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
     )
     if proc.returncode not in (0, 1):
         raise SystemExit(f"pyright failed to run: {proc.stderr.strip()}")
     try:
-        data = json.loads(proc.stdout)
+        data = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError as exc:
         raise SystemExit(f"could not parse pyright output: {exc}") from exc
     return int(data.get("summary", {}).get("errorCount", 0))
