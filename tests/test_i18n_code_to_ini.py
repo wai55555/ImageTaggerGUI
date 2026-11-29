@@ -26,36 +26,10 @@ LANG_DIR = ROOT / "lang"
 # コード側で翻訳を引く関数名（モジュール関数・メソッド・self._get_string 等）。
 _GET_STRING_CALLS = {"get_string", "_get_string", "_get_string_internal"}
 
-# Phase 8C（REQ-8C.1）が 9 言語すべてへ登録する既知の欠落（2026-11-28 実測）。
-# セクションごと存在しないもの:
-_KNOWN_MISSING_SECTIONS = {
-    "ConfigUtils": "R8-6: debug ログ専用セクションが全 9 言語の ini に無い",
-    "Utils": "R8-6 同類: ログ書き込み失敗の文言がどの ini にも無い",
-}
-# セクションはあるが、一部キーだけ全 9 言語に無いもの:
-_KNOWN_MISSING_KEYS = {
-    # R8-4: 全言語（英語含む）で欠けており GUI ログに生キーが出る。
-    ("MainWindow", "Reloading_Image_List"): "R8-4 同類: 起動ログの文言",
-    ("MainWindow", "Saving_UI_Settings"): "R8-4 同類: 終了時保存ログの文言",
-    ("MainWindow", "Warning_Tagging_Already_Running"): "R8-4: GUI ログに生キーが出る",
-    # R8-6 同類: core / workers のログ文言（debug_log.txt に生キーが残る）。
-    ("TaggerCore", "Config_File_NotFound"): "R8-6 同類: core の起動時ログ",
-    ("TaggerCore", "Error_Required_Libraries_NotFound"): "R8-6 同類: core の依存不足ログ",
-    ("TaggerCore", "Error_Tagger_Init_Failed_GUI"): "R8-6 同類: core の初期化失敗ログ",
-    ("TaggerCore", "Fatal_Error_Config_Load_Failed"): "R8-6 同類: core の致命的エラーログ",
-    ("TaggerCore", "Fatal_Error_Config_Load_Failed_GUI"): "R8-6 同類: core の致命的エラーログ",
-    ("TaggerCore", "Info_Required_Libraries_Missing"): "R8-6 同類: core の依存不足ログ",
-    ("TaggerCore", "Info_Tagging_Core_Main_Start"): "R8-6 同類: core の開始ログ",
-    ("TaggerCore", "Tagging_Process_Complete"): "R8-6 同類: core の完了ログ",
-    ("TaggerCore", "Total_Image_Files_Found"): "R8-6 同類: core の件数ログ",
-    ("TaggerCore", "Total_Processing_Time"): "R8-6 同類: core の所要時間ログ",
-    ("TaggerCore", "Warning_No_Image_Files_Found_GUI"): "R8-6 同類: core の警告ログ",
-    ("TaggerCore", "Warning_No_Image_Files_Found_In_Dir"): "R8-6 同類: core の警告ログ",
-    ("Workers", "BulkTagWorker_Error_File_Processing_Failed"): "R8-6 同類: 一括処理の失敗ログ",
-    ("Workers", "BulkTagWorker_File_Processing_Failed"): "R8-6 同類: 一括処理の失敗ログ",
-    ("Workers", "DownloaderWorker_Skip_Existing"): "R8-6 同類: DL スキップのログ",
-    ("Workers", "DownloaderWorker_Skip_Existing_Tags_CSV_Debug"): "R8-6 同類: DL スキップのログ",
-}
+# REQ-8C.1（R8-4／R8-5／R8-6）で 9 言語すべてへ登録したため、欠落の台帳は空。
+# 台帳を空に保つことで、以後の欠落は即座にテストで検出される。
+_KNOWN_MISSING_SECTIONS: dict[str, str] = {}
+_KNOWN_MISSING_KEYS: dict[tuple[str, str], str] = {}
 
 
 def _language_files() -> list[Path]:
@@ -151,16 +125,6 @@ def test_every_code_key_exists_in_every_language(language_configs):
         "既知の欠落台帳が実測とずれている。Phase 8C でキーを登録したら台帳も更新すること。\n"
         f"  台帳にあって実測で解消済み: {sorted(known - still_missing)}\n"
         f"  実測で欠落しているが台帳に無い: {sorted(still_missing - known)}"
-    )
-
-
-def test_known_missing_sections_are_actually_absent_in_every_language(language_configs):
-    """「セクションごと無い」台帳が古くなっていないこと。"""
-    stale = [section for section in _KNOWN_MISSING_SECTIONS
-             if any(cfg.has_section(section) for cfg in language_configs.values())]
-    assert not stale, (
-        "既知の欠落セクションが ini に追加されている。台帳を更新すること: "
-        + ", ".join(stale)
     )
 
 

@@ -988,6 +988,33 @@ DL 経路の入力検証を GPU 経路と同水準に揃える。方針は §1.2
 | REQ-8C.6 | 診断の「DNS／TCP」項目は、http の場合に TCP 接続確認まで行うか、項目名と結果表示を確認範囲と一致させる（M）。実施可否と方式は §6 の CUT-候補 8 として Phase 0 で判断する（R13-5 の CUT-候補 7 とは別件） |
 | REQ-8C.7 | プロンプトプレビュー（vlm_prompt_preview）の表示の正確さ: custom_system_prompt 有効時に prompt_mode も overridden 表示にする（先行配布分 P）。実施可否は Phase 0 で判断し、付録 B に記録する |
 
+**Phase 8C 実装記録（2026-11-29）**
+
+- REQ-8C.1（R8-4／R8-5／R8-6／R8-7）: 欠落 19 キーと 2 セクション
+  （`ConfigUtils` 9 キー、`Utils` 1 キー）を 9 言語すべてへ登録した。Phase 1 の
+  `tests/test_i18n_code_to_ini.py` の既知欠落台帳は空にし、以後の欠落は即検出になる。
+  登録したのは MainWindow 3、TaggerCore 12、Workers 4（＋既存キーの不足分）。
+- REQ-8C.2（R4-8）: `LocaleManager` の ConfigParser を `interpolation=None` にし、
+  裸の `%` を含む値でも例外にしない。プレースホルダ置換の失敗は生の文を返し、
+  表示を落とさない（`KeyError`／`ValueError`／`IndexError` を捕捉）。
+- REQ-8C.3（R7-1／R7-2／R7-3）: `TagLoader` は読めなかったファイル数を 1 行にまとめて
+  `log_message`（GUI）へ出し、致命的失敗は別の文言で知らせる。`tags_loaded` の形は
+  変えていない（KEEP-2）。握り潰していた箇所（ログ fallback の print 等）は
+  error_log に残す。
+- REQ-8C.4（R7-7／R14-6／R17-3）: `update_log` は HTML エスケープしてから補間する。
+  `write_debug_log` の fallback print は `sys.stderr` が None でも落ちない。
+  ログ行は末尾空白だけを落とし、行頭インデント（トレースバック整形）を保つ。
+- REQ-8C.5（R18-6／R7-5）: 翻訳列の順序を `locale_manager.TRANSLATION_DISPLAY_ORDER` と
+  `translation_index()` に一本化し、main_window／tag_panel／grid は委譲する。
+  単一タグ削除後は `reload_tags_only()` で一括パネルの件数も更新する。
+- REQ-8C.6（M／CUT-候補 8）: 方針どおり TCP 接続は追加せず、表示名を実態（DNS 解決のみ）
+  に合わせた（`Diag_Item_Dns_Tcp` の 9 言語値を更新）。
+- REQ-8C.7（P／CUT-候補 9）: `custom_system_prompt` が有効なとき `prompt_mode` も
+  overridden 表示にした。
+- テスト: `tests/test_phase8c_i18n_logging.py`（8 件）。既存の
+  `test_localization_coverage`／`test_vlm_prompt_preview` の期待値を新しい仕様へ追随。
+- §9.1: `pytest` **1135 passed / 3 skipped**、`ruff` 420、`pyright` 80。
+
 #### Phase 8D — 起動・フォルダ・その他
 
 **対象**: R6-9、R9-2、R13-5、R16-1、R16-2、R16-4、R17-1、R21-2、R26-1

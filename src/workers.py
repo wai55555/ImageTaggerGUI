@@ -1107,6 +1107,7 @@ class TagLoader(QObject):
         counter: Counter[str] = Counter()
         # REQ-H3/REQ-H4: only image sidecars, in a stable (sorted) order.
         files = tag_utils.get_sidecar_txt_paths(self.folder)
+        failed_files = 0
         try:
             for txt in files:
                 if self.is_stopped():
@@ -1117,14 +1118,23 @@ class TagLoader(QObject):
                     tags = [t.strip() for t in content.split(",") if t.strip()]
                     counter.update(tags)
                 except Exception as e:
+                    failed_files += 1
                     write_debug_log(str(self.get_string("Workers", "TagLoader_TXT_Load_Failed", txt_name=txt.name, e=e)), self.get_string)
-            
+            if failed_files and not self.is_stopped():
+                # REQ-8C.3 / R7-2: 「読めなかった」を「空フォルダ」と区別して
+                # 利用者へ 1 行だけ知らせる（シグナルの形は変えない。KEEP-2）。
+                self.log_message.emit(self.get_string(
+                    "Workers", "TagLoader_Some_Files_Failed", count=failed_files), "orange")
+
             if not self.is_stopped():
                 all_tags: list[tuple[str, int]] = counter.most_common() 
                 self.tags_loaded.emit(all_tags)
         except Exception as e:
             write_debug_log(str(self.get_string("Workers", "TagLoader_Fatal_Error", e=e)), self.get_string)
             if not self.is_stopped():
+                # REQ-8C.3 / R7-2: 致命的失敗を「タグ 0 件」と区別できるようにする。
+                self.log_message.emit(self.get_string(
+                    "Workers", "TagLoader_Fatal_Error_GUI"), "red")
                 self.tags_loaded.emit([])
         finally:
             self.finished.emit()

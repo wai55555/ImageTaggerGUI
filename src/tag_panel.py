@@ -143,18 +143,10 @@ class TagPanel:
         return max(1, (len(self.mw._current_image_tags) + tags_per_page - 1) // tags_per_page)
 
     def _get_translation_index(self, language: str) -> int:
-        """言語名からリストのインデックスを返す"""
-        lang_map = {
-            "日本語": 0,
-            "Français": 1,
-            "Deutsch": 2,
-            "Español": 3,
-            "Русский": 4,
-            "简体中文": 5,
-            "繁體中文": 6,
-            "한국어": 7
-        }
-        return lang_map.get(language, -1)
+        """言語名から翻訳列のインデックスを返す（REQ-8C.5 / R18-6: 正本は locale_manager）。"""
+        from locale_manager import translation_index
+
+        return translation_index(language)
 
     def _tag_display_grid_dims(self) -> tuple[int, int]:
         """タグ表示の (cols, rows)。config.ini の不正値（0 以下）でも落ちない（R28-1）。
@@ -289,6 +281,8 @@ class TagPanel:
                 self.mw._load_image_tags(image_path, preserve_page=True)
                 rel_path = current_item.data(Qt.ItemDataRole.UserRole + 1)
                 self.mw._update_tag_cache_entry(rel_path)
+                # REQ-8C.5 / R7-5: 一括削除パネルの件数も同じ操作で更新する。
+                self.mw.reload_tags_only(preserve_page=True)
                 write_debug_log("[_delete_image_tag] UI updated after tag deletion.")
             else:
                 write_debug_log(f"[_delete_image_tag] Tag '{tag_to_delete}' not found in file: {txt_path}")

@@ -1836,11 +1836,18 @@ class MainWindow(QMainWindow):
         return self._settings_binding._open_category_settings_dialog()
 
     def update_log(self, message: str, color: str = "black"):
-        """Appends a colored, timestamped message to the log output."""
+        """Appends a colored, timestamped message to the log output.
+
+        REQ-8C.4 / R7-7: メッセージは必ずエスケープしてから HTML へ埋め込む
+        （ファイル名や例外文に `<` `&` が含まれてもログ表示が壊れない）。
+        """
+        from html import escape
+
         html_color = self._log_color_map.get(color, self._log_color_map["black"])
         timestamp = datetime.now().strftime("[%H:%M:%S] ")
-        html_message = f'<span style="color:{html_color};">{timestamp}{message}</span>'
-        
+        html_message = (f'<span style="color:{html_color};">'
+                        f'{escape(timestamp)}{escape(str(message))}</span>')
+
         self.log_output.append(html_message)
 
         if self.log_output.document().blockCount() > constants.MAX_LOG_LINES:

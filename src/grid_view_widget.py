@@ -197,18 +197,10 @@ class ImageEditCellWidget(QWidget):
         self._update_tag_display()
     
     def _get_translation_index(self, language: str) -> int:
-        """言語名からリストのインデックスを返す"""
-        lang_map = {
-            "日本語": 0,
-            "Français": 1,
-            "Deutsch": 2,
-            "Español": 3,
-            "Русский": 4,
-            "简体中文": 5,
-            "繁體中文": 6,
-            "한국어": 7
-        }
-        return lang_map.get(language, -1)
+        """言語名から翻訳列のインデックスを返す（REQ-8C.5 / R18-6: 正本は locale_manager）。"""
+        from locale_manager import translation_index
+
+        return translation_index(language)
 
     # ... (rest of the class is unchanged) ...
     def resizeEvent(self, event: QResizeEvent):

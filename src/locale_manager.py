@@ -26,6 +26,24 @@ _REGION_ALIASES: dict[str, str] = {
 
 _DEFAULT_LANGUAGE_CODE = "en"
 
+# REQ-8C.5 / R18-6: タグ翻訳 CSV の列順（表示言語名 → 列インデックス）の単一の正本。
+# main_window / tag_panel / grid_view_widget の `_get_translation_index` はこれを見る。
+TRANSLATION_DISPLAY_ORDER: dict[str, int] = {
+    "日本語": 0,
+    "Français": 1,
+    "Deutsch": 2,
+    "Español": 3,
+    "Русский": 4,
+    "简体中文": 5,
+    "繁體中文": 6,
+    "한국어": 7,
+}
+
+
+def translation_index(language: str) -> int:
+    """表示言語名から翻訳列のインデックスを返す（見つからなければ -1）。"""
+    return TRANSLATION_DISPLAY_ORDER.get(language, -1)
+
 
 def available_language_codes(*dirs: Path | None) -> list[str]:
     """`dirs` に実在する `<code>.ini` の言語コード一覧を、優先度順に返す。
@@ -156,7 +174,10 @@ class LocaleManager:
                 write_debug_log(f"Failed to read language file {path}: {e}")
 
     def _load_translations(self) -> configparser.ConfigParser:
-        config = configparser.ConfigParser()
+        # REQ-8C.2 / R4-8: 翻訳文に裸の `%` が含まれていても補間で例外にしない
+        # （configparser の既定は BasicInterpolation。値は {name} 形式で自分で
+        # 置換するため、configparser 側の補間は不要）。
+        config = configparser.ConfigParser(interpolation=None)
 
         # Load English first as a per-key fallback, then overlay the selected language so
         # any key a translation file is missing (e.g. a whole new [CaptionCore] section)
@@ -169,10 +190,13 @@ class LocaleManager:
     def get_string(self, section: str, key: str, **kwargs: Any) -> str:
         try:
             raw_string = self.translations.get(section, key, fallback=key)
+            if not kwargs:
+                return raw_string
             try:
                 return raw_string.format(**kwargs)
-            except (KeyError, ValueError) as e:
-                # Log the formatting error but return the raw string to avoid crashing
+            except (KeyError, ValueError, IndexError) as e:
+                # REQ-8C.2: プレースホルダ置換の失敗で表示を落とさない（生の文を返す）。
+                # 例外の型は Python の版や書式によって変わるため広めに受ける。
                 write_debug_log(f"LocaleManager format error for key '{key}' in section '{section}': {e}. Kwargs: {kwargs}")
                 return raw_string
         except (configparser.NoSectionError, configparser.NoOptionError):
