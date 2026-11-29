@@ -25,6 +25,7 @@ def filter_images_by_tag(
     tag_cache: dict[str, set[str]],
     search_text: str,
     base_dir: Path,
+    tags_lower_cache: dict[str, set[str]] | None = None,
 ) -> list[Path]:
     """タグキャッシュを使って、search_text を部分一致で含むタグを持つ画像のみを返す。
 
@@ -44,8 +45,10 @@ def filter_images_by_tag(
             rel_key = str(img_path.relative_to(base_dir))
         except ValueError:
             continue
-        tags = tag_cache.get(rel_key, set())
-        tags_lower = {t.lower() for t in tags}
+        if tags_lower_cache is not None:
+            tags_lower = tags_lower_cache.get(rel_key, set())
+        else:
+            tags_lower = {t.lower() for t in tag_cache.get(rel_key, set())}
         # AND 検索: 全キーワードがいずれかのタグに部分一致する場合のみ含める
         if all(any(needle in tag for tag in tags_lower) for needle in needles):
             result.append(img_path)
@@ -151,6 +154,9 @@ class ImageEditCellWidget(QWidget):
         # REQ-2.3（Phase 2）: 一括/タグ付け実行中はセルの書き込み経路をハンドラ側でも
         # 止める。ウィジェットの enable 状態だけに依存しない。
         self._editing_enabled: bool = True
+        # REQ-8A.3 / G: デコード済みの元 pixmap（パスが変わったときだけ読み直す）。
+        self._source_pixmap = None
+        self._source_pixmap_path = None
 
     # --- ADDED: Slot to handle the double click and emit the request ---
     @Slot()
@@ -210,10 +216,27 @@ class ImageEditCellWidget(QWidget):
             self._rescale_image()
         else:
             self._update_tag_display()
+    def _source_pixmap_for_current_path(self):
+        """セルの元 pixmap をパス単位で保持する（REQ-8A.3 / G）。
+
+        再スケールのたびにディスクから再デコードしていた経路を置き換える。
+        パスが変わったときだけ読み直す。
+        """
+        if self._image_path is None:
+            return None
+        cached_path = getattr(self, "_source_pixmap_path", None)
+        cached = getattr(self, "_source_pixmap", None)
+        if cached is not None and cached_path == self._image_path:
+            return cached
+        pixmap = QPixmap(str(self._image_path))
+        self._source_pixmap_path = self._image_path
+        self._source_pixmap = None if pixmap.isNull() else pixmap
+        return self._source_pixmap
+
     def _rescale_image(self):
         if self._image_path and self.image_label.width() > 0 and self.image_label.height() > 0:
-            pixmap = QPixmap(str(self._image_path))
-            if not pixmap.isNull():
+            pixmap = self._source_pixmap_for_current_path()
+            if pixmap is not None:
                 scaled_pixmap = pixmap.scaled(self.image_label.size(),
                                               Qt.AspectRatioMode.KeepAspectRatio,
                                               Qt.TransformationMode.SmoothTransformation)
@@ -467,6 +490,9 @@ class ImageEditCellWidget(QWidget):
         if self._caption_mode and self._image_path is not None:
             self._save_caption()
         self._image_path = None
+        # REQ-8A.3 / G: 別画像へ再利用されるときに古い pixmap を残さない。
+        self._source_pixmap = None
+        self._source_pixmap_path = None
         self._global_index = -1
         self._current_tag_page = 0
         self.image_label.clear()
@@ -496,7 +522,13 @@ class ImageEditCellWidget(QWidget):
         self.caption_edit.setReadOnly(not enabled)
 
     def set_search_text(self, text: str):
-        """検索文字列を設定し、タグ表示を更新する。"""
+        """検索文字列を設定し、タグ表示を更新する。
+
+        REQ-8A.4 / R12-3: 同じ文字列なら再構築しない（ページ送り 1 回で
+        `load_data` と二重に作り直していた）。
+        """
+        if text == self._search_text:
+            return
         self._search_text = text
         # In caption mode the search bar is hidden and irrelevant; skipping the refresh
         # here avoids reloading the .txt (and losing an unsaved edit) on every page render.
@@ -524,6 +556,8 @@ class GridViewWidget(QWidget):
         self._tag_cache: dict[str, set[str]] = {}
         self._search_text: str = ""
         self._base_dir: Path | None = None
+        # REQ-8A.2 / R1-6: 検索用の小文字キャッシュ（毎キー入力で作り直さない）。
+        self._tag_cache_lower: dict[str, set[str]] = {}
         self._caption_mode: bool = False
         self._editing_enabled: bool = True
         self.cells: List[ImageEditCellWidget] = []
@@ -622,8 +656,24 @@ class GridViewWidget(QWidget):
 
     @Slot(str)
     def _on_search_changed(self, text: str):
-        """検索欄のテキスト変更時に呼ばれるスロット。"""
+        """検索欄のテキスト変更時に呼ばれるスロット。
+
+        REQ-8A.2 / R1-6: キー入力ごとに全走査しない。200ms のデバウンスで 1 回に
+        まとめる（結果は同じ。空文字は即時に反映する）。
+        """
         self._search_text = text
+        if not hasattr(self, "_search_debounce"):
+            self._search_debounce = QTimer(self)
+            self._search_debounce.setSingleShot(True)
+            self._search_debounce.setInterval(200)
+            self._search_debounce.timeout.connect(self._run_search)
+        self._search_debounce.start()
+        if not text:
+            self._run_search()
+
+    def _run_search(self) -> None:
+        if hasattr(self, "_search_debounce"):
+            self._search_debounce.stop()
         self._apply_filter()
         self._current_page = 0
         self._display_page()
@@ -647,7 +697,8 @@ class GridViewWidget(QWidget):
             self._filtered_image_paths = list(self._image_paths)
         else:
             self._filtered_image_paths = filter_images_by_tag(
-                self._image_paths, self._tag_cache, self._search_text, self._base_dir
+                self._image_paths, self._tag_cache, self._search_text, self._base_dir,
+                tags_lower_cache=self._tag_cache_lower,
             )
 
     def _display_page(self):
@@ -837,5 +888,8 @@ class GridViewWidget(QWidget):
     def update_tag_cache(self, tag_cache: dict[str, set[str]]):
         """タグキャッシュを更新し、現在の検索条件でフィルタリングを再適用する。"""
         self._tag_cache = tag_cache
+        # REQ-8A.2 / R1-6: キー入力ごとに全画像の小文字 set を作り直さない。
+        self._tag_cache_lower = {
+            key: {tag.lower() for tag in tags} for key, tags in tag_cache.items()}
         self._apply_filter()
         self._display_page()

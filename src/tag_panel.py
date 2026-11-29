@@ -318,11 +318,20 @@ class TagPanel:
             self.mw._start_bulk_tag_worker('delete', input_dir=Path(self.mw.settings.paths.input_dir), tag=tag_to_delete)
 
     def _highlight_files_for_tag(self, tag_name: str) -> None:
-        """指定タグを持つファイルをTagListWidgetでハイライトする。選択中アイテムはスキップする。"""
+        """指定タグを持つファイルをTagListWidgetでハイライトする。選択中アイテムはスキップする。
+
+        REQ-8A.4 / R12-2: 解除は「直前に自分が塗った項目」だけにする（全件走査しない）。
+        """
         from PySide6.QtGui import QBrush, QColor
+
+        if getattr(self, "_highlighted_tag", None) == tag_name and getattr(self, "_highlighted_items", None):
+            # 同じタグを塗り直さない（REQ-8A.4 / R12-2: 再入時の無駄な全件走査を避ける）。
+            return
+        self._clear_highlight()
         color = QColor("#4a5a2a") if self.mw._is_dark_theme else QColor("#c8f0a0")
         brush = QBrush(color)
         current_item = self.mw.image_list.currentItem()
+        highlighted = []
         for i in range(self.mw.image_list.count()):
             item = self.mw.image_list.item(i)
             if item is None or item is current_item:
@@ -331,15 +340,22 @@ class TagPanel:
             tags = self.mw._tag_cache.get(rel_path, set())
             if tag_name in tags:
                 item.setBackground(brush)
+                highlighted.append(item)
+        self._highlighted_items = highlighted
+        self._highlighted_tag = tag_name
 
     def _clear_highlight(self) -> None:
-        """TagListWidgetの全アイテムのハイライトを解除する。"""
+        """直前にハイライトした項目だけを元へ戻す（REQ-8A.4 / R12-2）。"""
         from PySide6.QtGui import QBrush
+
         default_brush = QBrush()
-        for i in range(self.mw.image_list.count()):
-            item = self.mw.image_list.item(i)
-            if item is not None:
+        for item in getattr(self, "_highlighted_items", []):
+            try:
                 item.setBackground(default_brush)
+            except RuntimeError:
+                # 一覧の再構築で C++ 側が消えている項目は無視する。
+                pass
+        self._highlighted_items = []
 
     def update_button_text_alignment(self, button):
         # write_debug_log(f"DEBUG: update_button_text_alignment - button text: {button.text()}")

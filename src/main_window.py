@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 from datetime import datetime
@@ -557,10 +558,34 @@ class MainWindow(QMainWindow):
         return True
 
     def _get_image_paths(self, base_path: Path) -> list[Path]:
-        """Recursively finds all image files in the given directory."""
+        """Recursively finds all image files in the given directory.
+
+        REQ-8A.4 / R12-4: 拡張子ごとに rglob を繰り返さず 1 周の走査で絞る。
+        結果の集合と順序は従来どおり（拡張子で絞ってからソート）。大文字拡張子の
+        一致規則は従来の glob と同じ（Windows は大小無視、それ以外は厳密）。
+        """
+        case_sensitive = os.name != "nt"
+        extensions = set(constants.IMAGE_EXTENSIONS)
+        if case_sensitive:
+            def _matches(path: Path) -> bool:
+                return path.suffix in extensions
+        else:
+            lowered = {ext.lower() for ext in extensions}
+
+            def _matches(path: Path) -> bool:
+                return path.suffix.lower() in lowered
         paths: list[Path] = []
-        for ext in constants.IMAGE_EXTENSIONS:
-             paths.extend(base_path.rglob(f"*{ext}")) 
+        try:
+            # os.walk は 1 周の走査でディレクトリとファイル名を一緒に返すため、
+            # rglob("*") + is_file()（エントリごとの stat）より大幅に速い。
+            for dirpath, _dirnames, filenames in os.walk(base_path):
+                for name in filenames:
+                    candidate = Path(dirpath) / name
+                    if _matches(candidate):
+                        paths.append(candidate)
+        except OSError as e:
+            write_debug_log(f"_get_image_paths: scan failed for {base_path}: {e}")
+            return []
         return sorted(paths)
 
     def _populate_image_list(self, paths: list[Path], auto_select: str | None) -> QListWidgetItem | None:
@@ -1309,11 +1334,14 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _handle_resize_debounced(self):
+        """Fits the currently displayed image to the new window size.
+
+        REQ-8A.3 / R12-1: 再デコードせず、保持している pixmap から作り直す。
+        """
         write_debug_log("DEBUG: _handle_resize_debounced called.")
-        """Reloads the currently displayed image to fit the new window size."""
         current_item = self.image_list.currentItem()
         if current_item and self.image_label.pixmap():
-            self._load_and_fit_image(current_item)
+            self._rescale_current_image()
         self.update_all_button_alignments()
 
     def update_button_text_alignment(self, button: QPushButton):
@@ -1630,7 +1658,9 @@ class MainWindow(QMainWindow):
         self.undo_manager.push(action)
         self._update_undo_redo_buttons()
         write_debug_log(f"GridView add action recorded: {len(added_tags)} tags to {file_path.name}")
-        self._build_tag_cache()
+        # REQ-8A.2 / R1-5: 1 ファイルの変更で全件再構築しない（差分更新）。
+        self._update_tag_cache_entry(self._relative_cache_key(file_path))
+        self.grid_view_widget.update_tag_cache(self._tag_cache)
     
     @Slot(Path, str, int)
     def _on_gridview_tag_removed(self, file_path: Path, removed_tag: str, original_index: int):
@@ -1639,7 +1669,9 @@ class MainWindow(QMainWindow):
         self.undo_manager.push(action)
         self._update_undo_redo_buttons()
         write_debug_log(f"GridView remove action recorded: '{removed_tag}' from {file_path.name}")
-        self._build_tag_cache()
+        # REQ-8A.2 / R1-5: 差分更新のみ。
+        self._update_tag_cache_entry(self._relative_cache_key(file_path))
+        self.grid_view_widget.update_tag_cache(self._tag_cache)
 
     @Slot(Path, str, str, bool)
     def _on_gridview_caption_edited(self, file_path: Path, old_text: str, new_text: str, file_existed_before: bool):
@@ -1771,6 +1803,31 @@ class MainWindow(QMainWindow):
         # REQ-3.7 / R2-10: ここは新しい dict を作るので、グリッドへも渡し直さないと
         # 検索フィルタが古いキャッシュを参照し続ける（Undo/Redo・ローダ完了の共通経路）。
         self.grid_view_widget.update_tag_cache(self._tag_cache)
+
+    def _relative_cache_key(self, path: Path) -> str:
+        """タグキャッシュのキー（入力フォルダからの相対パス）へ変換する。"""
+        input_dir = Path(self.settings.paths.input_dir)
+        try:
+            return str(path.relative_to(input_dir))
+        except ValueError:
+            return path.name
+
+    def _rescale_current_image(self) -> None:
+        """保持済み pixmap から再スケールする（REQ-8A.3 / R12-1）。
+
+        リサイズのたびにディスクから再デコードしていた経路を置き換える。
+        元 pixmap が無い（未表示）ときだけ従来の読み込みへ落ちる。
+        """
+        pixmap = self._original_image_pixmap
+        if pixmap is None or pixmap.isNull():
+            current_item = self.image_list.currentItem()
+            if current_item:
+                self._load_and_fit_image(current_item)
+            return
+        self.image_label.setPixmap(pixmap.scaled(
+            self.image_label.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation))
 
     def _update_tag_cache_entry(self, rel_path: str) -> None:
         """指定ファイルのキャッシュエントリを更新する。"""
