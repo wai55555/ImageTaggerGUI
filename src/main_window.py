@@ -401,7 +401,8 @@ class MainWindow(QMainWindow):
         """Performs the initial loading of images and tags after the main window is shown."""
         self._report_vlm_config_problems()
         self.tag_translation_map = self._load_shared_tag_translation_map()
-        self.reload_image_list()
+        # REQ-8D.1 / R16-1: config 由来の存在しないフォルダを作り直さない。
+        self.reload_image_list(create_missing=False)
         self.reload_tags_only()
         self._update_undo_redo_buttons()
         # Apply the persisted model's full UI state exactly as if it had just been picked
@@ -518,13 +519,25 @@ class MainWindow(QMainWindow):
         self._display_image_tag_page()
         self.display_current_tag_page()
 
-    def reload_image_list(self, auto_select_path: str | None = None):
-        """Reloads the list of images from the input directory."""
+    def reload_image_list(self, auto_select_path: str | None = None,
+                          create_missing: bool = True):
+        """Reloads the list of images from the input directory.
+
+        REQ-8D.1 / R16-1: 起動時（config 由来のパス）は `create_missing=False` で呼び、
+        存在しないフォルダを黙って作り直さない（手入力側の拒否と揃える）。
+        """
         self.image_label.setPixmap(QPixmap()) # Explicitly clear pixmap
         input_dir_path = Path(self.settings.paths.input_dir)
         self.image_list.clear()
         self.image_label.setText(self.locale_manager.get_string("MainWindow", "Loading_Image_List"))
 
+        if not create_missing and not input_dir_path.is_dir():
+            self.update_log(self.locale_manager.get_string(
+                "MainWindow", "Input_Folder_Not_Found"), "orange")
+            self.image_label.setText(self.locale_manager.get_string(
+                "MainWindow", "Input_Folder_Not_Found"))
+            self._reset_folder_state()
+            return
         if not self._ensure_input_dir_exists(input_dir_path):
             # REQ-4.5 / R7-8: 切替に失敗しても前フォルダの状態を残さない。
             self._reset_folder_state()
@@ -2019,7 +2032,10 @@ class MainWindow(QMainWindow):
             self.run_button.setStyleSheet(constants.STYLE_BTN_ORANGE)
             self.run_button.setEnabled(True)
             if auto_start_download:
-                self.update_log(self.locale_manager.get_string("MainWindow", "Info_Model_NotFound_Start_Download"), "orange")
+                # REQ-8D.2 / R16-2: ここでは DL を開始しない（ボタンを DL 表示に
+                # するだけ）。「開始しました」と名乗らない実態どおりの 1 行にする。
+                self.update_log(self.locale_manager.get_string(
+                    "MainWindow", "Info_Model_NotFound_Download_Mode"), "orange")
 
     @Slot(int, float, float)
     def _update_download_progress(self, percentage: int, downloaded_mb: float, total_mb: float):
@@ -2249,5 +2265,13 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _update_input_dir(self, text: str):
-        """Updates the input directory path in the settings."""
-        self.settings.paths.input_dir = text
+        """Updates the input directory path in the settings.
+
+        REQ-8D.1 / R26-1: 相対パスは永続化前に絶対化する（起動時の CWD で意味が
+        変わらないように）。
+        """
+        if not text:
+            self.settings.paths.input_dir = text
+            return
+        path = Path(text).expanduser()
+        self.settings.paths.input_dir = str(path if path.is_absolute() else path.absolute())

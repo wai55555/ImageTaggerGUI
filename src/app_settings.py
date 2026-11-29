@@ -22,6 +22,7 @@ _get_string: GetString = default_get_string_fallback
 # 既定で並べていたが、無料枠フォールバックの実態(readme/free_fallback_notes_ja.md)を
 # 踏まえ、初回起動時は単一の実用的な接続だけを見せる方針にした
 # (260922_vlm_fallback_ui_candidate_c_plan.md)。
+DEFAULT_WINDOW_GEOMETRY = "986x976+50+50"
 DEFAULT_VLM_MODEL_PROFILE_ID = "gemma-4-31b-it"
 DEFAULT_VLM_CONNECTION_ORDER = "gemini"
 
@@ -350,7 +351,7 @@ def get_default_config() -> configparser.ConfigParser:
         'Thresholds': {'general': '0.40', 'character': str(DEFAULT_CHARACTER_THRESHOLD), 'rating': '0.50', 'copyright': '0.50', 'style': '0.50', 'artist': '0.50', 'meta': '0.50', 'model': '0.50', 'quality': '0.50', 'year': '0.50', 'touched': ''},
         'Limits': {'general': '55', 'character': '1', 'rating': '0', 'copyright': '0', 'style': '0', 'artist': '0', 'meta': '0', 'model': '0', 'quality': '0', 'year': '0', 'touched': ''},
         'Behavior': {'enable_solo_character_limit': 'True', 'convert_underscore_to_space': 'True', 'existing_file_mode': 'ASK', 'onnx_threads': '0', 'target_mode': 'ALL', 'onnx_device': 'auto', 'gpu_setup_prompt': 'ask', 'update_check': 'ask', 'update_check_last': '', 'update_skip_version': ''},
-        'Window': {'geometry': '986x976+50+50', 'tag_display_rows': '6', 'tag_display_cols': '5'},
+        'Window': {'geometry': DEFAULT_WINDOW_GEOMETRY, 'tag_display_rows': '6', 'tag_display_cols': '5'},
         'Model': {'model_id': 'pixai-tagger-v0.9', 'verified_models': ''},
         'Caption': {'task': 'MORE_DETAILED_CAPTION', 'placement': 'OVERWRITE'},
         'Vlm': {
@@ -572,7 +573,7 @@ def load_settings(config: configparser.ConfigParser) -> AppSettings:
             update_skip_version=config.get('Behavior', 'update_skip_version', fallback='')
         ),
         window=Window(
-            geometry=config.get('Window', 'geometry', fallback='986x976+50+50'),
+            geometry=config.get('Window', 'geometry', fallback=DEFAULT_WINDOW_GEOMETRY),
             tag_display_rows=_get_int(config, 'Window', 'tag_display_rows', 6),
             tag_display_cols=_get_int(config, 'Window', 'tag_display_cols', 5)
         ),

@@ -55,9 +55,12 @@ def parse_version(tag_name: Any) -> tuple[int, ...] | None:
         return None
     parts = raw.split(".")
     try:
-        return tuple(int(p) for p in parts)
+        numbers = tuple(int(p) for p in parts)
     except ValueError:
         return None
+    # REQ-8D.3 / R9-2: 桁数を 3 に揃える。タプル比較では (2, 0) < (2, 0, 0) が真に
+    # なるため、2 要素タグと 3 要素の現行版を比べると更新提示を誤る。
+    return numbers + (0,) * max(0, 3 - len(numbers))
 
 
 def check_for_update(current_version: str, *, http_get: Any = None, timeout: int = 5) -> UpdateInfo | None:
