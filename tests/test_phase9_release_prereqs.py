@@ -11,8 +11,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _gpu_components_path() -> Path:
+    """gpu_components.json はリリース時に生成する（.gitignore 済み）。
+
+    CI には tracked の example しか無いため、実体があればそれを、無ければ
+    example を検証対象にする（スキーマは同一）。
+    """
+    generated = ROOT / "gpu_components.json"
+    return generated if generated.is_file() else ROOT / "gpu_components.example.json"
+
+
 def _gpu_components_spec() -> dict:
-    return json.loads((ROOT / "gpu_components.json").read_text(encoding="utf-8"))
+    return json.loads(_gpu_components_path().read_text(encoding="utf-8"))
 
 
 def test_gpu_components_manifest_has_the_expected_shape():
@@ -49,8 +59,9 @@ def test_gpu_components_manifest_has_the_expected_shape():
 def test_ci_workflow_runs_lint_types_and_tests():
     """REQ-9.2 / U-7: CI は lint・型・テストまで。フルビルドは行わない。"""
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "ruff check ." in workflow
-    assert "pyright" in workflow
+    # lint/型は「新規警告を増やさない」ゲート（tools/ci_gate.py）経由で回す
+    assert "tools/ci_gate.py ruff" in workflow
+    assert "tools/ci_gate.py pyright" in workflow
     assert "pytest" in workflow
     # フルビルド（PyInstaller）は CI に含めない
     assert "pyinstaller" not in workflow.lower()
@@ -60,7 +71,7 @@ def test_packaged_data_files_exist():
     """spec が要求するデータが repo に揃っている（R6-7 の前提）。"""
     required = [
         ROOT / "ImageTaggerGUI.spec",
-        ROOT / "gpu_components.json",
+        _gpu_components_path(),
         ROOT / "resources.qrc",
         ROOT / "src" / "resources_rc.py",
         ROOT / "icons",
