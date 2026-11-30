@@ -165,7 +165,9 @@ class ImageEditCellWidget(QWidget):
             self.image_enlarge_requested.emit(self._global_index)
 
     # --- MODIFIED: load_data now accepts the global index ---
-    def load_data(self, image_path: Path, global_index: int):
+    def load_data(self, image_path: Path, global_index: int) -> bool:
+        """Loads this cell for `image_path`. Returns False when the switch was refused
+        because the outgoing caption could not be saved (the cell keeps the old image)."""
         prev_path = self._image_path
         if self._caption_mode:
             # Flush a pending debounced edit for the outgoing image before switching.
@@ -176,7 +178,7 @@ class ImageEditCellWidget(QWidget):
                 write_debug_log(
                     "grid cell: keeping the previous image because the caption "
                     "could not be saved")
-                return
+                return False
             # Reload the .txt unless the user has unsaved edits for this same image.
             # Skipping only while "dirty" protects text being typed during a re-render
             # (resize, page refresh) while still picking up external changes - notably
@@ -191,7 +193,7 @@ class ImageEditCellWidget(QWidget):
                 self._load_caption_text()
             elif not is_dirty:
                 self._load_caption_text()
-            return
+            return True
         self._image_path = image_path
         self._global_index = global_index
         # 同じ画像の場合はタグページを保持、異なる画像の場合のみリセット
@@ -201,6 +203,7 @@ class ImageEditCellWidget(QWidget):
             # 既存の扱いと揃える）。同じ画像の再描画では消さない。
             self.add_tag_line.clear()
         self._update_tag_display()
+        return True
     
     def _get_translation_index(self, language: str) -> int:
         """言語名から翻訳列のインデックスを返す（REQ-8C.5 / R18-6: 正本は locale_manager）。"""
@@ -279,7 +282,9 @@ class ImageEditCellWidget(QWidget):
         # REQ-2.3: 一括/タグ付け実行中は書かない（実行中のワーカーと同じ .txt を
         # 取り合わない）。錠をかける前の flush は set_editing_enabled が先に行う。
         if not self._editing_enabled:
-            return True
+            # 錠中は書かないが、未保存の本文を「保存済み」とみなさない。True を返すと
+            # load_data() が別画像へ切り替え、解除後の保存で誤った .txt に書いてしまう。
+            return self.caption_edit.toPlainText() == self._caption_loaded_text
         if not self._caption_mode or not self._image_path:
             return True
         # 未編集の欄でディスクを上書きしない（閉じる際の flush が、他経路で保存された
@@ -742,7 +747,11 @@ class GridViewWidget(QWidget):
             if i < len(page_paths):
                 # --- MODIFIED: Pass the global index to the cell ---
                 global_index = start_index + i
-                cell.load_data(page_paths[i], global_index)
+                if not cell.load_data(page_paths[i], global_index):
+                    # 保存できなかったセルは前の画像を保持する。どのセルが追随して
+                    # いないかをログに残す（表示と内容のずれを追跡できるように）。
+                    write_debug_log(
+                        f"grid: cell {i} kept its previous image (unsaved caption)")
                 cell.set_search_text(self._search_text)
                 cell.show()
             else:

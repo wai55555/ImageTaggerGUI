@@ -280,28 +280,36 @@ def delete_secret(secret_ref: str) -> bool:
     return removed
 
 
-def persisted_secret(secret_ref: str) -> str | None:
-    """keyring に保存されている値だけを返す（セッション・環境変数を見ない）。
+def read_persisted_secret(secret_ref: str) -> tuple[bool, str | None]:
+    """keyring の値だけを読む。戻り値は `(読めたか, 値)`。
 
-    キャンセル時の復元（`restore_secret`）用。`get_secret` はセッション値を優先する
-    ため、「セッションだけ変わり、keyring には別の値が残っている」状態を読み分けられない。
+    「未登録（None）を確認できた」と「読み取り失敗で分からない」を区別する。
+    復元でこの区別を潰すと、読めなかっただけの既存キーを未登録と誤認して消してしまう。
     """
     if not secret_ref or keyring is None:
-        return None
+        return True, None
     for service in (_SERVICE, _LEGACY_SERVICE):
         try:
             value = keyring.get_password(service, secret_ref)
         except Exception as e:  # noqa: BLE001 - backend ごとに例外型が異なる
             write_debug_log(
                 f"vlm_secrets: could not read the persisted value ({type(e).__name__})")
-            value = None
+            return False, None
         if value:
-            return value
-    return None
+            return True, value
+    return True, None
+
+
+def persisted_secret(secret_ref: str) -> str | None:
+    """keyring に保存されている値だけを返す（読めない場合は None）。
+
+    区別が必要な呼び出し（復元の snapshot）は `read_persisted_secret` を使う。
+    """
+    return read_persisted_secret(secret_ref)[1]
 
 
 def restore_secret(secret_ref: str, *, session_value: str | None,
-                   keyring_value: str | None) -> bool:
+                   keyring_value: str | None, keyring_known: bool = True) -> bool:
     """キャンセル時の復元専用: keyring とセッションを指定状態へ戻す。
 
     `set_secret` は「persist=False ならセッションだけ」なので、セッション値を戻す
@@ -311,6 +319,15 @@ def restore_secret(secret_ref: str, *, session_value: str | None,
     if not secret_ref:
         return True
     ok = True
+    if not keyring_known:
+        # 変更前の keyring 値を確認できていない。未登録と決めつけて削除せず、
+        # セッションだけ戻して「完全復元できなかった」と報告する。
+        with _lock:
+            if session_value is None:
+                _session_store.pop(secret_ref, None)
+            else:
+                _session_store[secret_ref] = session_value
+        return False
     if keyring is not None:
         try:
             if keyring_value is None:

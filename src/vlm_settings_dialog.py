@@ -1073,8 +1073,9 @@ class VlmSettingsDialog(QDialog):
         if not ref:
             return
         if not hasattr(self, "_secret_snapshots"):
-            self._secret_snapshots: dict[str, tuple[str | None, str | None]] = {}
-        self._secret_snapshots.setdefault(ref, (None, None))
+            self._secret_snapshots: dict[str, tuple[str | None, str | None, bool]] = {}
+        # 新規接続の ref は一意なので「変更前は未登録」と確認できている扱い。
+        self._secret_snapshots.setdefault(ref, (None, None, True))
 
     @staticmethod
     def _secret_ref_of(connection: dict | None) -> str:
@@ -1090,7 +1091,7 @@ class VlmSettingsDialog(QDialog):
         親のキャンセルで宙に浮く不整合を防ぐ）。
         """
         if not hasattr(self, "_secret_snapshots"):
-            self._secret_snapshots: dict[str, tuple[str | None, str | None]] = {}
+            self._secret_snapshots: dict[str, tuple[str | None, str | None, bool]] = {}
         for connection in connections:
             if not isinstance(connection, dict):
                 continue
@@ -1100,9 +1101,11 @@ class VlmSettingsDialog(QDialog):
                 continue
             # セッション値と keyring 値を別々に控える（get_secret はセッション優先で
             # keyring の実値を隠すため、persisted_secret で直接読む）。
+            keyring_known, keyring_value = vlm_secrets.read_persisted_secret(ref)
             self._secret_snapshots[ref] = (
                 vlm_secrets.get_secret(ref),
-                vlm_secrets.persisted_secret(ref),
+                keyring_value,
+                keyring_known,
             )
 
     def _restore_touched_secrets(self) -> None:
@@ -1112,16 +1115,18 @@ class VlmSettingsDialog(QDialog):
         keyring へ書くため、片方だけ戻すと再起動後に取り消した鍵が使われる）。
         戻せなかった ref は記録として残し、次のキャンセルで再試行できるようにする。
         """
-        remaining: dict[str, tuple[str | None, str | None]] = {}
-        for ref, (session_value, keyring_value) in getattr(self, "_secret_snapshots", {}).items():
+        remaining: dict[str, tuple[str | None, str | None, bool]] = {}
+        for ref, (session_value, keyring_value, keyring_known) in getattr(
+                self, "_secret_snapshots", {}).items():
             try:
                 restored = vlm_secrets.restore_secret(
-                    ref, session_value=session_value, keyring_value=keyring_value)
+                    ref, session_value=session_value, keyring_value=keyring_value,
+                    keyring_known=keyring_known)
             except Exception as e:  # noqa: BLE001 - 後始末は失敗しても続行する
                 write_debug_log(f"vlm settings: could not restore secret {ref}: {e}")
                 restored = False
             if not restored:
-                remaining[ref] = (session_value, keyring_value)
+                remaining[ref] = (session_value, keyring_value, keyring_known)
                 write_debug_log(
                     f"vlm settings: secret {ref} could not be fully restored; keeping the record")
         self._secret_snapshots = remaining

@@ -418,6 +418,7 @@ def test_folder_switch_is_aborted_when_the_caption_cannot_be_saved(monkeypatch, 
         window._caption_loaded_text = "original"
         window.caption_text_edit.setPlainText("edited")
         window.input_line.setText(str(old))
+        window._loaded_input_dir = str(old)   # 一覧が示しているフォルダ
 
         real_read = Path.read_text
 
@@ -430,6 +431,7 @@ def test_folder_switch_is_aborted_when_the_caption_cannot_be_saved(monkeypatch, 
         window._handle_folder_drop(str(new))
 
         assert window.input_line.text() == str(old)          # 切り替わっていない
+        assert window.settings.paths.input_dir == str(old)   # 設定も一覧と一致させる
         assert window._current_caption_image_path == image
         assert window.caption_text_edit.toPlainText() == "edited"
     finally:
@@ -526,20 +528,138 @@ def test_settings_dialog_snapshots_and_restores_both_secret_layers(monkeypatch):
     from vlm_settings_dialog import VlmSettingsDialog
 
     _qt_app()
-    monkeypatch.setattr(vlm_secrets, "persisted_secret", lambda ref: "K")
+    monkeypatch.setattr(vlm_secrets, "read_persisted_secret", lambda ref: (True, "K"))
     monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "S")
     calls: list[tuple] = []
     monkeypatch.setattr(
         vlm_secrets, "restore_secret",
-        lambda ref, *, session_value, keyring_value: calls.append(
-            (ref, session_value, keyring_value)) or True)
+        lambda ref, *, session_value, keyring_value, keyring_known=True: calls.append(
+            (ref, session_value, keyring_value, keyring_known)) or True)
 
     settings = app_settings.load_settings(app_settings.get_default_config())
     dialog = VlmSettingsDialog(settings, lambda s, k, **kw: k)
     try:
         dialog._snapshot_secret({"auth": {"secret_ref": "vlm/custom/x"}})
         dialog._restore_touched_secrets()
-        assert calls == [("vlm/custom/x", "S", "K")]
+        assert calls == [("vlm/custom/x", "S", "K", True)]
         assert dialog._secret_snapshots == {}
     finally:
         dialog.close()
+
+
+# ---------------------------------------------------------------------------
+# 3rd review round: locked cells, refused switches, input-line sync, keyring reads
+# ---------------------------------------------------------------------------
+
+
+def test_locked_cell_with_unsaved_text_reports_failure(monkeypatch, tmp_path):
+    """#3: 錠中でも未保存の本文を「保存済み」と偽らない（別画像へ持ち越さない）。"""
+    import grid_view_widget
+    from locale_manager import LocaleManager
+
+    _qt_app()
+    lang = Path(grid_view_widget.__file__).resolve().parent.parent / "lang"
+    cell = grid_view_widget.ImageEditCellWidget(LocaleManager("en", lang))
+    try:
+        image = tmp_path / "a.png"
+        image.write_bytes(b"x")
+        txt = image.with_suffix(".txt")
+        txt.write_text("old", encoding="utf-8")
+        cell._image_path = image
+        cell.set_caption_mode(True)
+        cell.caption_edit.setPlainText("typed but unsaved")
+
+        # 錠をかける際の flush が失敗した状態を作る（既存 .txt が読めない）
+        real_read = Path.read_text
+
+        def boom(self, *a, **k):
+            if self == txt:
+                raise OSError("locked")
+            return real_read(self, *a, **k)
+
+        monkeypatch.setattr(Path, "read_text", boom)
+        cell.set_editing_enabled(False)
+        assert cell._editing_enabled is False
+        assert cell._save_caption() is False              # 未保存として扱う
+        assert cell.load_data(tmp_path / "b.png", 1) is False
+        assert cell._image_path == image                  # 切替もしない
+
+        monkeypatch.undo()
+        cell.caption_edit.setPlainText("old")             # 未編集なら保存済み扱い
+        assert cell._save_caption() is True
+    finally:
+        cell.deleteLater()
+
+
+def test_display_page_logs_cells_that_kept_their_previous_image(monkeypatch, tmp_path):
+    """#2: 切替を拒否したセルはページ描画側でログに残す（表示のずれを追跡できる）。"""
+    import grid_view_widget
+
+    _qt_app()
+    logs: list[str] = []
+    monkeypatch.setattr(grid_view_widget, "write_debug_log", lambda m, *a, **k: logs.append(str(m)))
+
+    widget = grid_view_widget.GridViewWidget.__new__(grid_view_widget.GridViewWidget)
+    widget._image_paths = [_image(tmp_path / "a.png")]
+    widget._filtered_image_paths = list(widget._image_paths)
+    widget._current_page = 0
+    widget._search_text = ""
+    widget.cells = [SimpleNamespace(
+        load_data=lambda path, idx: False,
+        set_search_text=lambda text: None,
+        show=lambda: None)]
+    widget._update_pagination_controls = lambda: None
+
+    widget._display_page()
+
+    assert any("kept its previous image" in line for line in logs)
+
+
+def test_typing_a_new_folder_and_failing_keeps_settings_and_list_in_sync(monkeypatch, tmp_path):
+    """#4: 手入力の順序（textChanged→editingFinished）でも中止後に食い違わない。"""
+    app, window, _ = _make_window(monkeypatch, tmp_path)
+    old = tmp_path / "old"
+    old.mkdir()
+    new = tmp_path / "new"
+    new.mkdir()
+    try:
+        image = _image(old / "a.png")
+        txt = image.with_suffix(".txt")
+        txt.write_text("original", encoding="utf-8")
+        monkeypatch.setattr(window, "_is_text_output_mode", lambda: True)
+        window._current_caption_image_path = image
+        window._caption_loaded_text = "original"
+        window.caption_text_edit.setPlainText("edited")
+        window._loaded_input_dir = str(old)
+
+        real_read = Path.read_text
+
+        def boom(self, *a, **k):
+            if self == txt:
+                raise OSError("locked")
+            return real_read(self, *a, **k)
+
+        monkeypatch.setattr(Path, "read_text", boom)
+        # 入力欄の textChanged（設定更新）→ editingFinished（切替）の順に再現する
+        window._update_input_dir(str(new))
+        assert window.settings.paths.input_dir == str(new)
+        window._handle_folder_drop(str(new))
+
+        assert window.settings.paths.input_dir == str(old)
+        assert window.input_line.text() == str(old)
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_snapshot_records_a_keyring_read_failure_and_restore_keeps_the_key(monkeypatch):
+    """#5: 読めなかった keyring を「未登録」と誤認して削除しない。"""
+    import vlm_secrets
+
+    store = {(vlm_secrets._SERVICE, "ref"): "K"}
+    monkeypatch.setattr(vlm_secrets, "keyring", _FakeKeyring(store))
+
+    # 読み取り失敗を記録し、復元では keyring に触らず「未復元」として残す
+    assert vlm_secrets.restore_secret("ref", session_value=None, keyring_value=None,
+                                      keyring_known=False) is False
+    assert store[(vlm_secrets._SERVICE, "ref")] == "K"

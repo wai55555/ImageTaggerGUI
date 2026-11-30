@@ -313,6 +313,10 @@ class MainWindow(QMainWindow):
         self._original_image_pixmap: QPixmap | None = None
         # REQ-8B.5 / R16-5: 表示中の画像パス（同じ画像の二重読み込みを避ける）。
         self._displayed_image_path: Path | None = None
+        # 画像一覧が実際に反映しているフォルダ。入力欄／設定は textChanged で先に
+        # 変わるため、切替を中止したときに戻す先としてここを持つ（所有者を増やさない:
+        # 「一覧が示しているフォルダ」はこの 1 箇所だけが決める）。
+        self._loaded_input_dir: str | None = None
         self.tag_buttons: list[QPushButton] = []
         self.tag_buttons_for_image: list[QPushButton] = []
 
@@ -542,6 +546,7 @@ class MainWindow(QMainWindow):
         """
         self.image_label.setPixmap(QPixmap()) # Explicitly clear pixmap
         input_dir_path = Path(self.settings.paths.input_dir)
+        self._loaded_input_dir = str(input_dir_path)
         self.image_list.clear()
         self.image_label.setText(self.locale_manager.get_string("MainWindow", "Loading_Image_List"))
 
@@ -1367,6 +1372,14 @@ class MainWindow(QMainWindow):
             write_debug_log(f"_handle_folder_drop aborted: caption could not be saved for {folder_path}")
             self.update_log(self.locale_manager.get_string(
                 "MainWindow", "Busy_Processing_Active"), "orange")
+            # 入力欄と設定は textChanged で先に新フォルダへ動いている。一覧は旧フォルダの
+            # ままなので、中止したら両方とも旧フォルダへ戻す（再入を避けて信号を止める）。
+            previous = self._loaded_input_dir
+            if previous and previous != folder_path:
+                self.input_line.blockSignals(True)
+                self.input_line.setText(previous)
+                self.input_line.blockSignals(False)
+                self._update_input_dir(previous)
             return
         self.undo_manager.clear()
         self._update_undo_redo_buttons()
