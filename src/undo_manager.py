@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Protocol
 
 from utils import write_debug_log
-from text_io import atomic_write_text, long_path_str, read_text
+from text_io import atomic_write_text, is_file as text_is_file, long_path_str, read_text
 
 
 def _desc(key: str, **kwargs: object) -> str:
@@ -369,7 +369,7 @@ class EditCaptionAction(UndoAction):
             # 消す。他経路が書き換えていたら消さず、部分失敗として扱う。
             try:
                 current = (read_text(self.file_path, encoding='utf-8')
-                           if self.file_path.exists() else None)
+                           if text_is_file(self.file_path) else None)
             except (OSError, UnicodeError) as e:
                 write_debug_log(f"EditCaption undo read failed for {self.file_path}: {e}")
                 return self._fail(self.file_path, e)
@@ -392,7 +392,7 @@ class EditCaptionAction(UndoAction):
         # 外部の書き換えを Undo の再実行で上書きしない（REQ-3.4 と同じ原則）。
         try:
             current = (read_text(self.file_path, encoding="utf-8")
-                       if self.file_path.exists() else None)
+                       if text_is_file(self.file_path) else None)
         except (OSError, UnicodeError) as e:
             write_debug_log(f"EditCaption redo read failed for {self.file_path}: {e}")
             return self._fail(self.file_path, e)
@@ -470,7 +470,7 @@ class _FileSnapshotAction(UndoAction):
             # 消す。他経路が書き換えていたら消さず、部分失敗として扱う。
             try:
                 current = (read_text(self.file_path, encoding='utf-8')
-                           if self.file_path.exists() else None)
+                           if text_is_file(self.file_path) else None)
             except (OSError, UnicodeError) as e:
                 write_debug_log(f"{type(self).__name__} undo read failed for {self.file_path}: {e}")
                 return self._fail(self.file_path, e)
@@ -497,7 +497,7 @@ class _FileSnapshotAction(UndoAction):
         # ファイルが存在するなら、外部の書き換えを上書きしない。
         try:
             current = (read_text(self.file_path, encoding="utf-8")
-                       if self.file_path.exists() else None)
+                       if text_is_file(self.file_path) else None)
         except (OSError, UnicodeError) as e:
             write_debug_log(f"{type(self).__name__} redo read failed for {self.file_path}: {e}")
             return self._fail(self.file_path, e)

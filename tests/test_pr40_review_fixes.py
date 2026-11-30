@@ -319,3 +319,227 @@ def test_mirror_keeps_the_existing_dll_when_the_backup_fails(monkeypatch, tmp_pa
 
     assert (capi / "provider.dll").read_bytes() == b"old"   # 上書きしない
     assert not (capi / "provider.dll.bak").exists()
+
+
+# ---------------------------------------------------------------------------
+# 2nd review round: empty hash / grid guards / transition abort / keyring restore
+# ---------------------------------------------------------------------------
+
+
+def test_uninstall_requires_non_empty_matching_hashes(monkeypatch, tmp_path):
+    """A: 読み取りに失敗した（空ハッシュの）ファイルを所有物とみなさない。"""
+    import gpu_runtime
+
+    root = tmp_path / "gpu_runtime"
+    capi = tmp_path / "capi"
+    root.mkdir()
+    capi.mkdir()
+    (root / "provider.dll").write_bytes(b"same size")
+    (capi / "provider.dll").write_bytes(b"same size")
+    (root / "manifest.json").write_text(
+        json.dumps({"files": [{"name": "provider.dll", "location": "capi"}]}), encoding="utf-8")
+    monkeypatch.setattr(gpu_runtime, "calculate_sha256", lambda *a, **k: "")
+
+    installer = gpu_runtime.GpuRuntimeInstaller(
+        base_dir=tmp_path, ort_module=SimpleNamespace(__file__=str(tmp_path / "ort.py")))
+    installer._root = root
+    installer._staging = root / ".staging"
+    installer._capi = capi
+
+    installer.uninstall()
+
+    assert (capi / "provider.dll").exists()
+
+
+def test_grid_save_updates_the_loaded_baseline_when_disk_already_matches(tmp_path):
+    """B: ディスクと一致したら基準も更新する（次の画像読込を dirty 扱いしない）。"""
+    import grid_view_widget
+    from locale_manager import LocaleManager
+
+    _qt_app()
+    lang = Path(grid_view_widget.__file__).resolve().parent.parent / "lang"
+    cell = grid_view_widget.ImageEditCellWidget(LocaleManager("en", lang))
+    try:
+        a = tmp_path / "a.png"
+        a.write_bytes(b"x")
+        b = tmp_path / "b.png"
+        b.write_bytes(b"x")
+        (tmp_path / "a.txt").write_text("edited", encoding="utf-8")
+        (tmp_path / "b.txt").write_text("from b", encoding="utf-8")
+        cell._image_path = a
+        cell.set_caption_mode(True)
+        cell.caption_edit.setPlainText("edited")      # 別経路が同じ内容を保存済み
+        assert cell._save_caption() is True
+        assert cell._caption_loaded_text == "edited"
+
+        cell._image_path = b
+        cell._load_caption_text()
+        assert cell.caption_edit.toPlainText() == "from b"
+    finally:
+        cell.deleteLater()
+
+
+def test_grid_flush_does_not_overwrite_a_newer_file_with_an_unedited_cell(tmp_path):
+    """C: 未編集のセルは、他経路で保存された新しい内容を上書きしない。"""
+    import grid_view_widget
+    from locale_manager import LocaleManager
+
+    _qt_app()
+    lang = Path(grid_view_widget.__file__).resolve().parent.parent / "lang"
+    cell = grid_view_widget.ImageEditCellWidget(LocaleManager("en", lang))
+    try:
+        image = tmp_path / "a.png"
+        image.write_bytes(b"x")
+        txt = image.with_suffix(".txt")
+        txt.write_text("old", encoding="utf-8")
+        cell._image_path = image
+        cell.set_caption_mode(True)                   # 表示は "old" で読み込み済み
+        txt.write_text("new", encoding="utf-8")        # メイン画面が更新した
+
+        assert cell._save_caption() is True
+        assert txt.read_text(encoding="utf-8") == "new"
+    finally:
+        cell.deleteLater()
+
+
+def test_folder_switch_is_aborted_when_the_caption_cannot_be_saved(monkeypatch, tmp_path):
+    """D: 旧フォルダの編集を保存できないときは切替を中止する。"""
+    app, window, _ = _make_window(monkeypatch, tmp_path)
+    old = tmp_path / "old"
+    old.mkdir()
+    new = tmp_path / "new"
+    new.mkdir()
+    try:
+        image = _image(old / "a.png")
+        txt = image.with_suffix(".txt")
+        txt.write_text("original", encoding="utf-8")
+        monkeypatch.setattr(window, "_is_text_output_mode", lambda: True)
+        window._current_caption_image_path = image
+        window._caption_loaded_text = "original"
+        window.caption_text_edit.setPlainText("edited")
+        window.input_line.setText(str(old))
+
+        real_read = Path.read_text
+
+        def boom(self, *a, **k):
+            if self == txt:
+                raise OSError("locked")
+            return real_read(self, *a, **k)
+
+        monkeypatch.setattr(Path, "read_text", boom)
+        window._handle_folder_drop(str(new))
+
+        assert window.input_line.text() == str(old)          # 切り替わっていない
+        assert window._current_caption_image_path == image
+        assert window.caption_text_edit.toPlainText() == "edited"
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_image_switch_keeps_the_unsaved_caption_when_saving_fails(monkeypatch, tmp_path):
+    app, window, _ = _make_window(monkeypatch, tmp_path)
+    try:
+        a = _image(tmp_path / "a.png")
+        b = _image(tmp_path / "b.png")
+        txt = a.with_suffix(".txt")
+        txt.write_text("original", encoding="utf-8")
+        monkeypatch.setattr(window, "_is_text_output_mode", lambda: True)
+        window._current_caption_image_path = a
+        window._caption_loaded_text = "original"
+        window.caption_text_edit.setPlainText("edited")
+
+        real_read = Path.read_text
+
+        def boom(self, *args, **kwargs):
+            if self == txt:
+                raise OSError("locked")
+            return real_read(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", boom)
+        window._load_caption_for_image(b)
+
+        assert window._current_caption_image_path == a
+        assert window.caption_text_edit.toPlainText() == "edited"
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_undo_uses_the_long_path_aware_existence_check(monkeypatch, tmp_path):
+    """E: 存在判定も長パス変換を通す（見えない既存ファイルを上書きしない）。"""
+    import undo_manager as U
+
+    path = tmp_path / "a.txt"
+    path.write_text("external", encoding="utf-8")
+    action = U.OverwriteFileAction(file_path=path, previous_content="old", new_content="mine")
+
+    monkeypatch.setattr(U, "text_is_file", lambda _p: False)   # 素の exists では見えない状況
+    assert action.redo() is True
+    assert path.read_text(encoding="utf-8") == "mine"
+
+    monkeypatch.undo()
+    path.write_text("external again", encoding="utf-8")
+    assert action.redo() is False
+    assert path.read_text(encoding="utf-8") == "external again"
+
+
+class _FakeKeyring:
+    def __init__(self, values: dict[tuple[str, str], str]):
+        self.values = values
+
+    def get_password(self, service, ref):
+        return self.values.get((service, ref))
+
+    def set_password(self, service, ref, value):
+        self.values[(service, ref)] = value
+
+    def delete_password(self, service, ref):
+        if (service, ref) not in self.values:
+            raise KeyError("not found")
+        del self.values[(service, ref)]
+
+
+def test_restore_secret_puts_back_both_the_keyring_and_the_session(monkeypatch):
+    """G: セッションだけ・keyring だけの状態も編集前へ戻せる。"""
+    import vlm_secrets
+
+    store = {(vlm_secrets._SERVICE, "ref"): "K"}
+    monkeypatch.setattr(vlm_secrets, "keyring", _FakeKeyring(store))
+    monkeypatch.setitem(vlm_secrets._session_store, "ref", "S")
+
+    # 子ダイアログが永続キー P を書いた（セッションは残っている）
+    store[(vlm_secrets._SERVICE, "ref")] = "P"
+    assert vlm_secrets.restore_secret("ref", session_value="S", keyring_value="K") is True
+    assert store[(vlm_secrets._SERVICE, "ref")] == "K"
+    assert vlm_secrets._session_store["ref"] == "S"
+
+    # 新規接続（変更前は未登録）は keyring から消す
+    assert vlm_secrets.restore_secret("ref", session_value=None, keyring_value=None) is True
+    assert (vlm_secrets._SERVICE, "ref") not in store
+    assert "ref" not in vlm_secrets._session_store
+
+
+def test_settings_dialog_snapshots_and_restores_both_secret_layers(monkeypatch):
+    import app_settings
+    import vlm_secrets
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _qt_app()
+    monkeypatch.setattr(vlm_secrets, "persisted_secret", lambda ref: "K")
+    monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "S")
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        vlm_secrets, "restore_secret",
+        lambda ref, *, session_value, keyring_value: calls.append(
+            (ref, session_value, keyring_value)) or True)
+
+    settings = app_settings.load_settings(app_settings.get_default_config())
+    dialog = VlmSettingsDialog(settings, lambda s, k, **kw: k)
+    try:
+        dialog._snapshot_secret({"auth": {"secret_ref": "vlm/custom/x"}})
+        dialog._restore_touched_secrets()
+        assert calls == [("vlm/custom/x", "S", "K")]
+        assert dialog._secret_snapshots == {}
+    finally:
+        dialog.close()

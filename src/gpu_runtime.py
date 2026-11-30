@@ -255,8 +255,12 @@ class GpuRuntimeInstaller:
                         if not own_copy.is_file():
                             log_dbg(f"gpu_runtime: cannot prove ownership of {name}; leaving it")
                             continue
+                        dst_hash = calculate_sha256(dst, 65536)
+                        own_hash = calculate_sha256(own_copy, 65536)
+                        # calculate_sha256() は読み取り失敗で "" を返す。空同士を
+                        # 「一致」とみなすと、内容を確認できないファイルを消してしまう。
                         ours = (dst.stat().st_size == own_copy.stat().st_size
-                                and calculate_sha256(dst, 65536) == calculate_sha256(own_copy, 65536))
+                                and bool(dst_hash) and dst_hash == own_hash)
                         if not ours:
                             log_dbg(f"gpu_runtime: {name} was replaced by something else; leaving it")
                             continue

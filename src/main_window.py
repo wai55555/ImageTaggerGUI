@@ -778,8 +778,13 @@ class MainWindow(QMainWindow):
         same_path = self._current_caption_image_path == image_path
         # Commit any edit still pending in the debounce window for the PREVIOUS image
         # before its path/content is replaced, otherwise the edit is silently lost.
-        if self._current_caption_image_path is not None and not same_path:
-            self._save_current_caption()
+        if (self._current_caption_image_path is not None and not same_path
+                and not self._save_current_caption()):
+            # 保存できないまま別画像の内容で置き換えると編集が失われる。
+            write_debug_log(
+                f"_load_caption_for_image: keeping the unsaved caption instead of "
+                f"loading {image_path.name}")
+            return
         txt_path = image_path.with_suffix('.txt')
         content = ""
         if txt_path.is_file():
@@ -1025,13 +1030,16 @@ class MainWindow(QMainWindow):
         self._display_image_tag_page()
         # Drop the caption editor state too - otherwise a pending edit would later be
         # written back to a file from the old folder / no-longer-selected image.
-        self._save_current_caption()
-        self._caption_save_timer.stop()
-        self._current_caption_image_path = None
-        self._caption_loaded_text = ""
-        self.caption_text_edit.blockSignals(True)
-        self.caption_text_edit.clear()
-        self.caption_text_edit.blockSignals(False)
+        # 保存できなかった編集は消さない（対象パスごと残し、原因を直して再試行できる）。
+        if self._save_current_caption():
+            self._caption_save_timer.stop()
+            self._current_caption_image_path = None
+            self._caption_loaded_text = ""
+            self.caption_text_edit.blockSignals(True)
+            self.caption_text_edit.clear()
+            self.caption_text_edit.blockSignals(False)
+        else:
+            write_debug_log("_clear_image_display: caption could not be saved; keeping the edit")
         if self._image_viewer_dialog:
             self._image_viewer_dialog.close()
 
@@ -1180,7 +1188,9 @@ class MainWindow(QMainWindow):
         self._is_shutting_down = True
         write_debug_log("DEBUG: closeEvent triggered. _is_shutting_down = True")
         # REQ-4.3 / R4-4: 終了時も自動保存のデバウンス中身を取りこぼさない。
-        self._save_current_caption()
+        # 保存に失敗しても終了は妨げない（NFR-12）が、失敗はログに残す。
+        if not self._save_current_caption():
+            write_debug_log("closeEvent: caption could not be saved")
         self.grid_view_widget.flush_pending_edits()
         self.save_current_config()
 
@@ -1352,7 +1362,12 @@ class MainWindow(QMainWindow):
         # （_batch_failed_paths の破棄と同じ方針。どの切替経路でもここを通る）。
         # 先に旧フォルダの未保存編集を確定させ、その EditCaptionAction が新フォルダの
         # 履歴に残らないようにする（残すと切替後の Undo が旧フォルダを書き換える）。
-        self._save_current_caption()
+        # 確定できなければ切替自体を中止する（新画像の読み込みで編集を置き換えない）。
+        if not self._save_current_caption():
+            write_debug_log(f"_handle_folder_drop aborted: caption could not be saved for {folder_path}")
+            self.update_log(self.locale_manager.get_string(
+                "MainWindow", "Busy_Processing_Active"), "orange")
+            return
         self.undo_manager.clear()
         self._update_undo_redo_buttons()
         # フォルダが変わったら「失敗のみ」用のセッション失敗集合は無効。破棄する

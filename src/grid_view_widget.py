@@ -282,6 +282,10 @@ class ImageEditCellWidget(QWidget):
             return True
         if not self._caption_mode or not self._image_path:
             return True
+        # 未編集の欄でディスクを上書きしない（閉じる際の flush が、他経路で保存された
+        # 新しい内容を古い表示で上書きしないように）。
+        if self.caption_edit.toPlainText() == self._caption_loaded_text:
+            return True
         txt_path = tag_utils.get_txt_path(self._image_path)
         new_text = self.caption_edit.toPlainText()
         existed_before = txt_path.is_file()
@@ -299,6 +303,9 @@ class ImageEditCellWidget(QWidget):
                     f"{txt_path.name}: {type(e).__name__}: {e}")
                 return False
         if new_text == old_text:
+            # ディスクと一致したら「保存済み」なので、読み込み済みの基準も更新する
+            # （古いままだと次の画像読込が未保存編集と誤認して読み込みを止める）。
+            self._caption_loaded_text = new_text
             return True
         try:
             # REQ-2.3: 一時ファイル + os.replace で原子的に（REQ-2.7 の (iii) 段）。

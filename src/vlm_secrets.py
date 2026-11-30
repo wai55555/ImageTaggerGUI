@@ -280,6 +280,67 @@ def delete_secret(secret_ref: str) -> bool:
     return removed
 
 
+def persisted_secret(secret_ref: str) -> str | None:
+    """keyring に保存されている値だけを返す（セッション・環境変数を見ない）。
+
+    キャンセル時の復元（`restore_secret`）用。`get_secret` はセッション値を優先する
+    ため、「セッションだけ変わり、keyring には別の値が残っている」状態を読み分けられない。
+    """
+    if not secret_ref or keyring is None:
+        return None
+    for service in (_SERVICE, _LEGACY_SERVICE):
+        try:
+            value = keyring.get_password(service, secret_ref)
+        except Exception as e:  # noqa: BLE001 - backend ごとに例外型が異なる
+            write_debug_log(
+                f"vlm_secrets: could not read the persisted value ({type(e).__name__})")
+            value = None
+        if value:
+            return value
+    return None
+
+
+def restore_secret(secret_ref: str, *, session_value: str | None,
+                   keyring_value: str | None) -> bool:
+    """キャンセル時の復元専用: keyring とセッションを指定状態へ戻す。
+
+    `set_secret` は「persist=False ならセッションだけ」なので、セッション値を戻す
+    だけでは子ダイアログが書いた keyring の値を取り消せない。ここでは両方を明示的に
+    戻す。戻り値は「keyring を意図した状態にできたか」。
+    """
+    if not secret_ref:
+        return True
+    ok = True
+    if keyring is not None:
+        try:
+            if keyring_value is None:
+                for service in (_SERVICE, _LEGACY_SERVICE):
+                    try:
+                        keyring.delete_password(service, secret_ref)
+                    except Exception as e:  # noqa: BLE001 - 未登録/ロック中など
+                        write_debug_log(
+                            f"vlm_secrets: restore delete failed ({type(e).__name__})")
+                for service in (_SERVICE, _LEGACY_SERVICE):
+                    try:
+                        if keyring.get_password(service, secret_ref):
+                            ok = False
+                    except Exception as e:  # noqa: BLE001 - 読み取り不可は「確認できず」
+                        ok = False
+                        write_debug_log(
+                            f"vlm_secrets: restore verification failed ({type(e).__name__})")
+            else:
+                keyring.set_password(_service_for(secret_ref), secret_ref, keyring_value)
+        except Exception as e:  # noqa: BLE001 - 復元は最善努力
+            write_debug_log(f"vlm_secrets: restore failed for a ref: {type(e).__name__}")
+            ok = False
+    with _lock:
+        if session_value is None:
+            _session_store.pop(secret_ref, None)
+        else:
+            _session_store[secret_ref] = session_value
+    return ok
+
+
 def secret_status(secret_ref: str) -> str:
     """UI 表示用: 秘密値の在り処。'keyring' / 'env' / 'session' / 'missing'。"""
     if not secret_ref:
