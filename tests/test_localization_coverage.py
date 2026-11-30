@@ -28,7 +28,10 @@ from locale_manager import (
     normalize_language_code,
 )
 
-LANGS = ["en", "ja", "de", "es", "fr", "ko", "ru", "zh_CN", "zh_TW"]
+LANGS = sorted(path.stem for path in (ROOT / "lang").glob("*.ini"))
+# 言語一覧をテスト側にハードコードしない（R11-7）。lang/*.ini の走査から得た一覧と
+# アプリ側の定数が一致することは test_available_language_codes_* で別途固定している。
+assert LANGS, "lang/*.ini が見つからない"
 # 日本語（ひらがな・カタカナ・漢字）。他言語に混ざっていたらハードコード残り。
 _JA = re.compile(r"[぀-ヿ]")
 
@@ -113,11 +116,13 @@ def test_every_diagnostic_item_and_status_label_is_translated(managers):
     ja = managers["ja"].get_string
     for status in D.DiagStatus:
         assert D.status_label(status, ja) != status.value, status
-    # "DNS / TCP" と "TLS" は日本語でも同じ略語なので、意図的に一致する。
-    acronym_only = {"DNS / TCP", "TLS"}
+    # "TLS" は日本語でも同じ略語なので一致する。一方 "DNS / TCP" は実際には
+    # TCP 接続まで確認しないため、表示を実態（DNS 解決のみ）に合わせている
+    # （REQ-8C.6 / M）。
+    assert D.item_label("TLS", ja) == "TLS"
+    assert D.item_label("DNS / TCP", ja) == "DNS 解決"
     for name in D.DIAG_ITEM_LABEL_KEYS:
-        if name in acronym_only:
-            assert D.item_label(name, ja) == name, name
+        if name in {"TLS", "DNS / TCP"}:
             continue
         assert D.item_label(name, ja) != name, name
 

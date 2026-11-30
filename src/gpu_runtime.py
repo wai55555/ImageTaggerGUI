@@ -185,6 +185,16 @@ class GpuRuntimeInstaller:
             if not planned:
                 raise GpuRuntimeError("gpu_components.json produced no files")
 
+            # REQ-9.5 / R10-2: staging は名前だけで場所を分けないため、同じ name が
+            # 2 回現れると取り違える。計画段階で重複を拒否する。
+            seen: dict[str, str] = {}
+            for item in planned:
+                previous = seen.get(item.name)
+                if previous is not None:
+                    raise GpuRuntimeError(
+                        f"duplicate file name {item.name!r} in gpu_components.json")
+                seen[item.name] = item.location
+
             self._place(planned, log)
             self._write_manifest(spec, planned)
             self._reset_staging(remove_only=True)  # success: nothing left to resume
@@ -234,10 +244,32 @@ class GpuRuntimeInstaller:
                 if not _is_safe_filename(name):
                     log_dbg(f"gpu_runtime: uninstall skipping unsafe capi entry {name!r}")
                     continue
+                dst = self._capi / name
+                backup = dst.with_name(dst.name + ".bak")
+                own_copy = self._root / name
                 try:
-                    (self._capi / name).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    # REQ-9.5 / U-10: 所有を証明できるときだけ操作する。own_copy が
+                    # 無い（壊れた gpu_runtime/ から復旧中など）場合は照合できないため、
+                    # 他者が置いた DLL を消さないように何もしない。
+                    if dst.is_file():
+                        if not own_copy.is_file():
+                            log_dbg(f"gpu_runtime: cannot prove ownership of {name}; leaving it")
+                            continue
+                        dst_hash = calculate_sha256(dst, 65536)
+                        own_hash = calculate_sha256(own_copy, 65536)
+                        # calculate_sha256() は読み取り失敗で "" を返す。空同士を
+                        # 「一致」とみなすと、内容を確認できないファイルを消してしまう。
+                        ours = (dst.stat().st_size == own_copy.stat().st_size
+                                and bool(dst_hash) and dst_hash == own_hash)
+                        if not ours:
+                            log_dbg(f"gpu_runtime: {name} was replaced by something else; leaving it")
+                            continue
+                        dst.unlink(missing_ok=True)
+                    if backup.is_file():
+                        os.replace(backup, dst)
+                        log_dbg(f"gpu_runtime: restored the pre-existing {name} from backup")
+                except OSError as exc:
+                    log_dbg(f"gpu_runtime: could not restore {name} ({exc!r})")
         shutil.rmtree(self._root, ignore_errors=True)
 
     # -- internals ------------------------------------------------------

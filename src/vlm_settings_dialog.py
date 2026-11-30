@@ -21,10 +21,12 @@ from PySide6.QtWidgets import (
 )
 
 import vlm_config
+import vlm_connections
 import vlm_models
 import vlm_profiles
 import vlm_secrets
 import app_settings
+from utils import write_debug_log
 from custom_connection_dialog import CustomConnectionDialog
 from vlm_connections import ConnectionKind, VlmConnection
 from vlm_diagnostics import DiagStatus, format_report_lines, status_label
@@ -90,20 +92,8 @@ _DIALOG_MIN_WIDTH = 520
 _DIALOG_MIN_HEIGHT = 400
 _SCREEN_MARGIN = 80
 
-_BUILTIN_SECRET_REF = {
-    "builtin-gemini": "vlm/gemini/api_key",
-    "builtin-openrouter": "vlm/openrouter/api_key",
-    "builtin-cloudflare": "vlm/cloudflare/api_token",
-    "builtin-groq": "vlm/groq/api_key",
-    "builtin-nvidia": "vlm/nvidia/api_key",
-    # "builtin-mistral": "vlm/mistral/api_key",  # Pixtral内蔵経路は一時停止
-    "builtin-huggingface": "vlm/huggingface/api_token",
-    "builtin-vercel": "vlm/vercel/api_key",
-    "builtin-openai": "vlm/openai/api_key",
-    "builtin-anthropic": "vlm/anthropic/api_key",
-    # "builtin-ovhcloud": "vlm/ovhcloud/api_key",
-}
-
+# REQ-5.9 / R18-7: 正本は vlm_connections.BUILTIN_SECRET_REFS（二重定義しない）。
+_BUILTIN_SECRET_REF = vlm_connections.BUILTIN_SECRET_REFS
 # 各サービスの「APIキー取得ページ」。key_url が直接キー作成ページ、login_url は
 # 未ログイン時に案内する入口。instructions_key は locale の説明文キー。
 _PROVIDER_KEY_INFO = {
@@ -193,6 +183,7 @@ class VlmSettingsDialog(QDialog):
         self.setMinimumWidth(_DIALOG_MIN_WIDTH)
         self._build()
         self._load()
+        self._warn_about_broken_config_files()
         # スクロール領域は使わない(過去に導入したが、ウィンドウの手動拡縮に内容が
         # 追従しない・幅も高さも self.sizeHint() が中身の自然なサイズを反映しなく
         # なる等の表示バグの元だった)。自然なサイズのまま開き、画面より大きい
@@ -212,6 +203,19 @@ class VlmSettingsDialog(QDialog):
     def _opts(self, prefix: str, keys: list[str]) -> list[tuple[str, str]]:
         """保存値 key と locale から引いた表示ラベルの組にする（[Vlm] <prefix>_<key>）。"""
         return [(k, self._t("Vlm", f"{prefix}_{k}")) for k in keys]
+
+    def _warn_about_broken_config_files(self) -> None:
+        """REQ-4.2: 壊れた VLM JSON を「空として開いた」ように見せない。
+
+        読み込めなかったファイル名を明示し、保存時にはバックアップすることを伝える。
+        """
+        problems = vlm_config.load_problems()
+        if not problems:
+            return
+        names = ", ".join(sorted(problems))
+        QMessageBox.warning(
+            self, self._t("Vlm", "Settings_Title"),
+            self._t("Vlm", "Config_Broken_Message", names=names))
 
     def _build(self) -> None:
         root = QVBoxLayout(self)
@@ -955,7 +959,12 @@ class VlmSettingsDialog(QDialog):
         _select(self.sentence_combo, self._vlm.sentence_mode)
         _select(self.charname_combo, self._vlm.character_name_mode)
         _select(self.markdown_combo, self._vlm.markdown)
-        _select(self.language_combo, self._vlm.language or "en")
+        # REQ-5.8 / R5-6: ダイアログが知らない言語（手編集された値）は、選択肢に
+        # 足して往復させる。保存のついでに "en" へ戻さない。
+        _wanted_language = self._vlm.language or "en"
+        if self.language_combo.findData(_wanted_language) < 0:
+            self.language_combo.addItem(str(_wanted_language), _wanted_language)
+        _select(self.language_combo, _wanted_language)
         self.max_tokens.setValue(int(self._vlm.max_output_tokens))
         self._on_prompt_mode_changed()
         # 経路行の有効状態は _rebuild_routes -> _apply_route_states で反映済み。
@@ -1054,11 +1063,87 @@ class VlmSettingsDialog(QDialog):
             idx = self.custom_select.findData(self._vlm.selected_connection_id)
             if idx >= 0:
                 self.custom_select.setCurrentIndex(idx)
+            else:
+                # REQ-5.8 / R7-11: 一覧に無い id を先頭項目へ黙って差し替えない。
+                # 選択なしのままにし、保存時に検証で止める（利用者に明示される）。
+                self.custom_select.setCurrentIndex(-1)
+
+    def _remember_new_secret(self, ref: str) -> None:
+        """新しく作られた secret_ref を「変更前は未登録」として控える（R4-3）。"""
+        if not ref:
+            return
+        if not hasattr(self, "_secret_snapshots"):
+            self._secret_snapshots: dict[str, tuple[str | None, str | None, bool]] = {}
+        # 新規接続の ref は一意なので「変更前は未登録」と確認できている扱い。
+        self._secret_snapshots.setdefault(ref, (None, None, True))
+
+    @staticmethod
+    def _secret_ref_of(connection: dict | None) -> str:
+        if not isinstance(connection, dict):
+            return ""
+        auth = connection.get("auth")
+        return str(auth.get("secret_ref") or "") if isinstance(auth, dict) else ""
+
+    def _snapshot_secret(self, *connections: dict | None) -> None:
+        """REQ-5.3 / R4-3: 子ダイアログが keyring へ書く前の値を控える。
+
+        親をキャンセルしたら元へ戻せるようにする（子の OK 時点で確定した鍵が
+        親のキャンセルで宙に浮く不整合を防ぐ）。
+        """
+        if not hasattr(self, "_secret_snapshots"):
+            self._secret_snapshots: dict[str, tuple[str | None, str | None, bool]] = {}
+        for connection in connections:
+            if not isinstance(connection, dict):
+                continue
+            auth = connection.get("auth")
+            ref = str(auth.get("secret_ref") or "") if isinstance(auth, dict) else ""
+            if not ref or ref in self._secret_snapshots:
+                continue
+            # セッション値と keyring 値を別々に控える（get_secret はセッション優先で
+            # keyring の実値を隠すため、persisted_secret で直接読む）。
+            keyring_known, keyring_value = vlm_secrets.read_persisted_secret(ref)
+            # セッションは「生の値」を控える（get_secret は keyring の値を返すことがあり、
+            # それをセッションへ書き戻すと keyring 更新後も古い値が優先されてしまう）。
+            self._secret_snapshots[ref] = (
+                vlm_secrets.session_secret(ref),
+                keyring_value,
+                keyring_known,
+            )
+
+    def _restore_touched_secrets(self) -> None:
+        """キャンセル時に、子ダイアログが触った secret_ref を元へ戻す（R4-3）。
+
+        セッション値と keyring 値の両方を編集前の状態へ戻す（子は accept 前に
+        keyring へ書くため、片方だけ戻すと再起動後に取り消した鍵が使われる）。
+        戻せなかった ref は記録として残し、次のキャンセルで再試行できるようにする。
+        """
+        remaining: dict[str, tuple[str | None, str | None, bool]] = {}
+        for ref, (session_value, keyring_value, keyring_known) in getattr(
+                self, "_secret_snapshots", {}).items():
+            try:
+                restored = vlm_secrets.restore_secret(
+                    ref, session_value=session_value, keyring_value=keyring_value,
+                    keyring_known=keyring_known)
+            except Exception as e:  # noqa: BLE001 - 後始末は失敗しても続行する
+                write_debug_log(f"vlm settings: could not restore secret {ref}: {e}")
+                restored = False
+            if not restored:
+                remaining[ref] = (session_value, keyring_value, keyring_known)
+                write_debug_log(
+                    f"vlm settings: secret {ref} could not be fully restored; keeping the record")
+        self._secret_snapshots = remaining
 
     def _add_custom(self) -> None:
         dlg = CustomConnectionDialog(self._t, None, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_connection():
-            self._custom_connections.append(dlg.result_connection())
+        added = None
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            added = dlg.result_connection()
+        if added:
+            # REQ-5.3 / R4-3: 子は accept 前に keyring へ書くため、事後に値を読むと
+            # 「書き込み後」を控えてしまう。新規接続の secret_ref は一意なので、
+            # 変更前は必ず未登録（None）として扱えばキャンセル時に削除できる。
+            self._remember_new_secret(self._secret_ref_of(added))
+            self._custom_connections.append(added)
             self._refresh_custom_list()
 
     def _edit_custom(self) -> None:
@@ -1068,9 +1153,16 @@ class VlmSettingsDialog(QDialog):
         current = next((c for c in self._custom_connections if c["connection_id"] == cid), None)
         if current is None:
             return
+        # 子は accept 前に keyring を書き換えるので、exec の前に控える。
+        self._snapshot_secret(current)
         dlg = CustomConnectionDialog(self._t, current, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_connection():
+        updated = None
+        if dlg.exec() == QDialog.DialogCode.Accepted:
             updated = dlg.result_connection()
+        if updated:
+            # 新しい ref に切り替わった場合に備え、未知の ref だけを「未登録」として控える
+            # （既に exec 前に控えた ref は上書きしない）。
+            self._remember_new_secret(self._secret_ref_of(updated))
             self._custom_connections = [updated if c["connection_id"] == cid else c
                                         for c in self._custom_connections]
             self._refresh_custom_list()
@@ -1293,18 +1385,6 @@ class VlmSettingsDialog(QDialog):
             QMessageBox.warning(self, self._t("Vlm", "Settings_Exec_Mode"),
                                 self._t("Vlm", "Settings_Custom_Select_Required"))
             return
-        v.model_profile_id = self.profile_combo.currentData() or v.model_profile_id
-        v.execution_mode = "custom_single" if custom_mode else "builtin_fallback"
-        v.selected_connection_id = (
-            (selected_custom_id or "") if custom_mode else v.selected_connection_id)
-        v.strict_identity = self.strict_check.isChecked()
-        v.prompt_mode = self.prompt_mode_combo.currentData() or "standard"
-        v.detail_level = self.detail_combo.currentData()
-        v.sentence_mode = self.sentence_combo.currentData()
-        v.character_name_mode = self.charname_combo.currentData()
-        v.markdown = self.markdown_combo.currentData()
-        v.language = self.language_combo.currentData() or "en"
-        v.max_output_tokens = int(self.max_tokens.value())
         # 経路の順序＝有効集合。▲▼ で決めた self._route_order のうち、有効チェックが
         # 入っている provider だけを、その順で connection_order に書く。
         enabled_providers = [self._route_rows[cid]["conn"].provider_id
@@ -1314,16 +1394,39 @@ class VlmSettingsDialog(QDialog):
             QMessageBox.warning(self, self._t("Vlm", "Settings_Routes"),
                                 self._t("Vlm", "Settings_Route_Select_Required"))
             return
+
+        # REQ-5.3 / R7-10・R11-9: 検証が全て通るまで共有オブジェクトを変更しない。
+        # 変更はすべてローカルの pending に溜め、保存成功時にだけ適用する。
+        pending = {
+            "model_profile_id": self.profile_combo.currentData() or v.model_profile_id,
+            "execution_mode": "custom_single" if custom_mode else "builtin_fallback",
+            "selected_connection_id": (
+                (selected_custom_id or "") if custom_mode else v.selected_connection_id),
+            "strict_identity": self.strict_check.isChecked(),
+            "prompt_mode": self.prompt_mode_combo.currentData() or "standard",
+            "detail_level": self.detail_combo.currentData(),
+            "sentence_mode": self.sentence_combo.currentData(),
+            "character_name_mode": self.charname_combo.currentData(),
+            "markdown": self.markdown_combo.currentData(),
+            "language": self.language_combo.currentData() or "en",
+            "max_output_tokens": int(self.max_tokens.value()),
+        }
         if enabled_providers:
-            v.connection_order = ",".join(enabled_providers)
+            pending["connection_order"] = ",".join(enabled_providers)
         # API キーは「APIキー登録」ボタン経由で即時保存されるので、ここでは扱わない。
 
+        before = {name: getattr(v, name) for name in pending}
+        for name, value in pending.items():
+            setattr(v, name, value)
         saved = vlm_config.save_settings_transaction(
             self._custom_connections,
             config_path=app_settings.CONFIG_PATH,
             save_config_callback=lambda: app_settings.save_config(self._settings),
         )
         if not saved:
+            # ファイル側はトランザクションが巻き戻す。メモリ側も同じ状態へ戻す。
+            for name, value in before.items():
+                setattr(v, name, value)
             QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
                                  self._t("Vlm", "Settings_Save_Failed"))
             return
@@ -1334,7 +1437,9 @@ class VlmSettingsDialog(QDialog):
         """Close/Cancelでダイアログだけの変更を元へ戻す。
 
         APIキー登録・接続確認は即時保存の操作なので、その結果を保持する。
+        REQ-5.3 / R4-3: 子ダイアログが keyring へ書いた分は、ここで元へ戻す。
         """
+        self._restore_touched_secrets()
         immediate = {"verified_bindings", "cloudflare_account_id", "anthropic_workspace_id"}
         ordered_profiles = vlm_config.all_profiles()
         valid_profile_ids = {p.profile_id for p in ordered_profiles}

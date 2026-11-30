@@ -62,6 +62,14 @@ def _load_dotenv() -> None:
 
     内蔵プロバイダーぶんのキーをダイアログで登録する代わりに `.env` 一枚で済ませられる。
     既に設定済みの環境変数は上書きしない。値の `"..."` / `'...'` は外す。
+
+    REQ-D6: 取り込むのは**アプリが実際に参照するキーだけ**（許可リスト）。
+    これが無いと、敵対的フォルダの `.env` が REQUESTS_CA_BUNDLE / SSL_CERT_FILE を
+    設定して TLS 検証を無効化できてしまう。許可リストは鍵解決の定義
+    (`_ENV_ALIASES`) と `PIXAI_VLM_*` の慣習名から生成する（別名が増えても自動追随）。
+
+    REQ-D7: BOM 付きの `.env`（メモ帳等で保存）でも先頭行のキーが無効にならないよう
+    `utf-8-sig` で読む。
     """
     try:
         from constants import BASE_DIR
@@ -75,11 +83,12 @@ def _load_dotenv() -> None:
             continue
         seen.add(p)
         try:
-            with open(p, "r", encoding="utf-8") as f:
+            with open(p, "r", encoding="utf-8-sig") as f:
                 lines = f.readlines()
         except OSError as e:  # pragma: no cover
             write_debug_log(f"vlm_secrets: cannot read {p}: {e}")
             continue
+        skipped = 0
         for raw in lines:
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -89,11 +98,18 @@ def _load_dotenv() -> None:
             key, _, val = line.partition("=")
             key = key.strip()
             val = _unquote_dotenv_value(val.strip())
-            if key and key not in os.environ:
+            if not key:
+                continue
+            if not _dotenv_key_allowed(key):
+                skipped += 1
+                continue
+            if key not in os.environ:
                 os.environ[key] = val
+        if skipped:
+            write_debug_log(
+                f"vlm_secrets: ignored {skipped} .env key(s) the app does not read "
+                f"({os.path.basename(p)})")
 
-
-_load_dotenv()
 
 # secret_ref -> 環境変数名 の対応（既知の内蔵接続用）。未知の ref は
 # "PIXAI_VLM_" + ref を英大文字化した名前も試す。
@@ -108,8 +124,41 @@ _ENV_ALIASES = {
     "vlm/vercel/api_key": ("AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_API_KEY"),
     "vlm/openai/api_key": ("OPENAI_API_KEY",),
     "vlm/anthropic/api_key": ("ANTHROPIC_API_KEY",),
+    # xai だけ慣習名が漏れていた（R18-5）。vlm_connections の secret_ref・設定
+    # ダイアログの _PROVIDER_KEY_INFO・プロファイルエディタの4箇所でプロバイダ集合を
+    # 列挙しており、ここだけが欠けていた。keyring 経路は secret_ref 直接なので正常。
+    "vlm/xai/api_key": ("XAI_API_KEY",),
     # "vlm/ovhcloud/api_key": ("OVH_AI_ENDPOINTS_ACCESS_TOKEN", "OVHCLOUD_API_KEY"),
 }
+
+# 秘密値ではないが、アプリが直接 os.environ から読む設定（vlm_config.build_connection_map）。
+# .env 利用者の既存運用を壊さないよう、これらも取り込み許可リストに入れる。
+_DOTENV_NON_SECRET_KEYS: frozenset[str] = frozenset(
+    {"CLOUDFLARE_ACCOUNT_ID", "ANTHROPIC_WORKSPACE_ID"})
+
+# `_env_candidates()` が生成する慣習名の接頭辞。すべての secret_ref は `vlm/...`
+# なので generic 名は `PIXAI_VLM_*` になる（内蔵接続もカスタム `vlm/custom/<id>` も同じ）。
+_DOTENV_GENERIC_PREFIX = "PIXAI_VLM_"
+
+
+def _dotenv_allowed_keys() -> frozenset[str]:
+    """`.env` から取り込んでよいキー名（REQ-D6）。
+
+    固定リストとして二重管理せず、鍵解決が参照する定義（`_ENV_ALIASES` の値）と、
+    非秘密の参照キーから生成する。REQ-F8 で別名が増えても自動で追随する。
+    """
+    return frozenset(
+        {name for names in _ENV_ALIASES.values() for name in names}
+        | _DOTENV_NON_SECRET_KEYS)
+
+
+def _dotenv_key_allowed(key: str) -> bool:
+    """許可リスト本体。`PIXAI_VLM_*`（`_env_candidates()` の慣習名）は接頭辞で許可する。"""
+    return key in _dotenv_allowed_keys() or key.startswith(_DOTENV_GENERIC_PREFIX)
+
+
+# `_ENV_ALIASES` と許可リストの定義後に読み込む（許可リストを参照するため）。
+_load_dotenv()
 
 _lock = threading.Lock()
 _session_store: dict[str, str] = {}
@@ -231,6 +280,97 @@ def delete_secret(secret_ref: str) -> bool:
     return removed
 
 
+def session_secret(secret_ref: str) -> str | None:
+    """セッション中だけ保持している値をそのまま返す（keyring・env を見ない）。
+
+    復元の snapshot 用。`get_secret` は keyring の値を返すことがあるため、それを
+    セッション値として記録すると、キャンセル後に「keyring を更新しても古い値が
+    優先される」状態を作ってしまう。
+    """
+    if not secret_ref:
+        return None
+    with _lock:
+        return _session_store.get(secret_ref) or None
+
+
+def read_persisted_secret(secret_ref: str) -> tuple[bool, str | None]:
+    """keyring の値だけを読む。戻り値は `(読めたか, 値)`。
+
+    「未登録（None）を確認できた」と「読み取り失敗で分からない」を区別する。
+    復元でこの区別を潰すと、読めなかっただけの既存キーを未登録と誤認して消してしまう。
+    """
+    if not secret_ref or keyring is None:
+        return True, None
+    for service in (_SERVICE, _LEGACY_SERVICE):
+        try:
+            value = keyring.get_password(service, secret_ref)
+        except Exception as e:  # noqa: BLE001 - backend ごとに例外型が異なる
+            write_debug_log(
+                f"vlm_secrets: could not read the persisted value ({type(e).__name__})")
+            return False, None
+        if value:
+            return True, value
+    return True, None
+
+
+def persisted_secret(secret_ref: str) -> str | None:
+    """keyring に保存されている値だけを返す（読めない場合は None）。
+
+    区別が必要な呼び出し（復元の snapshot）は `read_persisted_secret` を使う。
+    """
+    return read_persisted_secret(secret_ref)[1]
+
+
+def restore_secret(secret_ref: str, *, session_value: str | None,
+                   keyring_value: str | None, keyring_known: bool = True) -> bool:
+    """キャンセル時の復元専用: keyring とセッションを指定状態へ戻す。
+
+    `set_secret` は「persist=False ならセッションだけ」なので、セッション値を戻す
+    だけでは子ダイアログが書いた keyring の値を取り消せない。ここでは両方を明示的に
+    戻す。戻り値は「keyring を意図した状態にできたか」。
+    """
+    if not secret_ref:
+        return True
+    ok = True
+    if not keyring_known:
+        # 変更前の keyring 値を確認できていない。未登録と決めつけて削除せず、
+        # セッションだけ戻して「完全復元できなかった」と報告する。
+        with _lock:
+            if session_value is None:
+                _session_store.pop(secret_ref, None)
+            else:
+                _session_store[secret_ref] = session_value
+        return False
+    if keyring is not None:
+        try:
+            if keyring_value is None:
+                for service in (_SERVICE, _LEGACY_SERVICE):
+                    try:
+                        keyring.delete_password(service, secret_ref)
+                    except Exception as e:  # noqa: BLE001 - 未登録/ロック中など
+                        write_debug_log(
+                            f"vlm_secrets: restore delete failed ({type(e).__name__})")
+                for service in (_SERVICE, _LEGACY_SERVICE):
+                    try:
+                        if keyring.get_password(service, secret_ref):
+                            ok = False
+                    except Exception as e:  # noqa: BLE001 - 読み取り不可は「確認できず」
+                        ok = False
+                        write_debug_log(
+                            f"vlm_secrets: restore verification failed ({type(e).__name__})")
+            else:
+                keyring.set_password(_service_for(secret_ref), secret_ref, keyring_value)
+        except Exception as e:  # noqa: BLE001 - 復元は最善努力
+            write_debug_log(f"vlm_secrets: restore failed for a ref: {type(e).__name__}")
+            ok = False
+    with _lock:
+        if session_value is None:
+            _session_store.pop(secret_ref, None)
+        else:
+            _session_store[secret_ref] = session_value
+    return ok
+
+
 def secret_status(secret_ref: str) -> str:
     """UI 表示用: 秘密値の在り処。'keyring' / 'env' / 'session' / 'missing'。"""
     if not secret_ref:
@@ -254,25 +394,44 @@ def secret_status(secret_ref: str) -> str:
 _keyring_probe: bool | None = None
 
 
+def persist_choice_from_checkbox(checked: bool, enabled: bool) -> tuple[bool, bool]:
+    """「永続保存」チェックボックスの状態を `(persist, drop_existing)` に解釈する。
+
+    REQ-D8(b): keyring プローブが失敗すると、ダイアログはチェックボックスを
+    **未チェックかつ無効**にする。その False を「利用者がセッション限定へ切替えた」
+    と解釈して delete_secret を呼ぶと、後で keyring が回復した環境で既存の永続キーが
+    実際に削除される。無効化されている場合は利用者の意思ではないので、削除分岐へ入らない。
+    """
+    if not enabled:
+        return checked, False
+    return checked, not checked
+
+
 def keyring_available() -> bool:
     """OS の秘密情報ストレージが「実際に使えるか」。
 
     `import keyring` が通っても、バックエンドが無い環境では
     `keyring.backends.fail.Keyring`（priority<=0）が返り、`set_password` は例外になる。
-    モジュールの有無ではなく、使えるバックエンドがあるかを見る（結果は一度だけ判定）。
+    モジュールの有無ではなく、使えるバックエンドがあるかを見る。
+
+    REQ-D8(a): **失敗を固定しない**。成功だけをキャッシュし、失敗は次回の呼び出しで
+    再プローブする。初回の一時的な失敗（バックエンドの起動遅れ、ロック等）が
+    プロセス中ずっと「永続保存不可」として残り、回復後も保存できなくなるのを避ける
+    （非正のキャッシュは保存操作の時点の再試行を潰す）。
     """
     global _keyring_probe
-    if _keyring_probe is not None:
-        return _keyring_probe
+    if _keyring_probe:
+        return True
     if keyring is None:
-        _keyring_probe = False
         return False
     try:
         backend = keyring.get_keyring()
         module = (type(backend).__module__ or "").lower()
         priority = float(getattr(backend, "priority", 1) or 0)
-        _keyring_probe = ("fail" not in module) and priority > 0
+        available = ("fail" not in module) and priority > 0
     except Exception as e:  # pragma: no cover - 環境依存
         write_debug_log(f"vlm_secrets: keyring backend probe failed: {type(e).__name__}")
-        _keyring_probe = False
-    return _keyring_probe
+        return False
+    if available:
+        _keyring_probe = True
+    return available

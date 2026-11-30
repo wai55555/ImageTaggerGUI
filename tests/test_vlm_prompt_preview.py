@@ -40,8 +40,9 @@ def test_custom_prompt_replaces_default_settings() -> None:
     assert preview.custom_system_prompt_active
     prompt_settings = [item for item in preview.settings if item.destination == "prompt"]
     assert prompt_settings
-    assert not next(item for item in prompt_settings if item.name == "prompt_mode").overridden
-    assert all(item.overridden for item in prompt_settings if item.name != "prompt_mode")
+    # REQ-8C.7 / P: custom_system_prompt が有効なら prompt_mode も上書きされる。
+    assert next(item for item in prompt_settings if item.name == "prompt_mode").overridden
+    assert all(item.overridden for item in prompt_settings)
 
 
 def test_prompt_mode_preview_uses_the_same_builders() -> None:

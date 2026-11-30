@@ -1,30 +1,42 @@
-from pathlib import Path
 import csv
 import json
 import os
-import requests
+import re
 import threading
-from dataclasses import dataclass
-from typing import Callable, Sequence
 from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Sequence
+from urllib.parse import urlparse
 
+import requests
 from PySide6.QtCore import QObject, Signal, Slot
 
-from utils import write_debug_log, calculate_sha256, GetString, default_get_string_fallback
-from text_io import atomic_write_text
-from constants import (
-    DOWNLOAD_URLS, MODEL_PATH, TAGS_CSV_PATH, MODEL_POINTER_PATH
-)
+import caption_core
+import model_registry
+import tag_utils
+import tagging_core
 from app_settings import AppSettings, update_model_verification_status
+from constants import DOWNLOAD_URLS, MODEL_PATH, MODEL_POINTER_PATH, TAGS_CSV_PATH
 from get_pointer_huggingface import get_model_info_from_pointer
 from tagging_core import (
-    setup_tagger_from_settings, process_image_loop, get_image_paths_recursive,
-    FileChange, OverwriteDecision, parse_target_mode, filter_target_images,
     TAGS_CSV_COLUMN_COUNTS,
+    FileChange,
+    OverwriteDecision,
+    filter_target_images,
+    get_image_paths_recursive,
+    parse_target_mode,
+    process_image_loop,
+    setup_tagger_from_settings,
 )
-import tagging_core
-import model_registry
-import caption_core
+from text_io import atomic_write_text, read_text
+from utils import (
+    GetString,
+    calculate_sha256,
+    default_get_string_fallback,
+    write_debug_log,
+)
+
 
 def _looks_like_tags_csv(data: bytes) -> bool:
     """Cheap sanity check for the downloaded selected_tags.csv: a header naming the tag
@@ -111,6 +123,75 @@ class FileDownloadResult:
 
     def __bool__(self) -> bool:
         return self.ok
+
+
+# --- REQ-7.1 / 7.2 / 7.3: マニフェスト由来の入力検証 ------------------------------
+#
+# `model_config.json` は「利用者がフォルダを置く」拡張点なので、network.files の
+# キー（書き込み先の相対パス）と URL を GPU 経路と同水準に検証する。
+# GPU 側の `_is_safe_filename` は単一コンポーネント前提で、Florence の
+# `onnx/vision_encoder_quantized.onnx` を通せないため、ここでは「安全な相対パス」
+# を許可する別の述語を使う（§1.2 の訂正版）。
+
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+
+
+def _is_safe_relative_path(name: object) -> bool:
+    """network.files のキーが「安全な相対パス」か（REQ-7.1）。
+
+    許可: `onnx/vision_encoder_quantized.onnx` のような通常の相対パス。
+    拒否: 絶対パス、ドライブレター、`..` コンポーネント、空コンポーネント、
+    末尾の区切り、空文字。
+    """
+    if not isinstance(name, str):
+        return False
+    raw = name.strip()
+    if not raw or raw != name:
+        return False
+    if _DRIVE_PREFIX.match(raw):
+        return False
+    normalized = raw.replace("\\", "/")
+    if normalized.startswith("/"):
+        return False
+    if normalized.endswith("/"):
+        return False
+    parts = normalized.split("/")
+    return not any(part in ("", ".", "..") for part in parts)
+
+
+# 同梱モデルの URL は Hugging Face（huggingface.co / CDN / *.hf.co）だけ。
+_ALLOWED_MODEL_HOST_SUFFIXES = (".huggingface.co", ".hf.co")
+
+
+def _is_allowed_model_url(url: object) -> bool:
+    """models の URL が https かつ想定ホスト（Hugging Face）か（REQ-7.3）。"""
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host == "huggingface.co":
+        return True
+    return any(host.endswith(suffix) for suffix in _ALLOWED_MODEL_HOST_SUFFIXES)
+
+
+def _is_inside_directory(path: Path, directory: Path) -> bool:
+    """resolve した書き込み先が `directory`（も resolve 済み）の配下か（REQ-7.2）。
+
+    U-9 の決定どおり、リンク自体は拒否せず resolve 先の配下判定だけで弾く。
+    """
+    try:
+        resolved = path.resolve()
+        base = directory.resolve()
+    except OSError:
+        return False
+    return resolved == base or base in resolved.parents
 
 
 class DownloaderWorker(QObject):
@@ -494,6 +575,30 @@ class DownloaderWorker(QObject):
             hash_verified_names: list[str] = [hash_verified_raw]
         else:
             hash_verified_names = list(hash_verified_raw) if hash_verified_raw else []
+
+        # REQ-7.1 / 7.2 / 7.3: 書き込み先と URL を検証してから 1 バイトも書かない。
+        # 弾いた対象はログに残す（黙ってスキップしない。NFR-3）。
+        rejected_names = [name for name in files if not _is_safe_relative_path(name)]
+        rejected_urls = [
+            f"{name}: {url}" for name, url in files.items()
+            if _is_safe_relative_path(name) and not _is_allowed_model_url(url)
+        ]
+        rejected_verified = [name for name in hash_verified_names
+                             if not _is_safe_relative_path(name)]
+        unsafe_targets = [
+            name for name in files
+            if _is_safe_relative_path(name)
+            and not _is_inside_directory(model_dir / name, model_dir)
+        ]
+        if rejected_names or rejected_urls or rejected_verified or unsafe_targets:
+            write_debug_log(
+                "DownloaderWorker: manifest rejected before downloading: "
+                f"unsafe names={rejected_names}, unsafe urls={rejected_urls}, "
+                f"unsafe verified={rejected_verified}, escaping targets={unsafe_targets}")
+            self.log_message.emit(
+                self.get_string("Workers", "DownloaderWorker_Error_UnsafeManifest"), "red")
+            return False
+
         self._hash_verified_files = {model_dir / name for name in hash_verified_names}
 
         expected_sha_by_path: dict[Path, str] = {}
@@ -503,7 +608,15 @@ class DownloaderWorker(QObject):
             if not url:
                 pointer_failures.append(name)
                 continue
+            # REQ-7.4: /resolve/main/ -> /raw/main/ の置換が効いた場合だけポインターを
+            # 取りに行く。効かない URL で実ファイルを丸ごと読む経路を作らない。
             pointer_url = url.replace("/resolve/main/", "/raw/main/")
+            if pointer_url == url:
+                write_debug_log(
+                    f"DownloaderWorker: {name}: URL has no /resolve/main/ segment; "
+                    "skipping pointer lookup")
+                pointer_failures.append(name)
+                continue
             expected_sha256, expected_size = get_model_info_from_pointer(pointer_url, self.get_string)
             if expected_sha256 and expected_size:
                 file_path = model_dir / name
@@ -742,10 +855,10 @@ class TaggerThreadWorker(QObject):
         self._stop_event.set()
 
     def is_stopped(self) -> bool:
-        is_set = self._stop_event.is_set()
-        if is_set:
-            write_debug_log(f"DEBUG: {type(self).__name__}.is_stopped() returning True.")
-        return is_set
+        # REQ-H7: this is polled once per item and after a stop request; logging every
+        # poll spams the debug log and contends the log lock. `stop()` already records
+        # the transition once, so the polling path stays silent like the other workers.
+        return self._stop_event.is_set()
 
     def _mark_model_as_unverified(self):
         try:
@@ -761,6 +874,10 @@ class TaggerThreadWorker(QObject):
         self.running_state_changed.emit(True)
         write_debug_log(str(self.get_string("Workers", "TaggerThreadWorker_Tagging_Process_Start")), self.get_string)
         failed: list[Path] = []
+        # REQ-C1: 致命的例外でループが中断しても、それまでに書いたファイルの Undo 情報を
+        # 失わないよう、書き込みごとにここへも FileChange が積まれる。
+        changed_files: list = []
+        completion_emitted = False
         try:
             tagger, settings_dict = setup_tagger_from_settings(self._settings, self.get_string)
             if not tagger or not settings_dict:
@@ -823,8 +940,10 @@ class TaggerThreadWorker(QObject):
                 get_string=self.get_string,
                 progress_cb=self.progress_update.emit,
                 failed_paths=failed,
+                changes_out=changed_files,
             )
             self.batch_completed.emit(changed_files)
+            completion_emitted = True
             self.batch_failed.emit(failed)
             
         except Exception as e:
@@ -832,6 +951,10 @@ class TaggerThreadWorker(QObject):
             error_message = self.get_string("Workers", "TaggerThreadWorker_Fatal_Exception", type_e_name=type(e).__name__, e=e, traceback_exc=traceback.format_exc())
             self.log_message.emit(error_message, "red")
             write_debug_log(str(self.get_string("Workers", "TaggerThreadWorker_Runtime_Exception", e=e, traceback_exc=traceback.format_exc())), self.get_string)
+            # REQ-C1: VLM ワーカーの finally 方式に揃え、致命的例外でも処理済み分の
+            # FileChanges を載せて完了シグナルを発行する（未処理分は完了扱いにしない）。
+            if not completion_emitted:
+                self.batch_completed.emit(changed_files)
             self.batch_failed.emit(failed)
         
         finally:
@@ -888,6 +1011,9 @@ class CaptionerThreadWorker(QObject):
         write_debug_log(str(self.get_string("Workers", "TaggerThreadWorker_Start")), self.get_string)
         self.running_state_changed.emit(True)
         failed: list[Path] = []
+        # REQ-C1: 致命的例外でも処理済み分の Undo 情報を失わない（tagging 側と同じ）。
+        changed_files: list = []
+        completion_emitted = False
         try:
             captioner, settings_dict = caption_core.setup_captioner_from_settings(self._settings, self.get_string)
             if not captioner or not settings_dict:
@@ -935,8 +1061,10 @@ class CaptionerThreadWorker(QObject):
                 get_string=self.get_string,
                 progress_cb=self.progress_update.emit,
                 failed_paths=failed,
+                changes_out=changed_files,
             )
             self.batch_completed.emit(changed_files)
+            completion_emitted = True
             self.batch_failed.emit(failed)
 
         except Exception as e:
@@ -944,6 +1072,9 @@ class CaptionerThreadWorker(QObject):
             error_message = self.get_string("Workers", "TaggerThreadWorker_Fatal_Exception", type_e_name=type(e).__name__, e=e, traceback_exc=traceback.format_exc())
             self.log_message.emit(error_message, "red")
             write_debug_log(str(self.get_string("Workers", "TaggerThreadWorker_Runtime_Exception", e=e, traceback_exc=traceback.format_exc())), self.get_string)
+            # REQ-C1: 致命的例外でも処理済み分の FileChanges を載せて完了シグナルを発行する。
+            if not completion_emitted:
+                self.batch_completed.emit(changed_files)
             self.batch_failed.emit(failed)
 
         finally:
@@ -968,32 +1099,42 @@ class TagLoader(QObject):
         self._stop_event.set()
 
     def is_stopped(self):
-        is_set = self._stop_event.is_set()
-        if is_set:
-            write_debug_log(f"DEBUG: {type(self).__name__}.is_stopped() returning True.")
-        return is_set
+        # REQ-H7: no per-poll debug log (see TaggerThreadWorker.is_stopped).
+        return self._stop_event.is_set()
 
     def run(self):
         write_debug_log(str(self.get_string("Workers", "TagLoader_Start", folder=self.folder)), self.get_string)
         counter: Counter[str] = Counter()
-        files = list(self.folder.rglob("*.txt"))
+        # REQ-H3/REQ-H4: only image sidecars, in a stable (sorted) order.
+        files = tag_utils.get_sidecar_txt_paths(self.folder)
+        failed_files = 0
         try:
             for txt in files:
                 if self.is_stopped():
                     break
                 try:
-                    with open(txt, "r", encoding="utf-8") as f:
-                        tags = [t.strip() for t in f.read().split(",") if t.strip()]
-                        counter.update(tags)
+                    # REQ-B4: BOM 付きの .txt でも先頭タグを別タグ扱いしない。
+                    content = read_text(txt, encoding="utf-8-sig")
+                    tags = [t.strip() for t in content.split(",") if t.strip()]
+                    counter.update(tags)
                 except Exception as e:
+                    failed_files += 1
                     write_debug_log(str(self.get_string("Workers", "TagLoader_TXT_Load_Failed", txt_name=txt.name, e=e)), self.get_string)
-            
+            if failed_files and not self.is_stopped():
+                # REQ-8C.3 / R7-2: 「読めなかった」を「空フォルダ」と区別して
+                # 利用者へ 1 行だけ知らせる（シグナルの形は変えない。KEEP-2）。
+                self.log_message.emit(self.get_string(
+                    "Workers", "TagLoader_Some_Files_Failed", count=failed_files), "orange")
+
             if not self.is_stopped():
                 all_tags: list[tuple[str, int]] = counter.most_common() 
                 self.tags_loaded.emit(all_tags)
         except Exception as e:
             write_debug_log(str(self.get_string("Workers", "TagLoader_Fatal_Error", e=e)), self.get_string)
             if not self.is_stopped():
+                # REQ-8C.3 / R7-2: 致命的失敗を「タグ 0 件」と区別できるようにする。
+                self.log_message.emit(self.get_string(
+                    "Workers", "TagLoader_Fatal_Error_GUI"), "red")
                 self.tags_loaded.emit([])
         finally:
             self.finished.emit()
@@ -1003,7 +1144,7 @@ class BulkTagWorker(QObject):
     """Worker to execute bulk tag editing (add/delete)"""
     log_message = Signal(str, str)
     finished = Signal()
-    bulk_add_completed = Signal(list, list, str)  # (file_paths, added_tags, position)
+    bulk_add_completed = Signal(list, list, str)  # (file_tags, added_tags, position)
     bulk_delete_completed = Signal(str, list)  # (removed_tag, file_tag_positions)
 
     def __init__(self, get_string: GetString | None = None):
@@ -1016,15 +1157,13 @@ class BulkTagWorker(QObject):
         self._stop_event.set()
 
     def is_stopped(self):
-        is_set = self._stop_event.is_set()
-        if is_set:
-            write_debug_log(f"DEBUG: {type(self).__name__}.is_stopped() returning True.")
-        return is_set
+        # REQ-H7: no per-poll debug log (see TaggerThreadWorker.is_stopped).
+        return self._stop_event.is_set()
 
     def _process_tag_file(self, txt_file_path: Path, tag_operation_callback: Callable[[list[str]], list[str]]) -> bool:
         try:
-            with open(txt_file_path, "r", encoding="utf-8") as f:
-                existing_tags = [t.strip() for t in f.read().split(',') if t.strip()]
+            # REQ-B2 / REQ-B4: 読み取りにも長パス変換と BOM 除去を通す。
+            existing_tags = [t.strip() for t in read_text(txt_file_path, encoding="utf-8-sig").split(',') if t.strip()]
             
             modified_tags = tag_operation_callback(existing_tags)
             
@@ -1045,31 +1184,36 @@ class BulkTagWorker(QObject):
         file_tag_positions: list[tuple[Path, int]] = []
         
         try:
-            for txt in input_dir.rglob("*.txt"):
+            # REQ-H3: only .txt sidecars of existing images, matching the app's target set.
+            for txt in tag_utils.get_sidecar_txt_paths(input_dir):
                 if self.is_stopped():
                     break
                 
                 # Record original position before deletion
                 try:
-                    with open(txt, "r", encoding="utf-8") as f:
-                        existing_tags = [t.strip() for t in f.read().split(',') if t.strip()]
+                    # REQ-B4: 一括削除の事前読みも BOM を剥がす。
+                    existing_tags = [t.strip() for t in read_text(txt, encoding="utf-8-sig").split(',') if t.strip()]
                     
                     if tag_to_delete in existing_tags:
-                        original_index = existing_tags.index(tag_to_delete)
-                        
+                        # REQ-3.3 / R5-5: 全出現位置を記録する（undo で全部戻す）。
+                        # 最初の 1 件だけだと重複タグが永久に失われる。
+                        original_indexes = [i for i, t in enumerate(existing_tags)
+                                            if t == tag_to_delete]
+
                         def delete_callback(tags: list[str]) -> list[str]:
                             return [t for t in tags if t != tag_to_delete]
 
                         if self._process_tag_file(txt, delete_callback):
-                            file_tag_positions.append((txt, original_index))
+                            file_tag_positions.append((txt, original_indexes))
                             count += 1
                 except Exception as e:
                     write_debug_log(f"Error processing {txt}: {e}", self.get_string)
             
             if not self.is_stopped():
                 self.log_message.emit(self.get_string("Workers", "BulkTagWorker_Bulk_Delete_Complete", count=count, tag_to_delete=tag_to_delete), "green")
-                # Emit signal with undo information
-                self.bulk_delete_completed.emit(tag_to_delete, file_tag_positions)
+            # REQ-C1: 停止時も、既に書き換えたファイルの Undo 情報を失わないよう
+            # 完了シグナルは出す（ワーカー側の他のループと揃える）。
+            self.bulk_delete_completed.emit(tag_to_delete, file_tag_positions)
             write_debug_log(str(self.get_string("Workers", "BulkTagWorker_Bulk_Delete_Count", count=count)), self.get_string)
         except Exception as e:
             write_debug_log(str(self.get_string("Workers", "BulkTagWorker_Unexpected_Error_Bulk_Delete", e=e)), self.get_string)
@@ -1083,33 +1227,55 @@ class BulkTagWorker(QObject):
         write_debug_log(str(self.get_string("Workers", "BulkTagWorker_Bulk_Add_Start", tags_to_add=tags_to_add)), self.get_string)
         count = 0
         modified_files: list[Path] = []
+        # REQ-3.3（R22-4）: ファイルごとに「実際に追加されたタグ」を記録する。
+        # 全体のタグ一覧だけだと、元からあったタグまで undo で消してしまう。
+        file_tags: list[tuple[Path, list[str]]] = []
         
-        new_tags_to_add = sorted(list(set([t.strip() for t in tags_to_add.split(',') if t.strip()])))
+        # REQ-H2: the same whitespace normalization/parsing as the other add entries.
+        # REQ-H1: collapse duplicate spellings case-insensitively (existing tags are
+        # compared the same way per file below).
+        # REQ-3.3 / R1-4: 利用者が指定した順序を保つ（ソートしない）。
+        new_tags_to_add = tag_utils.filter_new_tags([], tag_utils.parse_tag_input(tags_to_add))
         if not new_tags_to_add:
             self.log_message.emit(self.get_string("Workers", "BulkTagWorker_Warning_No_Valid_Tags_To_Add"), "orange")
             self.finished.emit()
             return
 
         try:
-            for txt in input_dir.rglob("*.txt"):
+            # REQ-H3: only .txt sidecars of existing images, matching the app's target set.
+            for txt in tag_utils.get_sidecar_txt_paths(input_dir):
                 if self.is_stopped():
                     break
                 
-                def add_callback(existing_tags: list[str]) -> list[str]:
+                added_here: list[str] = []
+
+                # 既定引数で束縛する（ループ変数を閉包が参照すると B023。
+                # 値はループごとに新しい list なので取り違えは起きない）。
+                def add_callback(existing_tags: list[str],
+                                 added_out: list[str] = added_here) -> list[str]:
+                    # REQ-H1: `solo` and `Solo` are the same tag at the entry side.
+                    tags_not_present = tag_utils.filter_new_tags(
+                        existing_tags, new_tags_to_add)
+                    added_out[:] = tags_not_present
                     if prepend:
-                        return [tag for tag in new_tags_to_add if tag not in existing_tags] + existing_tags
+                        return tags_not_present + existing_tags
                     else:
-                        return existing_tags + [tag for tag in new_tags_to_add if tag not in existing_tags]
+                        return existing_tags + tags_not_present
 
                 if self._process_tag_file(txt, add_callback):
+                    file_tags.append((txt, list(added_here)))
                     modified_files.append(txt)
                     count += 1
 
             if not self.is_stopped():
                 self.log_message.emit(self.get_string("Workers", "BulkTagWorker_Bulk_Add_Complete", count=count, tags_to_add=tags_to_add), "green")
-                # Emit signal with undo information
-                position = "prepend" if prepend else "append"
-                self.bulk_add_completed.emit(modified_files, new_tags_to_add, position)
+            # REQ-C1: 停止時も、既に書き換えたファイルの Undo 情報を失わないよう
+            # 完了シグナルは出す（ワーカー側の他のループと揃える）。
+            position = "prepend" if prepend else "append"
+            # シグナル形状（arity / 型）は変えない。第 1 引数は [Path] ではなく
+            # [(Path, list[str])] を運ぶ（REQ-3.3 のファイル単位の記録。KEEP-2 の
+            # 接続契約はそのまま）。
+            self.bulk_add_completed.emit(file_tags, new_tags_to_add, position)
             write_debug_log(str(self.get_string("Workers", "BulkTagWorker_Bulk_Add_Count", count=count)), self.get_string)
         except Exception as e:
             write_debug_log(str(self.get_string("Workers", "BulkTagWorker_Unexpected_Error_Bulk_Add", e=e)), self.get_string)

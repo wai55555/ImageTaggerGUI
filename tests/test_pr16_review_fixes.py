@@ -247,6 +247,10 @@ def test_undo_manager_dedup_and_longpath():
     assert a.undo() is True and f.read_text(encoding="utf-8") == "old"
 
     b = AppendTagsActionV2(file_path=f, previous_content=None, new_content="brand new", added_tags=["x"])
+    # previous_content=None は「この操作の前にファイルが無かった」の意味。undo 直後の
+    # 状態（別アクションが書いた "old"）から redo すると外部変更の上書きになるため、
+    # 前提どおりファイルを無い状態に戻してから redo する（redo の上書きガード）。
+    f.unlink()
     assert b.redo() is True and f.exists()
     assert b.undo() is True and not f.exists(), "previous_content=None must delete on undo"
     print("  undo_manager dedup (shared base) + basic undo/redo: OK")

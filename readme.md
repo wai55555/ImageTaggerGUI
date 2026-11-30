@@ -24,6 +24,14 @@ It features automatic image tagging, tag browsing, individual editing, and power
 3.  Run `ImageTaggerGUI.exe` inside.
 4.  Upgrading from v1.7.0 or earlier: extract over the same folder and your `config.ini`, models, GPU components and saved API keys carry over. The old `pixai_tagger_gui.exe` can be deleted.
 
+### Manually placed models (gated repositories)
+Some models (for example Hugging Face repositories that require accepting a licence) cannot be
+downloaded by the app. The app deliberately does **not** list them in the model dropdown; place the
+model files yourself under `models/<model-folder>/` next to `ImageTaggerGUI.exe`, keeping the
+folder layout from `model_config.json` (for example `models/florence-2-base/onnx/...`). Restart the
+app afterwards. This is intentional: it keeps partially downloaded or unlicensed models out of the
+list instead of failing every run.
+
 ## How to Use
 Double-click an image and use the wheel or drag to move it around. Intuitive operation is possible.
 Double-clicking, wheel, and dragging are also effective when displaying 3x3. Ctrl+wheel moves images back and forth.

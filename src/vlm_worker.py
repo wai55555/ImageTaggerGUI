@@ -14,6 +14,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal, Slot
 
 import constants
+from batch_runner import duplicate_output_indices
 from utils import GetString, default_get_string_fallback, write_debug_log
 from tagging_core import (
     ExistingFileMode, FileChange, OverwriteDecision,
@@ -28,7 +29,7 @@ from vlm_image import ImagePreprocessConfig, prepare_image
 from vlm_profiles import build_system_prompt, build_user_prompt
 from vlm_router import (
     ExecutionMode, explain_candidate_failure, localized_candidate_failure,
-    select_candidates,
+    order_connections_by_provider, select_candidates,
 )
 from vlm_transport import VlmExecutor
 
@@ -167,15 +168,19 @@ class VlmCaptionWorker(QObject):
             ordered_bindings = {pid: effective.bindings[pid]
                                 for pid in order if pid in effective.bindings}
             model_profile = dataclasses.replace(model_profile, bindings=ordered_bindings)
+            # REQ-F7: 候補順は router が connections の並びから決める。利用者が並べた
+            # 経路順を connections 側にも載せ、bindings の挿入順に依存させない。
+            connections = order_connections_by_provider(connections, order)
 
         has_auth = {}
-        supports_image = {}
         for cid, conn in connections.items():
             has_auth[cid] = conn.auth.type == "none" or bool(vlm_secrets.get_secret(conn.auth.secret_ref))
-            supports_image[cid] = True
 
+        # REQ-F6: 画像入力可否はモデル ID 層（vlm_models.classify_model_capability）で
+        # 判定済みであり、接続定義は画像可否を持たない。router に supports_image の
+        # 死んだ除外を戻さないためここでは渡さない。
         candidates = select_candidates(model_profile, connections, policy,
-                                       has_auth=has_auth, supports_image=supports_image)
+                                       has_auth=has_auth)
         executor = VlmExecutor(connections, vlm_secrets.get_secret, stop_checker=self.is_stopped,
                                on_attempt_start=self._on_attempt_start)
         image_cfg = ImagePreprocessConfig(
@@ -189,6 +194,10 @@ class VlmCaptionWorker(QObject):
         return {
             "connections": connections, "gen_profile": gen_profile, "policy": policy,
             "candidates": candidates, "executor": executor,
+            # REQ-F4: 検証結果の記録先は実行開始時のスナップショットで固定する。
+            # 設定ダイアログはモードレスなので、バッチ途中でプロファイルを切り替えると
+            # emit 時点のライブ値を読むと旧プロファイルの検証が新しい id の下に入る。
+            "model_profile_id": model_profile.profile_id,
             "system_prompt": build_system_prompt(gen_profile),
             "user_prompt": build_user_prompt(gen_profile),
             "image_cfg": image_cfg,
@@ -268,7 +277,7 @@ class VlmCaptionWorker(QObject):
             self.single_test_result.emit(result.text or "",
                                          conn.display_name if conn else result.connection_id,
                                          result.model_id)
-            self._note_verified(conn)
+            self._note_verified(conn, rt["model_profile_id"])
 
             output_path = image_path.with_suffix(".txt")
             mode = parse_existing_file_mode(self._settings.behavior.existing_file_mode, self.get_string)
@@ -314,6 +323,10 @@ class VlmCaptionWorker(QObject):
         self.running_state_changed.emit(True)
         changed: list[FileChange] = []
         failed: list[Path] = []
+        # REQ-C2: ループに入る前に早期 return した場合（ランタイム構築失敗・候補なし・
+        # 対象画像なし）は batch_failed を emit しない。MainWindow が「失敗分のみ」用に
+        # 保持している失敗一覧を空リストで消してしまうためである。
+        loop_started = False
         # REQ-G7: 実行中に使い回した HTTP Session をジョブ終了時に閉じる。
         executor: VlmExecutor | None = None
         try:
@@ -347,6 +360,11 @@ class VlmCaptionWorker(QObject):
             step = constants.progress_step_for(total)
             n_written = n_skipped = n_errors = n_unchanged = 0
             last_conn = ""
+            # REQ-C5: a.png と a.jpg は同じ a.txt を共有する。開始時に検出して
+            # 2 件目以降を理由付きでスキップし、タグ／キャプションを混ぜない。
+            # 停止で途中終了しても会計が閉じるよう、ループ到達前に skipped へ計上する。
+            duplicates = duplicate_output_indices(image_paths, lambda p: p.with_suffix(".txt"))
+            n_skipped += len(duplicates)
 
             self.log_message.emit(self.get_string("Vlm", "Batch_Start", count=total), "blue")
             # close 用に Optional で保持し、呼び出しは非 Optional の別名で行う
@@ -354,23 +372,42 @@ class VlmCaptionWorker(QObject):
             executor = rt["executor"]
             active_executor = rt["executor"]  # type: VlmExecutor
 
-            def remaining_failures(start: int) -> list[Path]:
-                """Return unprocessed inputs that would still require VLM work."""
-                pending = image_paths[start:]
-                if mode is ExistingFileMode.SKIP:
-                    return [p for p in pending if not p.with_suffix(".txt").is_file()]
-                return list(pending)
+            def stop_remaining(start: int) -> None:
+                """未処理ぶんを failed へ寄せ、要約の件数会計を閉じる（REQ-C3）。
+
+                SKIP モードで既存 .txt がある未処理分は failed ではなく skipped に数え、
+                残りは failed と n_errors の両方へ数える。これで
+                written+skipped+unchanged+errors == total が常に成り立つ。
+                """
+                nonlocal n_errors, n_skipped
+                for index in range(start, total):
+                    if index in duplicates:
+                        continue  # 開始時に skipped へ計上済み
+                    pending = image_paths[index]
+                    if mode is ExistingFileMode.SKIP and pending.with_suffix(".txt").is_file():
+                        n_skipped += 1
+                        continue
+                    failed.append(pending)
+                    n_errors += 1
 
             exhausted_logged = False
+            loop_started = True
             for i, image_path in enumerate(image_paths):
                 if self.is_stopped():
                     self.log_message.emit(self.get_string("Vlm", "Stopped_By_User"), "orange")
-                    failed.extend(remaining_failures(i))
+                    stop_remaining(i)
                     break
                 if (i + 1) % step == 0 or i == total - 1:
                     self.progress_update.emit(i + 1, total)
 
                 output_path = image_path.with_suffix(".txt")
+                if i in duplicates:
+                    write_debug_log(f"vlm: {image_path} shares {output_path.name} with an earlier "
+                                    f"image in this batch; skipping it.")
+                    self.log_message.emit(self.get_string(
+                        "Vlm", "Batch_Skipped_Duplicate_Output",
+                        output_path_name=output_path.name), "orange")
+                    continue
                 will_write, decision = self._resolve_existing(output_path, mode)
                 if not will_write:
                     n_skipped += 1
@@ -412,12 +449,12 @@ class VlmCaptionWorker(QObject):
                 result = active_executor.caption_one(spec_base, candidates.connection_ids)
                 if self.is_stopped() or result.stopped:
                     self.log_message.emit(self.get_string("Vlm", "Stopped_By_User"), "orange")
-                    failed.extend(remaining_failures(i))
+                    stop_remaining(i)
                     break
                 if result.stop_job:
                     reason = _error_reason_for_log(result.error) if result.error else "prompt_format_error"
                     self.log_message.emit(self.get_string("Vlm", "Job_Stopped", reason=reason), "red")
-                    failed.extend(remaining_failures(i))
+                    stop_remaining(i)
                     break
                 if not result.ok:
                     n_errors += 1
@@ -426,7 +463,8 @@ class VlmCaptionWorker(QObject):
                     self.log_message.emit(self.get_string("Vlm", "Image_Failed",
                                                           name=image_path.name, reason=reason), "red")
                     continue
-                self._note_verified(rt["connections"].get(result.connection_id))
+                self._note_verified(rt["connections"].get(result.connection_id),
+                                    rt["model_profile_id"])
                 if result.connection_id and result.connection_id != last_conn:
                     if last_conn:
                         conn = rt["connections"].get(result.connection_id)
@@ -470,7 +508,9 @@ class VlmCaptionWorker(QObject):
             # 例外で途中終了しても、それまでに実書き込みしたファイルは Undo 対象にする。
             # 失敗画像パスも同様に部分結果で出す（成功時は空）。単体テスト側では出さない。
             self.batch_completed.emit(changed)
-            self.batch_failed.emit(failed)
+            # REQ-C2: 早期 return（ループ未到達）では失敗一覧を消さない。
+            if loop_started:
+                self.batch_failed.emit(failed)
             self.running_state_changed.emit(False)
             self.reload_image_list_signal.emit()
             self.finished.emit()
@@ -495,8 +535,14 @@ class VlmCaptionWorker(QObject):
             return False, decision
         return True, decision
 
-    def _note_verified(self, conn) -> None:
-        """実出力を確認できた内蔵 binding を1度だけ MainWindow へ知らせる（永続化はあちら）。"""
+    def _note_verified(self, conn, profile_id: str) -> None:
+        """実出力を確認できた内蔵 binding を1度だけ MainWindow へ知らせる（永続化はあちら）。
+
+        REQ-F4: profile_id は `_build_runtime` が実行開始時に取ったスナップショットを
+        そのまま受け取る。ここで `self._settings.vlm.model_profile_id` を読み直すと、
+        モードレスの設定ダイアログでバッチ途中に切り替えた新しいプロファイル id の下に
+        旧プロファイルの検証が記録されてしまう。
+        """
         if conn is None or getattr(conn, "is_custom", True) or not getattr(conn, "provider_id", ""):
             return
         seen = getattr(self, "_verified_emitted", None)
@@ -505,7 +551,7 @@ class VlmCaptionWorker(QObject):
         if conn.provider_id in seen:
             return
         seen.add(conn.provider_id)
-        self.binding_verified.emit(conn.provider_id, self._settings.vlm.model_profile_id)
+        self.binding_verified.emit(conn.provider_id, profile_id)
 
     def _emit_attempt_summary(self, name: str, result) -> None:
         for a in result.attempts:

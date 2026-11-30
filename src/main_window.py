@@ -1,50 +1,106 @@
-from pathlib import Path
-from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Protocol
-import functools
+import os
 import sys
 import time
-import webbrowser
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol
 
 from PySide6.QtCore import (
-    Qt, QThread, QObject, Signal, Slot, QTimer, QPoint, QEvent,
-    QMetaObject, Q_ARG, Q_RETURN_ARG
-)
-from PySide6.QtWidgets import (
-    QMainWindow, QWidget,
-    QGridLayout, QLabel, QLineEdit, QPushButton,
-    QSlider, QTextEdit, QFileDialog, QMessageBox, QDialog,
-    QStackedWidget, QApplication, QSplitter, QListWidgetItem, QComboBox, QButtonGroup,
-    QProgressDialog
+    Q_ARG,
+    Q_RETURN_ARG,
+    QEvent,
+    QMetaObject,
+    QObject,
+    QPoint,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+    Slot,
 )
 from PySide6.QtGui import (
-    QPixmap, QImage, QKeyEvent, QResizeEvent, QDragEnterEvent,
-    QDropEvent, QCloseEvent, QWheelEvent,
-    QPalette
+    QCloseEvent,
+    QDragEnterEvent,
+    QDropEvent,
+    QImage,
+    QKeyEvent,
+    QKeySequence,
+    QPalette,
+    QPixmap,
+    QResizeEvent,
+    QShortcut,
+    QWheelEvent,
+)
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QGridLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QProgressDialog,
+    QPushButton,
+    QSlider,
+    QSplitter,
+    QStackedWidget,
+    QTextEdit,
+    QWidget,
 )
 
-from utils import write_debug_log
+import app_settings  # Added import
 import constants
-import vlm_config
-import app_settings # Added import
-from app_settings import load_config, load_settings, save_config # Updated import
-from custom_widgets import PathLineEdit, TagListWidget
 import tag_utils
-from text_io import atomic_write_text
+import vlm_config
+from app_settings import load_config, load_settings, save_config  # Updated import
+from custom_dialogs import ClickableLabel, ImageViewerDialog
+from custom_widgets import PathLineEdit, TagListWidget
+from grid_view_widget import GridViewWidget
+from locale_manager import (
+    LocaleManager,
+    available_language_codes,
+    normalize_language_code,
+)
+from model_mode_controller import ModelModeController
+from model_registry import ModelEntry, config_mapping, discover_models, get_model_entry
+from settings_binding import SettingsBinding
+from startup_prompts import StartupPrompts
+from tag_panel import TagPanel
 from tag_utils import load_tag_translation_map
 from tagging_core import ExistingFileMode, OverwriteDecision
-from custom_dialogs import ClickableLabel, ImageViewerDialog, CategoryTagSettingsDialog
-from grid_view_widget import GridViewWidget
-from workers import DownloaderWorker, TaggerThreadWorker, CaptionerThreadWorker, TagLoader, BulkTagWorker, GpuRuntimeDownloadWorker, UpdateCheckWorker
-from vlm_worker import VlmCaptionWorker
-from locale_manager import LocaleManager, available_language_codes, normalize_language_code
+from text_io import atomic_write_text
 from ui_main_window import Ui_MainWindow
 from undo_manager import (
-    UndoManager, AddTagsAction, RemoveTagAction, BulkAddTagsAction, BulkRemoveTagsAction,
-    EditCaptionAction, OverwriteFileAction, AppendTagsActionV2, CompositeUndoAction,
+    AddTagsAction,
+    AppendTagsActionV2,
+    BulkAddTagsAction,
+    BulkRemoveTagsAction,
+    CompositeUndoAction,
+    EditCaptionAction,
+    OverwriteFileAction,
+    RemoveTagAction,
+    UndoManager,
+    UndoResult,
 )
-from model_registry import ModelEntry, config_mapping, discover_models, get_model_entry
-from model_mode_controller import ModelModeController
+from utils import write_debug_log
+from vlm_worker import VlmCaptionWorker
+from worker_host import WorkerHost
+from workers import (
+    BulkTagWorker,
+    CaptionerThreadWorker,
+    DownloaderWorker,
+    GpuRuntimeDownloadWorker,
+    TaggerThreadWorker,
+    TagLoader,
+    UpdateCheckWorker,
+)
 
 # GetUserDefaultUILanguage() の primary language ID → 言語コード。
 # LCIDToLocaleName() が使えなかったときだけ使う保険なので、同梱している9言語ぶん。
@@ -92,66 +148,21 @@ def _os_language_raw() -> str:
     except (ImportError, ValueError, IndexError) as e:
         write_debug_log(f"Failed to get OS language via locale: {e}")
         return ""
+# 退避スレッドの置き場は worker_host へ移した（REQ-6.1）。既存の参照名は
+# モジュール属性として再公開する（下の __getattr__）。
+# 更新チェックのリリースページを開くのに使う（実装は startup_prompts）。
+# 既存テストが main_window.webbrowser.open を差し替えるため、ここでも束縛する。
+import webbrowser  # noqa: F401
+
+import worker_host
 
 
-# 停止要求に応じなかったスレッドを、実際に終了するまで保持する置き場。通常は空。
-#
-# MainWindow のインスタンス属性ではなく**モジュール変数**に置くのが要点。
-# ウィンドウが破棄されるとインスタンス属性のリストも一緒に消え、稼働中の QThread に
-# 対する最後の Python 参照が失われる。PySide6 は親を持たない QThread を Python 側の
-# 所有物として扱うため、そこで C++ オブジェクトが破棄され、Qt の
-# 「Deleting a running QThread」経路でプロセスが fail-fast する
-# （最小再現で終了コード 0xC0000409 を確認、260922 レビュー指摘）。
-# `finished → deleteLater` の配線だけでは、finished より前に参照が消えるこの経路を
-# 防げない。
-_detached_threads: list[QThread] = []
-
-
-def detached_thread_count() -> int:
-    """まだ終了していない退避済みスレッドの数（テスト・終了処理用）。"""
-    _prune_detached_threads()
-    return len(_detached_threads)
-
-
-def _prune_detached_threads() -> None:
-    """終了済み／既に破棄済みのぶんをリストから外す。"""
-    global _detached_threads
-    alive: list[QThread] = []
-    for thread in _detached_threads:
-        try:
-            if not thread.isFinished():
-                alive.append(thread)
-        except RuntimeError:  # 既に C++ 側が破棄済み
-            pass
-    _detached_threads = alive
-
-
-def wait_for_detached_threads(timeout_ms: int = 5000) -> bool:
-    """退避済みスレッドの終了を待つ。全て終了できたら True。
-
-    終了処理から呼ぶ。待ちきれなくても強制破棄はしない（稼働中の QThread を
-    破棄する方がクラッシュとして重い）。プロセス終了まで参照を持ち続けるため、
-    ここで False を返してもリストからは外さない。
-    """
-    _prune_detached_threads()
-    if not _detached_threads:
-        return True
-    deadline = time.monotonic() + max(0.0, timeout_ms / 1000.0)
-    for thread in list(_detached_threads):
-        try:
-            if thread.isFinished():
-                continue
-            remaining = max(0.0, deadline - time.monotonic())
-            thread.quit()
-            thread.wait(int(remaining * 1000))
-        except RuntimeError:
-            continue
-    _prune_detached_threads()
-    if _detached_threads:
-        write_debug_log(
-            f"{len(_detached_threads)} detached thread(s) still running at shutdown; "
-            "keeping the references alive instead of destroying them")
-    return not _detached_threads
+def __getattr__(name):
+    """Phase 6: 退避リスト関連は worker_host が正本（既存の参照を壊さない）。"""
+    if name in {"_detached_threads", "detached_thread_count",
+                "wait_for_detached_threads", "_prune_detached_threads"}:
+        return getattr(worker_host, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get_os_language() -> str:
@@ -218,6 +229,8 @@ class MainWindow(QMainWindow):
     tagger_config_block: QWidget
     shared_run_block: QWidget
     category_settings_button: QPushButton
+    # Phase 2（R21-1）で錠の対象に加えた GPU トグル（生成は ui_main_window）。
+    use_gpu_check: QCheckBox
 
     # --- Signals ---
     request_overwrite_check = Signal(str, str)
@@ -232,6 +245,14 @@ class MainWindow(QMainWindow):
         self.ui = Ui_MainWindow()
         self.ui.setup_ui(self)
         
+        # REQ-8B.5 / R16-6: アプリレベルの Undo/Redo ショートカット。Phase 3 の
+        # 意味論（3 値・処理中は不可）は _perform_undo/_perform_redo 側が持つ。
+        for sequence, handler in (
+                (QKeySequence.StandardKey.Undo, self._perform_undo),
+                (QKeySequence.StandardKey.Redo, self._perform_redo),
+                (QKeySequence("Ctrl+Shift+Z"), self._perform_redo)):
+            QShortcut(QKeySequence(sequence), self).activated.connect(handler)
+
         self.language_combo.currentIndexChanged.connect(self.toggle_tag_language)
         self.model_combo.currentIndexChanged.connect(self._on_model_combo_changed)
         self.task_combo.currentIndexChanged.connect(self._on_task_combo_changed)
@@ -290,6 +311,12 @@ class MainWindow(QMainWindow):
         self._current_image_tags: list[str] = []
         self._current_image_tag_page: int = 0
         self._original_image_pixmap: QPixmap | None = None
+        # REQ-8B.5 / R16-5: 表示中の画像パス（同じ画像の二重読み込みを避ける）。
+        self._displayed_image_path: Path | None = None
+        # 画像一覧が実際に反映しているフォルダ。入力欄／設定は textChanged で先に
+        # 変わるため、切替を中止したときに戻す先としてここを持つ（所有者を増やさない:
+        # 「一覧が示しているフォルダ」はこの 1 箇所だけが決める）。
+        self._loaded_input_dir: str | None = None
         self.tag_buttons: list[QPushButton] = []
         self.tag_buttons_for_image: list[QPushButton] = []
 
@@ -322,6 +349,9 @@ class MainWindow(QMainWindow):
         # Set True while pushing model-default / dialog values into the main sliders so
         # their valueChanged handler doesn't mis-flag those as user edits ("touched").
         self._suppress_slider_touch: bool = False
+        # True の間はスライダーの値変更で設定を保存しない（プログラム的同期。
+        # REQ-5.5 / R7-6）。
+        self._suppress_slider_save: bool = False
         # False while a download/tagging run holds the UI lock; consulted by
         # _update_undo_redo_buttons so a mid-run action push cannot re-enable Undo.
         self._controls_enabled: bool = True
@@ -337,9 +367,20 @@ class MainWindow(QMainWindow):
 
         # Consolidates all model-switch side effects (design.md 6.8節).
         self._model_mode = ModelModeController(self)
-        self._last_navigation_event_time: datetime | None = None # 追加
+        # 起動時プロンプト（GPU 導入提案・更新チェック）の判定と状態（REQ-6.2）。
+        self._startup = StartupPrompts(self)
+        # タグ表示・編集パネル（REQ-6.4）。ロック判定の正本は MainWindow のまま。
+        self._tag_panel = TagPanel(self)
+        # スライダー同期・touched・設定保存（REQ-6.3）。
+        self._settings_binding = SettingsBinding(self)
+        # スレッド・ワーカーの生成/停止/後始末（REQ-6.1）。
+        self._workers = WorkerHost(self)
         
         self.tag_translation_map: dict[str, list[str]] = {}
+        # REQ-4.7 / R31-1: 翻訳 CSV の「正本」が現れたかを判定するためのスタンプ。
+        self._tag_map_stamp: tuple[bool, float] | None = None
+        # キャプション編集欄が最後にロード／保存した内容（REQ-4.3 の dirty 判定）。
+        self._caption_loaded_text: str = ""
         self._tag_display_language: str = "English"
         self._current_caption_image_path: Path | None = None
 
@@ -350,10 +391,33 @@ class MainWindow(QMainWindow):
         self._tag_button_min_width = 100
         self._tag_button_min_height = 25
 
+    def _report_storage_location(self) -> None:
+        """REQ-9.4 / U-5: 設定・ログの保存先が exe 隣か退避先かを 1 行で知らせる。"""
+        write_debug_log(
+            f"storage base: {constants.WRITABLE_BASE_DIR} "
+            f"(redirected={constants.PATHS_REDIRECTED}, exe-adjacent={constants.BASE_DIR})")
+        if constants.PATHS_REDIRECTED:
+            self.update_log(self.locale_manager.get_string(
+                "MainWindow", "Info_Storage_Redirected",
+                path=str(constants.WRITABLE_BASE_DIR)), "orange")
+
+    def _report_vlm_config_problems(self) -> None:
+        """REQ-4.2: 壊れた VLM JSON を「黙って空」にしない（起動時の GUI ログ）。"""
+        problems = vlm_config.load_problems()
+        if not problems:
+            return
+        names = ", ".join(sorted(problems))
+        write_debug_log(f"vlm config problems: {problems}")
+        self.update_log(self.locale_manager.get_string(
+            "Vlm", "Config_Broken_Log", names=names), "red")
+
     def initial_load(self):
         """Performs the initial loading of images and tags after the main window is shown."""
+        self._report_storage_location()
+        self._report_vlm_config_problems()
         self.tag_translation_map = self._load_shared_tag_translation_map()
-        self.reload_image_list()
+        # REQ-8D.1 / R16-1: config 由来の存在しないフォルダを作り直さない。
+        self.reload_image_list(create_missing=False)
         self.reload_tags_only()
         self._update_undo_redo_buttons()
         # Apply the persisted model's full UI state exactly as if it had just been picked
@@ -377,296 +441,62 @@ class MainWindow(QMainWindow):
                                         constants.MODELS_DIR / constants.MODEL_DIR_NAME,
                                         constants.MODELS_RESOURCE_DIR / constants.MODEL_DIR_NAME)
 
-    def _maybe_prompt_gpu_setup(self):
-        """NVIDIA GPU が使えるビルドで GPU コンポーネント未整備なら、ダウンロードを尋ねる。
-
-        3 択: ダウンロードする / 今はしない（次回また尋ねる）/ 使わない（次回から聞かない）。
-        「使わない」を選んだ後に気が変わった人は config.ini [Behavior] gpu_setup_prompt = ask
-        で復活できる。ただし gpu_runtime/ が中途半端に壊れている場合は、dismissed でも
-        修復のために 1 度だけ尋ねる。
-
-        `CUDAExecutionProvider` は onnxruntime-gpu にコンパイルされているという静的な
-        事実でしかなく、実機に NVIDIA GPU があるかは見ていない。なので
-        `onnx_providers.has_nvidia_gpu()`（nvidia-smi の有無）で実機確認を挟み、
-        AMD/Intel/GPU 無し環境に無意味な約1.8GBの提案をしないようにする
-        （cubic review, PR #21）。
-        """
-        beh = self.settings.behavior
-        if beh.onnx_device == "cpu":
-            return
-        if self._gpu_dl_thread and self._gpu_dl_thread.isRunning():
-            return
+    def _shared_tag_csv_stamp(self) -> tuple[bool, float]:
+        """正本（最優先ディレクトリ）の selected_tags.csv の有無と mtime。"""
+        path = constants.MODEL_PATH.parent / "selected_tags.csv"
         try:
-            import onnxruntime
-            import onnx_providers
-            import gpu_runtime
-            if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
-                return  # this build has no CUDA support -> nothing to offer
-            if onnx_providers.gpu_runtime_ready():
-                return  # components already installed
-            if not onnx_providers.has_nvidia_gpu():
-                return  # no NVIDIA GPU detected on this machine -> nothing to offer
-            # dismissed suppresses the prompt, except when a partly-installed gpu_runtime/
-            # is sitting there broken (crashed download etc.) - offer to repair it once.
-            partial = onnx_providers.gpu_runtime_dir().exists()
-            if beh.gpu_setup_prompt != "ask" and not partial:
-                return
-            spec = gpu_runtime.load_component_spec()
-        except Exception:
-            return
-        if spec is None:
-            return  # no (valid) gpu_components.json bundled -> dev build or unpinned
+            return (True, path.stat().st_mtime) if path.is_file() else (False, 0.0)
+        except OSError:
+            return (False, 0.0)
 
-        gb = gpu_runtime.spec_total_bytes(spec) / (1024 ** 3)
-        size_txt = (f"{gb:.1f} GB" if gb >= 0.05
-                    else self.locale_manager.get_string("Gpu", "Prompt_Size_Unknown"))
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setWindowTitle(self.locale_manager.get_string("Gpu", "Prompt_Title"))
-        box.setText(self.locale_manager.get_string("Gpu", "Prompt_Body", size=size_txt))
-        dl_btn = box.addButton(self.locale_manager.get_string("Gpu", "Prompt_Download"),
-                               QMessageBox.ButtonRole.AcceptRole)
-        box.addButton(self.locale_manager.get_string("Gpu", "Prompt_Later"),
-                      QMessageBox.ButtonRole.RejectRole)
-        never_btn = box.addButton(self.locale_manager.get_string("Gpu", "Prompt_Never"),
-                                  QMessageBox.ButtonRole.DestructiveRole)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is dl_btn:
-            self._start_gpu_runtime_download()
-        elif clicked is never_btn:
-            beh.gpu_setup_prompt = "dismissed"
-            self.save_current_config()
-            if partial:
-                # This was the repair prompt (a broken gpu_runtime/ made `partial`
-                # true and bypassed the dismissed check above) - without clearing
-                # it, `partial` stays true forever and this same prompt would keep
-                # reappearing on every launch even though the user just said Never
-                # (CodeRabbit review, PR #21). `gpu_runtime` was already imported
-                # above (same function scope).
-                try:
-                    gpu_runtime.GpuRuntimeInstaller().uninstall()
-                except Exception as exc:  # noqa: BLE001
-                    write_debug_log(f"_maybe_prompt_gpu_setup: could not clear broken gpu_runtime/ ({exc!r})")
-                if onnx_providers.gpu_runtime_dir().exists():
-                    # uninstall() swallows per-file OSError (locked/permission-denied
-                    # files) so gpu_runtime/ can survive it; the repair prompt will
-                    # then keep reappearing despite Never (cubic review, PR #21).
-                    # There's no unconditional way to force-remove a locked file, so
-                    # this is diagnostic only - the existing `onnx_device = cpu`
-                    # config escape hatch still stops the prompt outright.
-                    write_debug_log("_maybe_prompt_gpu_setup: gpu_runtime/ still present after "
-                                    "uninstall() - the repair prompt may reappear next launch")
+    def _refresh_shared_tag_translation_map(self, *, force: bool = False) -> bool:
+        """REQ-4.7 / R31-1: 翻訳の正本が現れた／更新されたときだけ読み直す。
+
+        以前は「マップが空のときだけ」再読込していたため、フォールバック先の
+        非空マップが入っていると、ワーカーが最優先ディレクトリへ取得した
+        selected_tags.csv がそのセッション中ずっと反映されなかった。
+        読み直しの判断は正本ファイルのスタンプ（有無＋mtime）で行う（NFR-4）。
+        """
+        stamp = self._shared_tag_csv_stamp()
+        if not force and self._tag_map_stamp == stamp:
+            return False
+        self._tag_map_stamp = stamp
+        new_map = self._load_shared_tag_translation_map()
+        if not new_map:
+            return False
+        self.tag_translation_map = new_map
+        self.display_current_tag_page()
+        self._display_image_tag_page()
+        self.grid_view_widget.set_tag_display_language(
+            self._tag_display_language, self.tag_translation_map)
+        return True
+
+    def _maybe_prompt_gpu_setup(self):
+        return self._startup._maybe_prompt_gpu_setup()
 
     def _maybe_prompt_update_check(self):
-        """起動時に新バージョンの有無を確認し、あれば通知する（通知型のみ。ダウンロード・
-        自己更新は一切しない - docs/260917_updater_av_safety_design.md）。
-
-        3択: ダウンロードページを開く / 今はしない（次回また訊く）/ このバージョンを
-        スキップ（次に新しい版が出るまで確認しない）。
-
-        起動のたびに通信しないよう、前回チェックから24時間経っていなければ何もしない。
-        **チェックを試みた時点で（結果の成否に関わらず）update_check_last を更新する**
-        ので、ネットワーク不通でも次の24時間は再試行しない（design doc 6章、失敗を
-        無限リトライしない）。
-
-        ここではガード（dismissed / 24h / 実行中）と update_check_last の保存だけを
-        して、通信は UpdateCheckWorker（QThread）に投げる。結果は
-        `_on_update_check_finished` → `_show_update_prompt` で GUI スレッドに戻って
-        表示する。`initial_load()` で `_maybe_prompt_gpu_setup()` の後に呼ばれる。
-        """
-        beh = self.settings.behavior
-        if beh.update_check == "dismissed":
-            return
-        if self._update_check_thread is not None:
-            # Still running, or finished but its check_finished slot hasn't run yet
-            # (which is what clears this) - either way a second thread must not be
-            # started on top of it.
-            return
-        if beh.update_check_last:
-            try:
-                last = datetime.fromisoformat(beh.update_check_last)
-                if last.tzinfo is None:
-                    last = last.replace(tzinfo=timezone.utc)
-                now = datetime.now(timezone.utc)
-                # A timestamp in the future (clock set back, hand-edited value) would
-                # otherwise suppress the check until the clock catches up - treat it
-                # as "unknown" instead so it just gets overwritten below.
-                if last <= now and now - last < timedelta(hours=24):
-                    return
-            except ValueError:
-                pass  # 壊れた値は「未確認」扱いで続行（このまま下で上書きされる）
-
-        # 成否に関わらずここで更新する（design doc 6章の意図通り）。
-        beh.update_check_last = datetime.now(timezone.utc).isoformat()
-        self.save_current_config()
-
-        # The HTTPS GET runs off the GUI thread: done synchronously here it would
-        # freeze the just-shown window for up to the connect+read timeouts on a
-        # network that silently drops packets (every other network call in this
-        # app is on a QThread for the same reason). The dialog is shown from
-        # _on_update_check_finished, back on the GUI thread.
-        self._update_check_thread = QThread()
-        self._update_check_worker = UpdateCheckWorker(constants.APP_VERSION)
-        self._update_check_worker.moveToThread(self._update_check_thread)
-        self._update_check_worker.check_finished.connect(self._on_update_check_finished)
-        self._update_check_thread.started.connect(self._update_check_worker.run_check)
-        self._update_check_thread.start()
+        return self._startup._maybe_prompt_update_check()
 
     def _on_update_check_finished(self, info):
-        """UpdateCheckWorker の結果を受けて、必要ならダイアログを出す（GUI スレッド）。
-
-        `info` は update_checker.UpdateInfo か None（新版なし／取得失敗、区別しない）。
-        """
-        if self._update_check_thread:
-            self._update_check_thread.quit()
-            self._update_check_thread.wait()
-            if self._update_check_worker:
-                self._update_check_worker.deleteLater()
-            self._update_check_thread.deleteLater()
-            self._update_check_thread = self._update_check_worker = None
-        if self._is_shutting_down or info is None:
-            return
-        self._show_update_prompt(info)
+        return self._startup._on_update_check_finished(info)
 
     def _show_update_prompt(self, info):
-        """新版 `info` を 3 択ダイアログで提示する。別のモーダル（GPU 導入プロンプトや
-        その進捗ダイアログ等）が開いている間は重ねずに待ち、閉じてから出す。"""
-        if self._is_shutting_down:
-            return
-        if QApplication.activeModalWidget() is not None:
-            # Never stack a second modal on top of one that's already open (the GPU
-            # prompt runs a nested exec() loop, and a slot firing inside it would
-            # otherwise open this dialog right on top of it). Poll until it's gone.
-            QTimer.singleShot(1000, lambda: self._show_update_prompt(info))
-            return
-        beh = self.settings.behavior
-        if beh.update_skip_version:
-            import update_checker
-            skip = update_checker.parse_version(beh.update_skip_version)
-            latest = update_checker.parse_version(info.version)
-            if skip is not None and latest is not None and latest <= skip:
-                return  # このバージョン（以下）はユーザーが既にスキップ済み
-
-        # Tags in this repo are "vX.Y.Z"; show the running version the same way so
-        # the two numbers in the dialog read consistently.
-        current_txt = constants.APP_VERSION
-        if info.version[:1] in ("v", "V") and current_txt[:1] not in ("v", "V"):
-            current_txt = "v" + current_txt
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setWindowTitle(self.locale_manager.get_string("Updater", "Prompt_Title"))
-        box.setText(self.locale_manager.get_string("Updater", "Prompt_Body",
-                                                    version=info.version, current=current_txt))
-        open_btn = box.addButton(self.locale_manager.get_string("Updater", "Prompt_Open"),
-                                 QMessageBox.ButtonRole.AcceptRole)
-        box.addButton(self.locale_manager.get_string("Updater", "Prompt_Later"),
-                      QMessageBox.ButtonRole.RejectRole)
-        skip_btn = box.addButton(self.locale_manager.get_string("Updater", "Prompt_Skip"),
-                                 QMessageBox.ButtonRole.DestructiveRole)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is open_btn:
-            webbrowser.open(info.html_url)
-        elif clicked is skip_btn:
-            beh.update_skip_version = info.version
-            self.save_current_config()
+        return self._startup._show_update_prompt(info)
 
     def _start_gpu_runtime_download(self):
-        if self._gpu_dl_thread and self._gpu_dl_thread.isRunning():
-            return
-        self.update_log(self.locale_manager.get_string("Gpu", "Download_Start"), "black")
-
-        progress = QProgressDialog(
-            self.locale_manager.get_string("Gpu", "Download_Progress_Label"),
-            self.locale_manager.get_string("Gpu", "Download_Cancel"), 0, 100, self)
-        progress.setWindowTitle(self.locale_manager.get_string("Gpu", "Prompt_Title"))
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setMinimumDuration(0)
-        progress.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        progress.canceled.connect(self._cancel_gpu_runtime_download)
-        # WA_DeleteOnClose means the underlying C++ object can be destroyed by the
-        # user clicking the dialog's own close button (not just our Cancel/close()
-        # calls) at any time. `destroyed` fires synchronously right when that
-        # happens, so this is the one place that reliably keeps our reference in
-        # sync - without it, a later access (from the async finished handler) can
-        # hit an already-deleted PySide6 wrapper and raise RuntimeError
-        # (cubic review, PR #21).
-        progress.destroyed.connect(self._on_gpu_dl_progress_destroyed)
-        self._gpu_dl_progress = progress
-
-        self._gpu_dl_thread = QThread()
-        self._gpu_dl_worker = GpuRuntimeDownloadWorker(self.locale_manager.get_string)
-        self._gpu_dl_worker.moveToThread(self._gpu_dl_thread)
-        self._gpu_dl_worker.log_message.connect(self.update_log)
-        self._gpu_dl_worker.progress_update.connect(self._on_gpu_runtime_progress)
-        self._gpu_dl_worker.download_finished.connect(self._on_gpu_runtime_finished)
-        self._gpu_dl_thread.started.connect(self._gpu_dl_worker.run_download)
-        self._gpu_dl_thread.start()
-        progress.show()
+        return self._startup._start_gpu_runtime_download()
 
     def _cancel_gpu_runtime_download(self):
-        if self._gpu_dl_worker:
-            self.update_log(self.locale_manager.get_string("Gpu", "Download_Cancelling"), "orange")
-            self._gpu_dl_worker.stop()
+        return self._startup._cancel_gpu_runtime_download()
 
     def _on_gpu_dl_progress_destroyed(self):
-        self._gpu_dl_progress = None
+        return self._startup._on_gpu_dl_progress_destroyed()
 
     def _on_gpu_runtime_progress(self, percent: int, done_mb: float, total_mb: float):
-        if not self._gpu_dl_progress:
-            return
-        if total_mb > 0:
-            self._gpu_dl_progress.setRange(0, 100)
-            self._gpu_dl_progress.setValue(percent)
-            self._gpu_dl_progress.setLabelText(
-                self.locale_manager.get_string("Gpu", "Download_Progress_Detail",
-                                               done=f"{done_mb:.0f}", total=f"{total_mb:.0f}"))
-        else:
-            self._gpu_dl_progress.setRange(0, 0)  # indeterminate
+        return self._startup._on_gpu_runtime_progress(percent, done_mb, total_mb)
 
     def _on_gpu_runtime_finished(self, ok: bool):
-        if self._is_shutting_down:
-            return  # closeEvent stops/joins the thread itself
-        # Capture before the worker is torn down below: install() returns False for
-        # both cancellation and genuine failure, collapsing them into one bool.
-        # Without this, cancelling a download pops the scary "Download failed"
-        # dialog even though the user asked for exactly this (CodeRabbit, PR #21).
-        # `not ok` guards a narrow race (cubic review, PR #21): install() can
-        # finish successfully right as the user clicks Cancel, so is_stopped() may
-        # be true even though ok is also true - that must still show the success
-        # dialog, not be silently swallowed as "cancelled".
-        cancelled = bool(not ok and self._gpu_dl_worker and self._gpu_dl_worker.is_stopped())
-        if self._gpu_dl_progress:
-            # close() counts as a cancel for QProgressDialog and would re-fire
-            # canceled -> _cancel_gpu_runtime_download; drop the connection first.
-            # Both calls are guarded: _on_gpu_dl_progress_destroyed (connected to
-            # `destroyed`) is the normal way this reference gets cleared, but a
-            # user-initiated close (WA_DeleteOnClose) can race ahead of us.
-            try:
-                self._gpu_dl_progress.canceled.disconnect(self._cancel_gpu_runtime_download)
-                self._gpu_dl_progress.close()  # WA_DeleteOnClose frees it
-            except (RuntimeError, TypeError):
-                pass  # already destroyed (e.g. user closed the dialog directly)
-            self._gpu_dl_progress = None
-        if self._gpu_dl_thread:
-            self._gpu_dl_thread.quit()
-            self._gpu_dl_thread.wait()
-            if self._gpu_dl_worker:
-                self._gpu_dl_worker.deleteLater()
-            self._gpu_dl_thread.deleteLater()
-            self._gpu_dl_thread = self._gpu_dl_worker = None
-        if cancelled:
-            return  # already logged via Download_Cancelling / Worker_Stopped
-        title = self.locale_manager.get_string("Gpu", "Prompt_Title")
-        if ok:
-            QMessageBox.information(self, title,
-                                   self.locale_manager.get_string("Gpu", "Download_Done_Restart"))
-        else:
-            QMessageBox.warning(self, title,
-                                self.locale_manager.get_string("Gpu", "Download_Failed"))
+        return self._startup._on_gpu_runtime_finished(ok)
 
     def _apply_image_list_selection_style(self):
         """ダークモード時にファイルリストの選択色を見やすい色に上書きする。"""
@@ -682,14 +512,54 @@ class MainWindow(QMainWindow):
         self.caption_text_edit.installEventFilter(self)
         self.caption_text_edit.textChanged.connect(self._caption_save_timer.start)
 
-    def reload_image_list(self, auto_select_path: str | None = None):
-        """Reloads the list of images from the input directory."""
+    def _reset_folder_state(self) -> None:
+        """前フォルダの編集状態・対象・キャッシュを破棄する（REQ-4.5 / R7-8）。
+
+        早期 return の経路（フォルダ作成失敗・画像 0 件）でも呼ぶ。先に未保存の
+        キャプションを確定してから捨てる（REQ-4.3。書く先は「前の」画像なので、
+        切替後の対象には影響しない）。
+        """
+        if self._save_current_caption():
+            self._caption_save_timer.stop()
+            self._current_caption_image_path = None
+            self._caption_loaded_text = ""
+            self.caption_text_edit.blockSignals(True)
+            self.caption_text_edit.clear()
+            self.caption_text_edit.blockSignals(False)
+        else:
+            # 保存できなかった編集は捨てない（対象パスも残し、原因を直して再試行できる）。
+            write_debug_log("_reset_folder_state: caption could not be saved; keeping the edit")
+        self._all_tags = []
+        self._current_image_tags = []
+        self._current_image_tag_page = 0
+        self._tag_cache = {}
+        self.grid_view_widget.update_tag_cache(self._tag_cache)
+        self._display_image_tag_page()
+        self.display_current_tag_page()
+
+    def reload_image_list(self, auto_select_path: str | None = None,
+                          create_missing: bool = True):
+        """Reloads the list of images from the input directory.
+
+        REQ-8D.1 / R16-1: 起動時（config 由来のパス）は `create_missing=False` で呼び、
+        存在しないフォルダを黙って作り直さない（手入力側の拒否と揃える）。
+        """
         self.image_label.setPixmap(QPixmap()) # Explicitly clear pixmap
         input_dir_path = Path(self.settings.paths.input_dir)
+        self._loaded_input_dir = str(input_dir_path)
         self.image_list.clear()
         self.image_label.setText(self.locale_manager.get_string("MainWindow", "Loading_Image_List"))
 
+        if not create_missing and not input_dir_path.is_dir():
+            self.update_log(self.locale_manager.get_string(
+                "MainWindow", "Input_Folder_Not_Found"), "orange")
+            self.image_label.setText(self.locale_manager.get_string(
+                "MainWindow", "Input_Folder_Not_Found"))
+            self._reset_folder_state()
+            return
         if not self._ensure_input_dir_exists(input_dir_path):
+            # REQ-4.5 / R7-8: 切替に失敗しても前フォルダの状態を残さない。
+            self._reset_folder_state()
             return
 
         write_debug_log(self.locale_manager.get_string("MainWindow", "Reloading_Image_List", input_dir_path=input_dir_path))
@@ -698,6 +568,8 @@ class MainWindow(QMainWindow):
         if not image_paths:
             self.image_label.setText(self.locale_manager.get_string("MainWindow", "Image_Files_Not_Found"))
             self.update_log(self.locale_manager.get_string("MainWindow", "Warning_No_Image_Files_Found", input_dir_path_name=input_dir_path.name), "orange")
+            # REQ-4.5 / R7-8:「画像なし」と編集可能状態を共存させない。
+            self._reset_folder_state()
             return
             
         selected_item = self._populate_image_list(image_paths, auto_select_path)
@@ -733,10 +605,34 @@ class MainWindow(QMainWindow):
         return True
 
     def _get_image_paths(self, base_path: Path) -> list[Path]:
-        """Recursively finds all image files in the given directory."""
+        """Recursively finds all image files in the given directory.
+
+        REQ-8A.4 / R12-4: 拡張子ごとに rglob を繰り返さず 1 周の走査で絞る。
+        結果の集合と順序は従来どおり（拡張子で絞ってからソート）。大文字拡張子の
+        一致規則は従来の glob と同じ（Windows は大小無視、それ以外は厳密）。
+        """
+        case_sensitive = os.name != "nt"
+        extensions = set(constants.IMAGE_EXTENSIONS)
+        if case_sensitive:
+            def _matches(path: Path) -> bool:
+                return path.suffix in extensions
+        else:
+            lowered = {ext.lower() for ext in extensions}
+
+            def _matches(path: Path) -> bool:
+                return path.suffix.lower() in lowered
         paths: list[Path] = []
-        for ext in constants.IMAGE_EXTENSIONS:
-             paths.extend(base_path.rglob(f"*{ext}")) 
+        try:
+            # os.walk は 1 周の走査でディレクトリとファイル名を一緒に返すため、
+            # rglob("*") + is_file()（エントリごとの stat）より大幅に速い。
+            for dirpath, _dirnames, filenames in os.walk(base_path):
+                for name in filenames:
+                    candidate = Path(dirpath) / name
+                    if _matches(candidate):
+                        paths.append(candidate)
+        except OSError as e:
+            write_debug_log(f"_get_image_paths: scan failed for {base_path}: {e}")
+            return []
         return sorted(paths)
 
     def _populate_image_list(self, paths: list[Path], auto_select: str | None) -> QListWidgetItem | None:
@@ -771,23 +667,29 @@ class MainWindow(QMainWindow):
             self._saved_bulk_page = None
 
         if self.tag_thread and self.tag_thread.isRunning():
+            old_thread, old_worker = self.tag_thread, self.tag_worker
             # Stop the existing thread gracefully
-            if self.tag_worker:
-                self.tag_worker.stop()
-                # 古いスレッドのシグナルを切断して二重発火を防ぐ
-                try:
-                    self.tag_worker.tags_loaded.disconnect(self._update_bulk_tag_buttons)
-                except RuntimeError:
-                    pass
-            self.tag_thread.quit()
-            self.tag_thread.wait(1000) # Wait up to 1 second for the thread to finish
-            if self.tag_thread.isRunning():
-                self.tag_thread.terminate() # Force terminate if it doesn't stop
-            
-            # Clean up old thread and worker
-            if self.tag_worker:
-                self.tag_worker.deleteLater()
-            self.tag_thread.deleteLater()
+            if old_worker:
+                old_worker.stop()
+                # 古いスレッドのシグナルを切断して二重発火・混線を防ぐ
+                # （REQ-6.6(b) / R8-1: tags_loaded だけでなく finished も切る）。
+                for signal, slot in (
+                        (old_worker.tags_loaded, self._update_bulk_tag_buttons),
+                        (old_worker.finished, self._on_tag_loader_finished)):
+                    try:
+                        signal.disconnect(slot)
+                    except (RuntimeError, TypeError):
+                        pass
+            old_thread.quit()
+            if not self._wait_for_tagger_thread_stop(old_thread, timeout=1.0):
+                # U-6: terminate() は使わない（読み取り専用のローダなので自然終了を待てる）。
+                # 参照はモジュール変数が持ち、終了後に破棄する。
+                write_debug_log("tag loader did not stop in time; detaching without terminate()")
+                self._detach_running_thread(old_thread, old_worker)
+            else:
+                old_thread.deleteLater()
+                if old_worker:
+                    old_worker.deleteLater()
             self.tag_thread = None
             self.tag_worker = None
         
@@ -833,6 +735,7 @@ class MainWindow(QMainWindow):
             
             pixmap = QPixmap.fromImage(image)
             self._original_image_pixmap = pixmap
+            self._displayed_image_path = image_path
             
             scaled_pixmap = pixmap.scaled(
                 self.image_label.size(),
@@ -877,11 +780,16 @@ class MainWindow(QMainWindow):
 
     def _load_caption_for_image(self, image_path: Path) -> None:
         """Captioner mode: load the .txt file as free text, no comma-splitting (design.md 8.5節)."""
+        same_path = self._current_caption_image_path == image_path
         # Commit any edit still pending in the debounce window for the PREVIOUS image
         # before its path/content is replaced, otherwise the edit is silently lost.
-        if self._current_caption_image_path is not None and self._current_caption_image_path != image_path:
-            self._save_current_caption()
-        self._current_caption_image_path = image_path
+        if (self._current_caption_image_path is not None and not same_path
+                and not self._save_current_caption()):
+            # 保存できないまま別画像の内容で置き換えると編集が失われる。
+            write_debug_log(
+                f"_load_caption_for_image: keeping the unsaved caption instead of "
+                f"loading {image_path.name}")
+            return
         txt_path = image_path.with_suffix('.txt')
         content = ""
         if txt_path.is_file():
@@ -889,42 +797,66 @@ class MainWindow(QMainWindow):
                 content = txt_path.read_text(encoding='utf-8')
             except Exception as e:
                 self.update_log(self.locale_manager.get_string("MainWindow", "Error_Tag_File_Load_Failed", e=e, txt_path_name=txt_path.name), "red")
+        # REQ-4.3 / R12-5: 同じパスの再ロード（リサイズ等）で未保存の編集を
+        # ファイル内容で上書きしない。dirty でなければ外部変更を拾う。
+        if same_path and self.caption_text_edit.toPlainText() != self._caption_loaded_text:
+            return
+        self._current_caption_image_path = image_path
         self._caption_save_timer.stop()
         self.caption_text_edit.blockSignals(True)
         self.caption_text_edit.setPlainText(content)
         self.caption_text_edit.blockSignals(False)
+        self._caption_loaded_text = content
 
-    def _save_current_caption(self) -> None:
+    def _save_current_caption(self) -> bool:
         """Saves caption_text_edit's content back to the currently loaded image's .txt file.
-        Called on focus-out (eventFilter) rather than on every keystroke. Records an
-        EditCaptionAction so the change is undoable, and only when something changed."""
+
+        Returns True when there is nothing left to write (saved, unchanged, or not in
+        caption mode) and False when the content could not be persisted, so callers can
+        keep the user's text instead of discarding it (REQ-4.1 / NFR-11).
+        """
         self._caption_save_timer.stop()
         if not self._is_text_output_mode():
-            return
+            return True
         image_path = self._current_caption_image_path
         if image_path is None:
-            return
+            return True
         txt_path = image_path.with_suffix('.txt')
         new_text = self.caption_text_edit.toPlainText()
+        # 未編集の欄でディスクを上書きしない（ワーカーが書いた生成結果を、画面の
+        # 再読込より先に閉じた場合でも失わない）。
+        if new_text == self._caption_loaded_text:
+            return True
         existed_before = txt_path.is_file()
         old_text = ""
         if existed_before:
             try:
                 old_text = txt_path.read_text(encoding='utf-8')
-            except Exception:
-                old_text = ""
+            except Exception as e:
+                # REQ-4.1 / NFR-11: 読めない既存内容を「空だった」として上書きしない。
+                # Undo 記録も作らない（old_text="" で積むと Undo が元を破壊する）。
+                write_debug_log(
+                    f"caption save skipped: existing .txt is unreadable "
+                    f"({txt_path.name}: {type(e).__name__}: {e})")
+                self.update_log(self.locale_manager.get_string(
+                    "MainWindow", "Error_Tag_File_Load_Failed", e=e,
+                    txt_path_name=txt_path.name), "red")
+                return False
         if new_text == old_text:
-            return
+            self._caption_loaded_text = new_text
+            return True
         try:
             # REQ-2.3: 一時ファイル + os.replace で原子的に（REQ-2.7 の (iii) 段）。
             atomic_write_text(txt_path, new_text, fsync=False, verify=False)
             write_debug_log(self.locale_manager.get_string("MainWindow", "Caption_Saved", txt_path_name=txt_path.name))
         except Exception as e:
             self.update_log(self.locale_manager.get_string("MainWindow", "Error_Caption_Save_Failed", txt_path_name=txt_path.name, e=e), "red")
-            return
+            return False
+        self._caption_loaded_text = new_text
         self.undo_manager.push(EditCaptionAction(
             file_path=txt_path, old_text=old_text, new_text=new_text, file_existed_before=existed_before))
         self._update_undo_redo_buttons()
+        return True
 
     @Slot(int)
     def _on_existing_mode_changed(self, index: int):
@@ -970,7 +902,7 @@ class MainWindow(QMainWindow):
         try:
             if self._current_model_entry().model_type == "captioner":
                 return True
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         return bool(self.settings.vlm.enabled)
 
@@ -991,8 +923,9 @@ class MainWindow(QMainWindow):
         write_debug_log(f"use_vlm -> {checked}")
         self.vlm_settings_button.setVisible(checked)
         self.vlm_single_test_button.setVisible(checked)
-        # タグ欄 <-> テキスト欄など UI 表示を更新。
-        self._model_mode.on_model_changed(self._current_model_entry())
+        # タグ欄 <-> テキスト欄など UI 表示を更新。モデル自体は変わっていないので、
+        # カテゴリ既定値や captioner の既定タスクを再シード＆永続化しない（R33-1）。
+        self._model_mode.on_model_changed(self._current_model_entry(), seed_defaults=False)
 
     def _on_use_gpu_toggled(self, checked: bool):
         """タガーの実行プロバイダーをGPU(CUDA)/CPUで切り替える。「VLM接続を使う」行の
@@ -1028,8 +961,8 @@ class MainWindow(QMainWindow):
     def _run_vlm_single_test(self):
         """選択画像1枚で実際に VLM 生成し、結果を編集欄へ出しつつ .txt へも保存する
         （既存ファイルの扱い・挿入位置は一括処理と同じ設定に従う。2026-09 ユーザー決定）。"""
-        if self._tagger_thread and self._tagger_thread.isRunning():
-            self.update_log(self.locale_manager.get_string("MainWindow", "Warning_Tagging_Already_Running"), "orange")
+        if self._is_processing():
+            self.update_log(self.locale_manager.get_string("MainWindow", "Busy_Processing_Active"), "orange")
             return
         current_item = self.image_list.currentItem()
         if not current_item:
@@ -1045,7 +978,7 @@ class MainWindow(QMainWindow):
         self._update_ui_for_processing(True, 'tagging')
         self._tagger_thread = QThread()
         self._tagger_worker = VlmCaptionWorker(
-            self.settings, self._make_decision_requester(), self.locale_manager.get_string,
+            self._settings_snapshot(), self._make_decision_requester(), self.locale_manager.get_string,
             selected_file_path=selected_path, single_test=True)
         self._tagger_worker.moveToThread(self._tagger_thread)
         self._tagger_worker.log_message.connect(self.update_log)
@@ -1066,7 +999,12 @@ class MainWindow(QMainWindow):
         self.update_log(self.locale_manager.get_string(
             "Vlm", "Test_Result_Header", conn=connection_display, model=model_id), "green")
         if hasattr(self, "caption_text_edit"):
+            # REQ-4.4 / R7-9: プログラム的な表示で自動保存タイマーを武装させない。
+            # 保存はワーカーが同じ内容で既に行っている。
+            self.caption_text_edit.blockSignals(True)
             self.caption_text_edit.setPlainText(caption)
+            self.caption_text_edit.blockSignals(False)
+            self._caption_loaded_text = caption
 
     @Slot(str, str)
     def _on_vlm_binding_verified(self, provider_id: str, profile_id: str):
@@ -1091,158 +1029,64 @@ class MainWindow(QMainWindow):
         self.image_label.clear()
         self.image_label.setText(self.locale_manager.get_string("MainWindow", "Image_Not_Selected"))
         self._original_image_pixmap = None
+        self._displayed_image_path = None
         self._current_image_tags = []
         self._current_image_tag_page = 0
         self._display_image_tag_page()
         # Drop the caption editor state too - otherwise a pending edit would later be
         # written back to a file from the old folder / no-longer-selected image.
-        self._save_current_caption()
-        self._caption_save_timer.stop()
-        self._current_caption_image_path = None
-        self.caption_text_edit.blockSignals(True)
-        self.caption_text_edit.clear()
-        self.caption_text_edit.blockSignals(False)
+        # 保存できなかった編集は消さない（対象パスごと残し、原因を直して再試行できる）。
+        if self._save_current_caption():
+            self._caption_save_timer.stop()
+            self._current_caption_image_path = None
+            self._caption_loaded_text = ""
+            self.caption_text_edit.blockSignals(True)
+            self.caption_text_edit.clear()
+            self.caption_text_edit.blockSignals(False)
+        else:
+            write_debug_log("_clear_image_display: caption could not be saved; keeping the edit")
         if self._image_viewer_dialog:
             self._image_viewer_dialog.close()
 
     def _update_bulk_tag_buttons(self, all_tags: list[tuple[str, int]]):
-        """Updates the bulk tag deletion buttons with new tag data."""
-        if self.loading_timer:
-            self.loading_timer.stop()
-        self._is_bulk_deleting = False
-        self._all_tags = all_tags
+        return self._tag_panel._update_bulk_tag_buttons(all_tags)
 
-        saved_page = getattr(self, '_saved_bulk_page', None)
-        if saved_page is not None:
-            total_pages = max(1, (len(all_tags) + constants.TAGS_PER_PAGE - 1) // constants.TAGS_PER_PAGE)
-            self._current_page = min(saved_page, total_pages - 1)
-        else:
-            self._current_page = 0
-        self._saved_bulk_page = None
-
-        self.display_current_tag_page()
-        self._build_tag_cache()
+    def _tag_display_grid_dims(self) -> tuple[int, int]:
+        return self._tag_panel._tag_display_grid_dims()
 
     def _get_image_tags_per_page(self) -> int:
-        """Returns the number of tags to display per page for the current image."""
-        return max(1, self.settings.window.tag_display_cols * self.settings.window.tag_display_rows)
+        return self._tag_panel._get_image_tags_per_page()
 
     def _get_total_image_tag_pages(self) -> int:
-        """Returns the total number of tag pages for the current image."""
-        tags_per_page = self._get_image_tags_per_page()
-        return max(1, (len(self._current_image_tags) + tags_per_page - 1) // tags_per_page)
+        return self._tag_panel._get_total_image_tag_pages()
 
     # ヘルパーメソッドを追加（クラス内に追加してください）
     def _get_translation_index(self, language: str) -> int:
-        """言語名からリストのインデックスを返す"""
-        lang_map = {
-            "日本語": 0,
-            "Français": 1,
-            "Deutsch": 2,
-            "Español": 3,
-            "Русский": 4,
-            "简体中文": 5,
-            "繁體中文": 6,
-            "한국어": 7
-        }
-        return lang_map.get(language, -1)
+        return self._tag_panel._get_translation_index(language)
 
     def display_current_tag_page(self):
-        """Displays the current page of bulk tags."""
-        for button in self.tag_buttons:
-            button.deleteLater()
-        self.tag_buttons.clear()
-
-        total_tags = len(self._all_tags)
-        start_index = self._current_page * constants.TAGS_PER_PAGE
-        end_index = min(start_index + constants.TAGS_PER_PAGE, total_tags)
-        
-        if total_tags == 0:
-            self.loading_label.setText(self.locale_manager.get_string("MainWindow", "Tag_File_Txt_Not_Found"))
-        else:
-            self.loading_label.setText(self.locale_manager.get_string("MainWindow", "Displaying_Tags_Count_And_Click_Delete", total_tags=total_tags, start_index=start_index + 1, end_index=end_index))
-            
-            current_page_tags = self._all_tags[start_index:end_index]
-            
-            # 翻訳リストのインデックスを取得
-            lang_index = self._get_translation_index(self._tag_display_language)
-
-            for i, (tag_name, count) in enumerate(current_page_tags):
-                display_text = tag_name
-                
-                # 英語以外かつ、辞書にタグが存在する場合
-                if lang_index != -1 and tag_name in self.tag_translation_map:
-                    try:
-                        # 指定した言語の翻訳を取得
-                        translations = self.tag_translation_map[tag_name]
-                        if len(translations) > lang_index:
-                            display_text = translations[lang_index]
-                    except IndexError:
-                        pass # エラー時は英語のまま
-
-                button = QPushButton(f"{display_text} ({count})")
-                # ... (以下のコードはそのまま) ...
-                button.setMinimumWidth(self._tag_button_min_width)
-                button.setFixedHeight(self._tag_button_min_height)
-                button.setToolTip(tag_name) # Tooltip always shows English tag
-                button.setProperty("original_tag", tag_name)
-                button.clicked.connect(functools.partial(self.delete_tag_all, tag_name))
-                button.installEventFilter(self)
-                self.tag_button_grid.addWidget(button, i // 4, i % 4)
-                self.tag_buttons.append(button)
-
-        self.prev_page_btn.setEnabled(self._current_page > 0)
-        self.next_page_btn.setEnabled(end_index < total_tags)
-        self._set_bulk_controls_enabled(True)
-        QTimer.singleShot(0, self.update_all_button_alignments)
+        return self._tag_panel.display_current_tag_page()
         
     def _display_image_tag_page(self):
-        """Displays the current page of tags for the selected image."""
-        for button in self.tag_buttons_for_image:
-            button.deleteLater()
-        self.tag_buttons_for_image.clear()
-
-        cols = self.settings.window.tag_display_cols
-        tags_per_page = self._get_image_tags_per_page()
-
-        total_tags = len(self._current_image_tags)
-        start = self._current_image_tag_page * tags_per_page
-        end = min(start + tags_per_page, total_tags)
-        
-        lang_index = self._get_translation_index(self._tag_display_language)
-
-        for i, tag_name in enumerate(self._current_image_tags[start:end]):
-            display_text = tag_name
-            
-            # 翻訳処理
-            if lang_index != -1 and tag_name in self.tag_translation_map:
-                try:
-                    translations = self.tag_translation_map[tag_name]
-                    if len(translations) > lang_index:
-                        display_text = translations[lang_index]
-                except IndexError:
-                    pass
-
-            button = QPushButton(display_text)
-            button.setMinimumSize(self._tag_button_min_width, self._tag_button_min_height)
-            button.setToolTip(tag_name) # Tooltip always shows English tag
-            button.setProperty("original_tag", tag_name)
-            button.clicked.connect(functools.partial(self._delete_image_tag, tag_name))
-            button.installEventFilter(self)
-            self.tag_display_grid.addWidget(button, i // cols, i % cols)
-            self.tag_buttons_for_image.append(button)
-
-        self.image_tag_prev_page_btn.setEnabled(self._current_image_tag_page > 0)
-        self.image_tag_next_page_btn.setEnabled(end < total_tags)
-        QTimer.singleShot(0, self.update_all_button_alignments)
+        return self._tag_panel._display_image_tag_page()
 
     @Slot(int)
     def toggle_tag_language(self, index: int):
-        """Toggles the display language of tags between English and Japanese."""
-        self._tag_display_language = self.language_combo.currentText()
-        self.display_current_tag_page()
-        self._display_image_tag_page()
-        self.grid_view_widget.set_tag_display_language(self._tag_display_language, self.tag_translation_map)
+        return self._tag_panel.toggle_tag_language(index)
+
+    # .txt を書きうる実行が 1 つでも進行中か（REQ-2.2 の正本）。各ハンドラは
+    # 自前の部分的なガードではなくこの判定を見る。ダウンロードは .txt を書かないが、
+    # ロック中に編集経路だけが通る非対称を作らないため含める。メモリ内の状態だけを
+    # 参照し、経路ごとにファイル I/O を足さない（REQ-2.7）。状態の所有者は既存の
+    # フラグ群のままで、判定だけをここへ一本化する（NFR-9）。
+    def _is_processing(self) -> bool:
+        """True while a run that can write .txt files is active."""
+        return bool(
+            self._is_downloading
+            or self._is_bulk_deleting
+            or (self._tagger_thread is not None and self._tagger_thread.isRunning())
+            or (self._bulk_tag_thread is not None and self._bulk_tag_thread.isRunning())
+        )
 
     def _update_ui_for_processing(self, is_running: bool, process_type: str):
         """Updates UI elements based on whether a process is starting or stopping."""
@@ -1292,9 +1136,21 @@ class MainWindow(QMainWindow):
             # 走行中は1枚テストも押せないようにする（設定ボタンと同じ理由）。
             self.vlm_single_test_button.setEnabled(enabled)
         # The worker rewrites the same .txt files, so every path that can also write them
-        # has to be locked: the main caption box, the grid-view cells, and Undo/Redo.
+        # has to be locked: the main caption box, the grid-view cells, Undo/Redo,
+        # the single-tag add row, the displayed tag chips and the GPU toggle.
         self.caption_text_edit.setEnabled(enabled)
         self.grid_view_widget.set_editing_enabled(enabled)
+        # R25-1: 単体タグ追加の入力欄とボタン
+        self.add_single_tag_line.setEnabled(enabled)
+        self.add_single_tag_button.setEnabled(enabled)
+        # R19-6: 表示中画像のタグチップ（新規生成分は _display_image_tag_page が
+        # 現在の錠状態で作る。ここでは既に存在する分を追従させる）。
+        for button in self.tag_buttons_for_image:
+            button.setEnabled(enabled)
+        # R21-1: GPU トグルは実行中のワーカーの provider を変えないが、設定を
+        # 書き換えるので同じ錠に入れる。
+        if hasattr(self, "use_gpu_check"):
+            self.use_gpu_check.setEnabled(enabled)
         self.undo_button.setEnabled(enabled and self.undo_manager.can_undo())
         self.redo_button.setEnabled(enabled and self.undo_manager.can_redo())
         if enabled:
@@ -1336,6 +1192,11 @@ class MainWindow(QMainWindow):
         """Handles the window closing event to save settings and stop threads gracefully."""
         self._is_shutting_down = True
         write_debug_log("DEBUG: closeEvent triggered. _is_shutting_down = True")
+        # REQ-4.3 / R4-4: 終了時も自動保存のデバウンス中身を取りこぼさない。
+        # 保存に失敗しても終了は妨げない（NFR-12）が、失敗はログに残す。
+        if not self._save_current_caption():
+            write_debug_log("closeEvent: caption could not be saved")
+        self.grid_view_widget.flush_pending_edits()
         self.save_current_config()
 
         threads_to_stop: list[tuple[QThread | None, StoppableWorker | None]] = [ # type: ignore
@@ -1364,19 +1225,24 @@ class MainWindow(QMainWindow):
         for thread, worker in threads_to_stop:
             if thread and thread.isRunning():
                 write_debug_log(f"DEBUG: closeEvent: Waiting for thread {thread} to finish...")
-                # Wait up to 5 seconds. This blocks the GUI, which is acceptable on close.
-                if not thread.wait(5000):
-                    write_debug_log(f"ERROR: closeEvent: Thread {thread} did not finish gracefully, terminating.")
-                    thread.terminate() # Last resort
-                else:
+                # REQ-6.6(a)（U-6）: terminate() は使わない。processEvents を挟む待機で
+                # GUI スレッドを生かしたままにすると、待機中のワーカーが張る
+                # BlockingQueuedConnection（上書き確認ブリッジ）も処理できるため、
+                # 「確認したのにデッドロックする」窓も塞がる（R8-2）。
+                if self._wait_for_tagger_thread_stop(thread, timeout=5.0):
                     write_debug_log(f"DEBUG: closeEvent: Thread {thread} finished gracefully.")
+                else:
+                    write_debug_log(
+                        f"DEBUG: closeEvent: Thread {thread} did not finish in time; "
+                        "detaching without terminate()")
+                    self._detach_running_thread(thread, worker)
 
         # 退避済みスレッド（_cleanup_tagger_thread が5秒待っても終わらず手放した分）も
         # ここで待つ。closeEvent が列挙していなかったため、稼働中のまま破棄されて
         # プロセスがクラッシュしうる状態だった（260922 レビュー指摘）。
         # 待ちきれなくても terminate はしない: 参照はモジュール変数が持ち続けるので、
         # 破棄されてクラッシュすることはない。
-        if not wait_for_detached_threads(5000):
+        if not worker_host.wait_for_detached_threads(5000):
             write_debug_log(
                 "DEBUG: closeEvent: detached thread(s) outlived the wait; "
                 "references are kept for the remaining process lifetime")
@@ -1392,9 +1258,9 @@ class MainWindow(QMainWindow):
             if watched in (self.add_single_tag_line, self.add_tag_line, self.add_tag_line_append):
                 if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                     if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
-                        if not event.isAutoRepeat():
-                            delta = -1 if event.key() == Qt.Key.Key_Up else 1
-                            self.navigate_image_list(delta)
+                        # REQ-8B.5 / R16-10: オートリピートも 1 回ずつ移動させる。
+                        delta = -1 if event.key() == Qt.Key.Key_Up else 1
+                        self.navigate_image_list(delta)
                         return True # Event handled, stop further processing
         
         # Handle right-click on tag buttons
@@ -1434,10 +1300,31 @@ class MainWindow(QMainWindow):
 
 
 
+    # ホイールを自分で消費する（＝画像ナビに使わせない）ウィジェット。
+    # REQ-8B.5 / R16-9: スライダーやフォーカス中のコンボ・入力欄の上で回したときに
+    # 画像が切り替わらないようにする。
+    _WHEEL_CONSUMING_TYPES = (
+        QSlider, QComboBox, QAbstractSpinBox, QTextEdit, QLineEdit, QListWidget,
+    )
+
+    def _wheel_target_consumes(self, event: QWheelEvent) -> bool:
+        widget = self.childAt(event.position().toPoint())
+        while widget is not None and widget is not self:
+            if isinstance(widget, self._WHEEL_CONSUMING_TYPES):
+                return True
+            widget = widget.parentWidget()
+        focus = QApplication.focusWidget()
+        return (focus is not None
+                and isinstance(focus, self._WHEEL_CONSUMING_TYPES)
+                and self.isAncestorOf(focus))
+
     def wheelEvent(self, event: QWheelEvent):
         write_debug_log(f"DEBUG: wheelEvent - angleDelta: {event.angleDelta().y()}")
         """Handles mouse wheel events for image navigation."""
         if self.image_list.geometry().contains(event.position().toPoint()):
+             super().wheelEvent(event)
+             return
+        if self._wheel_target_consumes(event):
              super().wheelEvent(event)
              return
         
@@ -1449,9 +1336,19 @@ class MainWindow(QMainWindow):
         event.accept()
     
     @Slot()
-    def select_image_item(self, item: QListWidgetItem):
-        write_debug_log(f"DEBUG: select_image_item - item: {item.text()}")
-        """Slot for when an item in the image list is clicked."""
+    def select_image_item(self, item: QListWidgetItem | None):
+        write_debug_log(f"DEBUG: select_image_item - item: {item.text() if item else None}")
+        """Slot for when the current image in the list changes.
+
+        REQ-8B.5 / R16-5: itemClicked だけでなく currentItemChanged でも呼ぶ。
+        キーボードやプログラム的な選択変更でも表示中画像が追随する。同じ画像を
+        二重に読み込まないよう、表示中のパスと一致したら何もしない。
+        """
+        if item is None:
+            return
+        image_path = Path(self.settings.paths.input_dir) / item.data(Qt.ItemDataRole.UserRole + 1)
+        if image_path == self._displayed_image_path and self._original_image_pixmap is not None:
+            return
         self._clear_highlight()
         self._load_and_fit_image(item)
 
@@ -1459,6 +1356,33 @@ class MainWindow(QMainWindow):
     def _handle_folder_drop(self, folder_path: str, file_to_select: str | None = None):
         write_debug_log(f"DEBUG: _handle_folder_drop - folder_path: {folder_path}, file_to_select: {file_to_select}")
         """Handles the logic for when a folder is dropped or selected."""
+        # U-1（REQ-2.5）: フォルダ切替は書き込み先を差し替える開始経路なので、処理中は
+        # 受理しない。3 経路（D&D／Browse／パス入力）はここへ集約されているので、
+        # 判定はこの 1 箇所で足りる（保留パスは持たない = 状態の所有者を増やさない）。
+        if self._is_processing():
+            write_debug_log(f"_handle_folder_drop rejected while processing: {folder_path}")
+            self.update_log(self.locale_manager.get_string("MainWindow", "Busy_Processing_Active"), "orange")
+            return
+        # REQ-3.5 / R20-2: フォルダをまたいだ Undo を防ぐ。履歴は切替時に消す
+        # （_batch_failed_paths の破棄と同じ方針。どの切替経路でもここを通る）。
+        # 先に旧フォルダの未保存編集を確定させ、その EditCaptionAction が新フォルダの
+        # 履歴に残らないようにする（残すと切替後の Undo が旧フォルダを書き換える）。
+        # 確定できなければ切替自体を中止する（新画像の読み込みで編集を置き換えない）。
+        if not self._save_current_caption():
+            write_debug_log(f"_handle_folder_drop aborted: caption could not be saved for {folder_path}")
+            self.update_log(self.locale_manager.get_string(
+                "MainWindow", "Busy_Processing_Active"), "orange")
+            # 入力欄と設定は textChanged で先に新フォルダへ動いている。一覧は旧フォルダの
+            # ままなので、中止したら両方とも旧フォルダへ戻す（再入を避けて信号を止める）。
+            previous = self._loaded_input_dir
+            if previous and previous != folder_path:
+                self.input_line.blockSignals(True)
+                self.input_line.setText(previous)
+                self.input_line.blockSignals(False)
+                self._update_input_dir(previous)
+            return
+        self.undo_manager.clear()
+        self._update_undo_redo_buttons()
         # フォルダが変わったら「失敗のみ」用のセッション失敗集合は無効。破棄する
         # （前フォルダの失敗パスを別フォルダの実行対象にしないため。todo 5）。
         self._batch_failed_paths = []
@@ -1486,35 +1410,49 @@ class MainWindow(QMainWindow):
             self.update_log(self.locale_manager.get_string(
                 "MainWindow", "Error_Invalid_Folder_Path", folder_path=folder_path), "red")
 
+    def _dropped_path(self, event) -> tuple[str, str | None] | None:
+        """ドロップから (フォルダ, 選択するファイル名) を求める。受理できないときは None。
+
+        REQ-8B.3 / R2-5・R9-5: ローカルファイル URL がちょうど 1 件のときだけ受理し、
+        受理条件（dragEnter）と drop の処理を同じ規則にする。非ローカル URL を
+        `toLocalFile()` で空文字にしてしまうと `Path("")` が CWD を指し、現在の
+        フォルダを読み直してしまう。
+        """
+        if not event.mimeData().hasUrls():
+            return None
+        urls = event.mimeData().urls()
+        if len(urls) != 1 or not urls[0].isLocalFile():
+            return None
+        raw = urls[0].toLocalFile()
+        if not raw:
+            return None
+        path = Path(raw)
+        if path.is_dir():
+            return str(path), None
+        if path.suffix.lower() in constants.IMAGE_EXTENSIONS:
+            return str(path.parent), path.name
+        if path.suffix.lower() == '.txt':
+            for ext in constants.IMAGE_EXTENSIONS:
+                if path.with_suffix(ext).is_file():
+                    return str(path.parent), path.with_suffix(ext).name
+            return str(path.parent), None
+        return None
+
     def dragEnterEvent(self, event: QDragEnterEvent):
         write_debug_log(f"DEBUG: dragEnterEvent - hasUrls: {event.mimeData().hasUrls()}")
         """Handles drag enter events to accept valid file types."""
-        if event.mimeData().hasUrls():
-            path = Path(event.mimeData().urls()[0].toLocalFile())
-            if path.is_dir() or path.suffix.lower() in constants.IMAGE_EXTENSIONS + ['.txt']:
-                event.acceptProposedAction()
+        if self._dropped_path(event) is not None:
+            event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent):
         write_debug_log(f"DEBUG: dropEvent - hasUrls: {event.mimeData().hasUrls()}")
         """Handles drop events to load folders or files."""
-        path = Path(event.mimeData().urls()[0].toLocalFile())
-        folder_path, file_to_select = None, None
-
-        if path.is_dir():
-            folder_path = str(path)
-        elif path.suffix.lower() in constants.IMAGE_EXTENSIONS:
-            folder_path, file_to_select = str(path.parent), path.name
-        elif path.suffix.lower() == '.txt':
-            folder_path = str(path.parent)
-            for ext in constants.IMAGE_EXTENSIONS:
-                img_path = path.with_suffix(ext)
-                if img_path.is_file():
-                    file_to_select = img_path.name
-                    break
-        
-        if folder_path:
-            self._handle_folder_drop(folder_path, file_to_select)
-            event.acceptProposedAction()
+        accepted = self._dropped_path(event)
+        if accepted is None:
+            return
+        folder_path, file_to_select = accepted
+        self._handle_folder_drop(folder_path, file_to_select)
+        event.acceptProposedAction()
 
     def resizeEvent(self, event: QResizeEvent):
         write_debug_log(f"DEBUG: resizeEvent - size: {event.size().width()}x{event.size().height()}")
@@ -1524,33 +1462,21 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _handle_resize_debounced(self):
+        """Fits the currently displayed image to the new window size.
+
+        REQ-8A.3 / R12-1: 再デコードせず、保持している pixmap から作り直す。
+        """
         write_debug_log("DEBUG: _handle_resize_debounced called.")
-        """Reloads the currently displayed image to fit the new window size."""
         current_item = self.image_list.currentItem()
         if current_item and self.image_label.pixmap():
-            self._load_and_fit_image(current_item)
+            self._rescale_current_image()
         self.update_all_button_alignments()
 
     def update_button_text_alignment(self, button: QPushButton):
-        # write_debug_log(f"DEBUG: update_button_text_alignment - button text: {button.text()}")
-        font_metrics = button.fontMetrics()
-        text_width = font_metrics.horizontalAdvance(button.text())
-        
-        button_text_space = button.contentsRect().width()
-
-        if text_width > button_text_space:
-            button.setStyleSheet("QPushButton { text-align: left; padding-left: 5px; }")
-        else:
-            button.setStyleSheet("QPushButton { text-align: center; }")
+        return self._tag_panel.update_button_text_alignment(button)
 
     def update_all_button_alignments(self):
-        write_debug_log("DEBUG: update_all_button_alignments called.")
-        for button in self.tag_buttons:
-            if button.isVisible():
-                self.update_button_text_alignment(button)
-        for button in self.tag_buttons_for_image:
-            if button.isVisible():
-                self.update_button_text_alignment(button)
+        return self._tag_panel.update_all_button_alignments()
 
 
     def navigate_image_list(self, delta: int):
@@ -1582,126 +1508,19 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _add_single_tag(self):
-        """Adds a new tag to the currently selected image's tag file."""
-        current_item = self.image_list.currentItem()
-        if not current_item:
-            return
-
-        tags_raw = self.add_single_tag_line.text().strip()
-        if not tags_raw:
-            return
-
-        # (Normalization logic for full-width chars, spaces, commas...)
-        tags_processed = ' '.join(tags_raw.replace('ã€€', ' ').split())
-        while ',,' in tags_processed:
-            tags_processed = tags_processed.replace(',,', ',')
-        new_tags = [t.strip() for t in tags_processed.split(',') if t.strip()]
-        if not new_tags:
-            return
-
-        image_path = Path(self.settings.paths.input_dir) / current_item.data(Qt.ItemDataRole.UserRole + 1)
-        txt_path = image_path.with_suffix('.txt')
-
-        try:
-            existing_tags = []
-            if txt_path.is_file():
-                existing_tags = [t.strip() for t in txt_path.read_text('utf-8').split(',') if t.strip()]
-            
-            # Filter out tags that already exist
-            tags_to_add = [tag for tag in new_tags if tag not in existing_tags]
-            
-            if not tags_to_add:
-                self.update_log(self.locale_manager.get_string("MainWindow", "Tag_Already_Exists"), "orange")
-                return
-            
-            for tag in tags_to_add:
-                existing_tags.append(tag)
-            
-            atomic_write_text(txt_path, ', '.join(existing_tags), fsync=False, verify=False)
-            
-            # Record action for undo
-            action = AddTagsAction(file_path=txt_path, added_tags=tags_to_add)
-            self.undo_manager.push(action)
-            self._update_undo_redo_buttons()
-            
-            self.update_log(self.locale_manager.get_string("MainWindow", "Tags_Added_To_File", txt_path_name=txt_path.name), "green")
-            self.add_single_tag_line.clear()
-            self._load_image_tags(image_path, preserve_page=True)
-            rel_path = current_item.data(Qt.ItemDataRole.UserRole + 1)
-            self._update_tag_cache_entry(rel_path)
-            self.reload_tags_only()
-        except Exception as e:
-            self.update_log(self.locale_manager.get_string("MainWindow", "Error_Adding_Tags", txt_path_name=txt_path.name, e=e), "red")
+        return self._tag_panel._add_single_tag()
 
     def _delete_image_tag(self, tag_to_delete: str):
-        """Deletes a tag from the currently selected image's tag file."""
-        write_debug_log(f"[_delete_image_tag] Attempting to delete tag: {tag_to_delete}")
-        current_item = self.image_list.currentItem()
-        if not current_item:
-            write_debug_log("[_delete_image_tag] No image item selected.")
-            return
-
-        image_path = Path(self.settings.paths.input_dir) / current_item.data(Qt.ItemDataRole.UserRole + 1)
-        txt_path = image_path.with_suffix('.txt')
-        
-        write_debug_log(f"[_delete_image_tag] Image path: {image_path}, TXT path: {txt_path}")
-
-        if not txt_path.is_file():
-            write_debug_log(f"[_delete_image_tag] TXT file not found: {txt_path}")
-            return
-        
-        try:
-            tags = [t.strip() for t in txt_path.read_text('utf-8').split(',') if t.strip()]
-            write_debug_log(f"[_delete_image_tag] Existing tags before deletion: {tags}")
-
-            if tag_to_delete in tags:
-                # Record original index for undo
-                original_index = tags.index(tag_to_delete)
-                
-                tags.remove(tag_to_delete)
-                write_debug_log(f"[_delete_image_tag] Tags after removal: {tags}")
-                atomic_write_text(txt_path, ', '.join(tags), fsync=False, verify=False)
-                write_debug_log(f"[_delete_image_tag] Successfully wrote tags to file: {txt_path.name}")
-                
-                # Record action for undo
-                action = RemoveTagAction(file_path=txt_path, removed_tag=tag_to_delete, original_index=original_index)
-                self.undo_manager.push(action)
-                self._update_undo_redo_buttons()
-                
-                self.update_log(self.locale_manager.get_string("MainWindow", "Tag_Deleted_From_File", tag_name=tag_to_delete, file_name=txt_path.name), "green")
-                self._load_image_tags(image_path, preserve_page=True)
-                rel_path = current_item.data(Qt.ItemDataRole.UserRole + 1)
-                self._update_tag_cache_entry(rel_path)
-                write_debug_log("[_delete_image_tag] UI updated after tag deletion.")
-            else:
-                write_debug_log(f"[_delete_image_tag] Tag '{tag_to_delete}' not found in file: {txt_path}")
-        except Exception as e:
-            write_debug_log(f"[_delete_image_tag] Error during tag deletion: {e}")
-            self.update_log(self.locale_manager.get_string("MainWindow", "Error_Deleting_Tag", tag_name=tag_to_delete, file_name=txt_path.name, e=e), "red")
+        return self._tag_panel._delete_image_tag(tag_to_delete)
     
     def _copy_tag_to_clipboard(self, tag_name: str):
-        """Copies the tag with a trailing comma to clipboard."""
-        clipboard = QApplication.clipboard()
-        clipboard.setText(tag_name + ", ")
-        self.update_log(self.locale_manager.get_string("MainWindow", "Tag_Copied_To_Clipboard", tag_name=tag_name), "blue")
-        write_debug_log(f"Tag copied to clipboard: {tag_name}")
+        return self._tag_panel._copy_tag_to_clipboard(tag_name)
 
     def add_tag_all(self, prepend: bool):
-        if self._is_bulk_deleting:
-            return
-        tags_to_add = (self.add_tag_line if prepend else self.add_tag_line_append).text().strip()
-        if not tags_to_add:
-            return
-        
-        if QMessageBox.question(self, self.locale_manager.get_string("MainWindow", "Bulk_Add_Confirmation"), self.locale_manager.get_string("MainWindow", "Confirm_Bulk_Add_Tag", tags_to_add=tags_to_add)) == QMessageBox.StandardButton.Yes:
-            self._start_bulk_tag_worker('add', input_dir=Path(self.settings.paths.input_dir), tags=tags_to_add, prepend=prepend)
+        return self._tag_panel.add_tag_all(prepend)
     
     def delete_tag_all(self, tag_to_delete: str):
-        """Starts a bulk process to delete a tag from all .txt files."""
-        if self._is_bulk_deleting:
-            return
-        if QMessageBox.question(self, self.locale_manager.get_string("MainWindow", "Bulk_Delete_Confirmation"), self.locale_manager.get_string("MainWindow", "Confirm_Bulk_Delete_Tag", tag_to_delete=tag_to_delete)) == QMessageBox.StandardButton.Yes:
-            self._start_bulk_tag_worker('delete', input_dir=Path(self.settings.paths.input_dir), tag=tag_to_delete)
+        return self._tag_panel.delete_tag_all(tag_to_delete)
 
     # --- Thread and Process Management ---
 
@@ -1722,69 +1541,11 @@ class MainWindow(QMainWindow):
                 # _start_download_thread() logs "Starting_Model_Download" itself.
                 self._start_download_thread()
 
+    def _settings_snapshot(self):
+        return self._workers._settings_snapshot()
+
     def _start_tagging_thread(self):
-        """Initializes and starts the TaggerThreadWorker."""
-        if self._tagger_thread and self._tagger_thread.isRunning():
-            self.update_log(self.locale_manager.get_string("MainWindow", "Warning_Tagging_Already_Running"), "orange")
-            return
-
-        self._cleanup_tagger_thread()
-
-        # 「選択画像のみ」で画像が未選択なら空実行。専用の1行ログを出して即戻る
-        # （既存の「画像がありません」を流用しない。260903_vlm-gap-fix.md todo 5）。
-        if str(self.settings.behavior.target_mode).upper() == "SELECTED" and self.image_list.currentItem() is None:
-            self.update_log(self.locale_manager.get_string("MainWindow", "Target_No_Selected"), "orange")
-            return
-
-        self._session_mode_override = None
-        self._progress_last_shown_at = 0.0
-
-        self._update_ui_for_processing(True, 'tagging')
-
-        # Get selected file to prioritize it
-        selected_path: Path | None = None
-        current_item = self.image_list.currentItem()
-        if current_item:
-            relative_path = current_item.data(Qt.ItemDataRole.UserRole + 1)
-            selected_path = Path(self.settings.paths.input_dir) / relative_path
-
-        # Which worker class to instantiate is the one piece of model_type branching that
-        # lives outside ModelModeController: it's a thread/worker-startup decision, not a
-        # UI display-state one (design.md 6.8節 "スコープ外の明記").
-        # 「VLM接続を使う」が ON ならネットワーク VLM（ローカルモデル不要、tagger でも
-        # captioner でも VLM が担当）。OFF なら従来どおりモデル種別で分岐。
-        use_vlm = bool(self.settings.vlm.enabled)
-        is_captioner = (not use_vlm) and self._current_model_entry().model_type == "captioner"
-
-        # 「失敗のみ」モード用のセッション失敗集合を渡す（他モードでは無視される）。
-        failed_paths = list(self._batch_failed_paths)
-
-        self._tagger_thread = QThread()
-        if use_vlm:
-            self._tagger_worker = VlmCaptionWorker(
-                self.settings, self._make_decision_requester(), self.locale_manager.get_string,
-                selected_file_path=selected_path, failed_paths=failed_paths)
-            self._tagger_worker.single_test_result.connect(self._on_vlm_single_test_result)
-            self._tagger_worker.binding_verified.connect(self._on_vlm_binding_verified)
-            self._tagger_thread.started.connect(self._tagger_worker.run_captioning)
-        elif is_captioner:
-            self._tagger_worker = CaptionerThreadWorker(self.settings, self._make_decision_requester(), self.locale_manager.get_string, selected_file_path=selected_path, failed_paths=failed_paths)
-            self._tagger_thread.started.connect(self._tagger_worker.run_captioning)
-        else:
-            self._tagger_worker = TaggerThreadWorker(self.settings, self._make_decision_requester(), self.locale_manager.get_string, selected_file_path=selected_path, failed_paths=failed_paths)
-            self._tagger_thread.started.connect(self._tagger_worker.run_tagging)
-        self._tagger_worker.moveToThread(self._tagger_thread)
-
-        self._tagger_worker.log_message.connect(self.update_log)
-        self._tagger_worker.batch_completed.connect(self._on_batch_completed)
-        self._tagger_worker.batch_failed.connect(self._on_batch_failed)
-        self._tagger_worker.progress_update.connect(self._on_tagging_progress)
-        self._tagger_worker.model_status_changed.connect(self._check_model_status_and_update_ui)
-        self._tagger_worker.finished.connect(self._on_tagger_finished)
-        # 正常終了時は worker の finished シグナルから QThread も終了させる。
-        self._tagger_worker.finished.connect(self._tagger_thread.quit)
-
-        self._tagger_thread.start()
+        return self._workers._start_tagging_thread()
 
     @Slot(int, int)
     def _on_tagging_progress(self, done: int, total: int):
@@ -1843,140 +1604,28 @@ class MainWindow(QMainWindow):
         self._update_undo_redo_buttons()
         write_debug_log(f"batch_completed: {len(actions)} 件のファイル変更を1つのUndoエントリにまとめました")
 
+    def _wait_for_tagger_thread_stop(self, thread: QThread, timeout: float = 5.0) -> bool:
+        # インスタンス状態を使わない（self=None でも呼べる。既存テスト互換）。
+        return worker_host.wait_for_thread_stop(thread, timeout)
+
     def _cleanup_tagger_thread(self):
-        """Safely cleans up the existing tagger thread and worker."""
-        if self._tagger_thread:
-            if self._tagger_thread.isRunning():
-                # worker.finished は _on_tagger_finished（これがこの cleanup を呼ぶ）と
-                # thread.quit の両方に connect されており（この順）、この cleanup 自体が
-                # その1本目の帰結として、2本目の thread.quit がまだ処理される前に走る
-                # ことがある——「異常経路だけ」という想定は正確ではなく、正常完了でも
-                # 普通に起こりうる経路。
-                write_debug_log("tagger thread still running during cleanup; waiting")
-                self._tagger_thread.quit()
-                # 素朴な wait(5000) はメインスレッドのイベントループを丸ごと止めてしまい、
-                # 同じ finished シグナルから2本目に繋がっている thread.quit（まだキューに
-                # 残っている可能性がある）や、ワーカースレッド側の後始末が必要とする
-                # メインスレッドとのやり取りが処理される機会を奪う。ここで小刻みに
-                # processEvents() を挟みながら待つことで、その機会を与えつつ、合計の
-                # 待ち時間の上限（5秒）は変えない。
-                deadline = time.monotonic() + 5.0
-                while self._tagger_thread.isRunning() and time.monotonic() < deadline:
-                    QApplication.processEvents()
-                    self._tagger_thread.wait(50)
-                if self._tagger_thread.isRunning():
-                    write_debug_log("tagger thread did not finish within cleanup timeout; "
-                                     "detaching without terminate()")
-                    self.update_log(self.locale_manager.get_string(
-                        "MainWindow", "Thread_Shutdown_Slow"), "orange")
-                    # QThread.terminate()（Windows では TerminateThread 相当）は危険:
-                    # HTTPS ソケット処理などネイティブコードの最中に強制終了すると、
-                    # ヒープ/ローダーロックを保持したまま死に、以後プロセス全体が
-                    # ハングしうることを実機（オフスクリーン一括テスト）で確認した
-                    # （2026-09 VLM デバッグ）。無理に殺さず、この参照だけを手放す。
-                    # スレッド自身は自分のイベントループが処理される限り、いずれ
-                    # 自然に終了する。
-                    self._detach_running_thread(self._tagger_thread, self._tagger_worker)
-                    self._tagger_thread = None
-                    self._tagger_worker = None
-                    return
-            self._tagger_thread.deleteLater()
-            self._tagger_thread = None
-        if self._tagger_worker:
-            self._tagger_worker.deleteLater()
-            self._tagger_worker = None
+        return self._workers._cleanup_tagger_thread()
 
     def _detach_running_thread(self, thread: QThread, worker) -> None:
-        """終了しなかったスレッドを、実際に終了した後で破棄するよう繋いで手放す。
-
-        ここで直接 deleteLater() してはいけない。deleteLater() の DeferredDelete は
-        「その QObject が所属するスレッド」へ post されるが、QThread *オブジェクト* の
-        所属は管理対象のワーカースレッドではなく生成元（メインスレッド）なので、
-        次にメインのイベントループが回った時点で——ワーカーの終了を待たずに——破棄
-        される。Qt のドキュメントどおり、稼働中の QThread を破棄すると
-        "Deleting a running QThread will probably result in a program crash"。
-        以前ここには「deleteLater は稼働中でも安全（破棄は終了後まで遅延される）」
-        というコメントがあったが、これは誤りだった（260922 PR#27 レビュー指摘）。
-
-        代わりに Qt 公式の後始末イディオム（finished → deleteLater）を使う。
-        QThreadPrivate::finish() は running=false / finished=true を立ててから
-        finished を emit するので、メインのイベントループが DeferredDelete を
-        処理する時点では確実に停止済みになる。
-
-        参照はモジュール変数 `_detached_threads` が持つ。MainWindow の属性に置くと、
-        ウィンドウ破棄時にリストごと最後の参照が消えて、まさに避けたかった
-        「稼働中の QThread の破棄」が起きる（closeEvent は退避済みスレッドを
-        列挙していなかった）。終了処理は wait_for_detached_threads() で待つ。
-
-        スレッドが永久に終わらない場合はプロセス終了まで参照が残る（リークだが、
-        クラッシュより望ましい）。
-        """
-        # 既に終了・破棄済みのぶんを掃除する。detach 自体が稀なのでここで十分。
-        _prune_detached_threads()
-        _detached_threads.append(thread)
-        if worker is not None:
-            thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        # インスタンス状態を使わない（self=None でも呼べる。既存テスト互換）。
+        worker_host.detach_running_thread(thread, worker)
 
     def _stop_tagging_thread(self):
-        """Requests the tagging thread to stop."""
-        if self._tagger_worker:
-            self.update_log(self.locale_manager.get_string("MainWindow", "Stopping_Tagging_Process"), "orange")
-            self.run_button.setText(self.locale_manager.get_string("Constants", "Stopping_Process"))
-            self.run_button.setEnabled(False)
-            self._tagger_worker.stop()
-            QApplication.processEvents() # Ensure UI remains responsive during stop
+        return self._workers._stop_tagging_thread()
 
     def _start_download_thread(self):
-        """Initializes and starts the DownloaderWorker."""
-        if self._download_thread and self._download_thread.isRunning():
-            return
-
-        self._is_downloading = True
-        self._update_ui_for_processing(True, 'downloading')
-        self.update_log(self.locale_manager.get_string("MainWindow", "Starting_Model_Download"), "black")
-
-        self._download_thread = QThread()
-        self._downloader_worker = DownloaderWorker(self.locale_manager.get_string, model_id=self.settings.model.model_id)
-        self._downloader_worker.moveToThread(self._download_thread)
-
-        self._downloader_worker.log_message.connect(self.update_log)
-        self._downloader_worker.progress_update.connect(self._update_download_progress)
-        self._downloader_worker.download_finished.connect(self._on_download_finished)
-        self._download_thread.started.connect(self._downloader_worker.run_download)
-        
-        self._download_thread.start()
+        return self._workers._start_download_thread()
 
     def _stop_download_thread(self):
-        """Requests the download thread to stop."""
-        if self._downloader_worker:
-            self.update_log(self.locale_manager.get_string("MainWindow", "Stopping_Model_Download"), "orange")
-            self.run_button.setText(self.locale_manager.get_string("Constants", "Stopping_Process"))
-            self.run_button.setEnabled(False)
-            self._downloader_worker.stop()
+        return self._workers._stop_download_thread()
     
     def _start_bulk_tag_worker(self, mode: str, **kwargs: Any):
-        """Initializes and starts the BulkTagWorker for add/delete operations."""
-        self._is_bulk_deleting = True
-        self._set_bulk_controls_enabled(False)
-        self.update_log(self.locale_manager.get_string("MainWindow", "Starting_Bulk_Tag_Operation", mode=mode), "blue")
-
-        self._bulk_tag_thread = QThread()
-        worker = BulkTagWorker(self.locale_manager.get_string)
-        self._bulk_tag_worker = worker
-        worker.moveToThread(self._bulk_tag_thread)
-
-        worker.log_message.connect(self.update_log)
-        worker.finished.connect(self._on_bulk_tag_finished)
-        worker.bulk_add_completed.connect(self._on_bulk_add_completed)
-        worker.bulk_delete_completed.connect(self._on_bulk_delete_completed)
-        
-        if mode == 'add':
-            self._bulk_tag_thread.started.connect(lambda: worker.run_bulk_add(kwargs['input_dir'], kwargs['tags'], kwargs['prepend']))
-        else: # delete
-            self._bulk_tag_thread.started.connect(lambda: worker.run_bulk_delete(kwargs['input_dir'], kwargs['tag']))
-
-        self._bulk_tag_thread.start()
+        return self._workers._start_bulk_tag_worker(mode, **kwargs)
 
     # --- Thread Finished Slots ---
 
@@ -1992,10 +1641,9 @@ class MainWindow(QMainWindow):
             # Store the relative path of the current file to re-select it later
             path_to_reselect = current_item.data(Qt.ItemDataRole.UserRole + 1)
 
-        if not self.tag_translation_map:
-            # The worker may have just fetched PixAI's selected_tags.csv on our behalf.
-            self.tag_translation_map = self._load_shared_tag_translation_map()
-            self.grid_view_widget.set_tag_display_language(self._tag_display_language, self.tag_translation_map)
+        # The worker may have just fetched PixAI's selected_tags.csv on our behalf.
+        # REQ-4.7: 既に非空でも、正本が現れた／更新されたなら読み直す。
+        self._refresh_shared_tag_translation_map()
 
         self.reload_image_list(auto_select_path=path_to_reselect)
         self.reload_tags_only()
@@ -2067,7 +1715,9 @@ class MainWindow(QMainWindow):
         if self._is_shutting_down:
             return
 
-        self.reload_tags_only(preserve_page=True) # This will re-enable controls on finish
+        # REQ-2.4: 解除は処理の終了経路だけが行う。先にスレッドを畳んで一括フラグを
+        # 落とし、その上で錠を開ける（逆順にすると isRunning() が真のまま再描画が走り、
+        # 錠が戻らない）。
         if self._bulk_tag_thread:
             self._bulk_tag_thread.quit()
             self._bulk_tag_thread.wait()
@@ -2075,29 +1725,56 @@ class MainWindow(QMainWindow):
                 self._bulk_tag_worker.deleteLater()
             self._bulk_tag_thread.deleteLater()
             self._bulk_tag_thread = self._bulk_tag_worker = None
+        self._is_bulk_deleting = False
+        self._set_main_controls_enabled(True)
+        # 実行ボタンは錠の対象外（タグ付け/DL 中は「停止」として使う）なので、
+        # 一括終了時にモデル状態から戻す。
+        self._check_model_status_and_update_ui()
+        self.reload_tags_only(preserve_page=True)
     
     @Slot(list, list, str)
-    def _on_bulk_add_completed(self, file_paths: list[Path], added_tags: list[str], position: str):
-        """Records bulk add operation for undo."""
-        if file_paths:
-            action = BulkAddTagsAction(file_paths=file_paths, added_tags=added_tags, position=position)
+    def _on_bulk_add_completed(self, file_tags: list[tuple[Path, list[str]]], added_tags: list[str], position: str):
+        """Records bulk add operation for undo.
+
+        REQ-3.3（R22-4）: 渡されるのはファイルごとの「実際に追加されたタグ」。
+        全体の added_tags はログ用で、undo は file_tags を使う。
+        """
+        if file_tags:
+            if len(file_tags) > constants.UNDO_BATCH_SNAPSHOT_LIMIT:
+                # REQ-3.8（R20-4）: バッチ側と同じ上限。超えたら今回の一括だけ
+                # Undo を作らない（既存履歴は保持する）。
+                self.update_log(self.locale_manager.get_string(
+                    "MainWindow", "Undo_Batch_Too_Large", count=len(file_tags)), "orange")
+                write_debug_log(
+                    f"bulk_add: {len(file_tags)} 件 > {constants.UNDO_BATCH_SNAPSHOT_LIMIT} のため Undo を作成しません")
+                return
+            action = BulkAddTagsAction(file_tags=file_tags, position=position)
             self.undo_manager.push(action)
             self._update_undo_redo_buttons()
             input_dir = Path(self.settings.paths.input_dir)
-            for fp in file_paths:
+            for fp, _tags in file_tags:
                 rel_path = str(fp.relative_to(input_dir))
                 self._update_tag_cache_entry(rel_path)
-            write_debug_log(f"Bulk add action recorded: {len(file_paths)} files, {len(added_tags)} tags")
+            write_debug_log(f"Bulk add action recorded: {len(file_tags)} files, {len(added_tags)} tags")
     
     @Slot(str, list)
-    def _on_bulk_delete_completed(self, removed_tag: str, file_tag_positions: list[tuple[Path, int]]):
-        """Records bulk delete operation for undo."""
+    def _on_bulk_delete_completed(self, removed_tag: str, file_tag_positions: list[tuple[Path, list[int]]]):
+        """Records bulk delete operation for undo.
+
+        REQ-3.3（R5-5）: 各ファイルの全出現位置を受け取り、undo で全部戻す。
+        """
         if file_tag_positions:
-            action = BulkRemoveTagsAction(removed_tag=removed_tag, file_tag_positions=file_tag_positions)
+            if len(file_tag_positions) > constants.UNDO_BATCH_SNAPSHOT_LIMIT:
+                self.update_log(self.locale_manager.get_string(
+                    "MainWindow", "Undo_Batch_Too_Large", count=len(file_tag_positions)), "orange")
+                write_debug_log(
+                    f"bulk_delete: {len(file_tag_positions)} 件 > {constants.UNDO_BATCH_SNAPSHOT_LIMIT} のため Undo を作成しません")
+                return
+            action = BulkRemoveTagsAction(removed_tag=removed_tag, file_positions=file_tag_positions)
             self.undo_manager.push(action)
             self._update_undo_redo_buttons()
             input_dir = Path(self.settings.paths.input_dir)
-            for fp, _ in file_tag_positions:
+            for fp, _positions in file_tag_positions:
                 rel_path = str(fp.relative_to(input_dir))
                 self._update_tag_cache_entry(rel_path)
             write_debug_log(f"Bulk delete action recorded: {len(file_tag_positions)} files")
@@ -2109,7 +1786,8 @@ class MainWindow(QMainWindow):
         self.undo_manager.push(action)
         self._update_undo_redo_buttons()
         write_debug_log(f"GridView add action recorded: {len(added_tags)} tags to {file_path.name}")
-        self._build_tag_cache()
+        # REQ-8A.2 / R1-5: 1 ファイルの変更で全件再構築しない（差分更新）。
+        self._update_tag_cache_entry(self._relative_cache_key(file_path))
         self.grid_view_widget.update_tag_cache(self._tag_cache)
     
     @Slot(Path, str, int)
@@ -2119,7 +1797,8 @@ class MainWindow(QMainWindow):
         self.undo_manager.push(action)
         self._update_undo_redo_buttons()
         write_debug_log(f"GridView remove action recorded: '{removed_tag}' from {file_path.name}")
-        self._build_tag_cache()
+        # REQ-8A.2 / R1-5: 差分更新のみ。
+        self._update_tag_cache_entry(self._relative_cache_key(file_path))
         self.grid_view_widget.update_tag_cache(self._tag_cache)
 
     @Slot(Path, str, str, bool)
@@ -2138,14 +1817,7 @@ class MainWindow(QMainWindow):
    
 
     def save_current_config(self):
-        """Updates the settings object with the current UI state and saves it to file."""
-        write_debug_log(self.locale_manager.get_string("MainWindow", "Saving_UI_Settings"))
-
-        # Only update geometry if in main view and not maximized/minimized
-        if self.central_widget.currentWidget() == self.main_view_widget and not self.isMaximized() and not self.isMinimized():
-            self.settings.window.geometry = f"{self.width()}x{self.height()}+{self.x()}+{self.y()}"
-
-        save_config(self.settings)
+        return self._settings_binding.save_current_config()
         # The log message can be distracting for this frequent operation, so it's commented out.
         # self.update_log(self.locale_manager.get_string("MainWindow", "Settings_Saved"), "green")
 
@@ -2214,142 +1886,34 @@ class MainWindow(QMainWindow):
         return theme_colors[self._is_dark_theme]
 
     def create_slider_group(self, layout: QGridLayout, section: str, min_val: float, max_val: float, step: float, keys: Mapping[str, int]):
-        """Creates a labeled slider and connects it to the settings object."""
-        resolution = 1 / step if step < 1 else 1
-        
-        for key, row_index in keys.items():
-            is_float = step < 1
-            label_suffix = self.locale_manager.get_string("MainWindow", "Threshold_Suffix") if section == 'Thresholds' else self.locale_manager.get_string("MainWindow", "Max_Count_Suffix")
-            # [CategoryDialog] Category_<key> は「詳細」ダイアログ向けに
-            # "General（一般）" のような訳語併記になっているため、しきい値ラベルの
-            # 頭に付けると "General（一般） しきい値:" と冗長になる。ここは
-            # 短いカテゴリ名のまま出す。
-            label = QLabel(f"{key.capitalize()} {label_suffix}:")
-            
-            settings_section = getattr(self.settings, section.lower())
-            initial_val = getattr(settings_section, key)
-                
-            slider = QSlider(Qt.Orientation.Horizontal)
-            slider.setRange(int(min_val * resolution), int(max_val * resolution))
-            slider.setValue(int(initial_val * resolution))
-            
-            value_label = QLabel(f"{initial_val:.2f}" if is_float else str(int(initial_val)))
-            value_label.setFixedWidth(50)
-            self._sliders[f"{section.lower()}_{key}"] = (slider, value_label)
-
-            def update_value(value: int, k: str = key, s: Any = settings_section, res: float = resolution, v_label: QLabel = value_label, is_flt: bool = is_float):
-                real_val = value / res
-                v_label.setText(f"{real_val:.2f}" if is_flt else str(int(real_val)))
-                setattr(s, k, real_val if is_flt else int(real_val))
-                if not self._suppress_slider_touch:
-                    # A hand move marks the category "touched" so a later model switch
-                    # won't overwrite it with that model's default (see _apply_threshold_defaults).
-                    s.touched = app_settings.add_touched(s.touched, k)
-                self.save_current_config() # Save settings whenever a slider value changes
-
-            slider.valueChanged.connect(update_value)
-
-            layout.addWidget(label, row_index, 0)
-            layout.addWidget(slider, row_index, 1)
-            layout.addWidget(value_label, row_index, 2)
+        return self._settings_binding.create_slider_group(layout, section, min_val, max_val, step, keys)
 
     def _current_model_categories(self) -> list[str]:
-        """Tag categories the selected model produces (ui.categories in its config),
-        filtered to known names and returned in the canonical TAG_CATEGORY_NAMES order
-        so the per-category dialog rows are always consistent."""
-        cats = config_mapping(self._current_model_entry().config, "ui").get("categories") or ["general", "character"]
-        cats_set = set(cats)
-        return [c for c in app_settings.TAG_CATEGORY_NAMES if c in cats_set]
+        return self._settings_binding._current_model_categories()
+
+    def _save_config_soon(self) -> None:
+        return self._settings_binding._save_config_soon()
 
     def _sync_settings_sliders(self):
-        """Refresh the four main-window sliders (general/character threshold & max) from
-        self.settings without their valueChanged handler flagging them as user-touched."""
-        self._suppress_slider_touch = True
-        try:
-            for key, (slider, value_label) in self._sliders.items():
-                section_name, cat = key.split('_', 1)
-                value = getattr(getattr(self.settings, section_name), cat)
-                is_float = section_name == 'thresholds'
-                res = 100.0 if is_float else 1.0
-                slider.setValue(int(round(value * res)))
-                value_label.setText(f"{value:.2f}" if is_float else str(int(value)))
-        finally:
-            self._suppress_slider_touch = False
+        return self._settings_binding._sync_settings_sliders()
 
     @Slot()
     def _open_category_settings_dialog(self):
-        """Opens the per-category threshold / max-tag dialog for the selected model."""
-        if self._category_settings_dialog is not None and self._category_settings_dialog.isVisible():
-            self._category_settings_dialog.raise_()
-            self._category_settings_dialog.activateWindow()
-            return
+        return self._settings_binding._open_category_settings_dialog()
 
-        def on_changed():
-            # The dialog has already written into self.settings; mirror the main sliders,
-            # persist, and refresh any open tag view that depends on the values.
-            self._sync_settings_sliders()
-            self.save_current_config()
-
-        def on_reset():
-            # Drop "touched" for this model's categories, then re-apply its defaults.
-            model_cats = set(self._current_model_categories())
-            for section in (self.settings.thresholds, self.settings.limits):
-                kept = app_settings.parse_touched(section.touched) - model_cats
-                section.touched = ",".join(sorted(kept))
-            self._model_mode._apply_threshold_defaults(self._current_model_entry())
-            self._sync_settings_sliders()
-            self.save_current_config()
-            if self._category_settings_dialog is not None:
-                self._category_settings_dialog.reload_from_settings()
-
-        self._category_settings_dialog = CategoryTagSettingsDialog(
-            self,
-            get_string=self.locale_manager.get_string,
-            categories=self._current_model_categories(),
-            thresholds=self.settings.thresholds,
-            limits=self.settings.limits,
-            on_changed=on_changed,
-            on_reset=on_reset,
-        )
-        self._category_settings_dialog.finished.connect(lambda _: setattr(self, "_category_settings_dialog", None))
-        self._category_settings_dialog.show()
-
-    def _reconnect_sliders(self):
-        """Reconnects all sliders to the current self.settings object."""
-        write_debug_log("Reconnecting sliders to the new settings object.")
-        for key, (slider, value_label) in self._sliders.items():
-            try:
-                section_name, key_name = key.split('_', 1)
-                settings_section = getattr(self.settings, section_name)
-                initial_val = getattr(settings_section, key_name)
-                is_float = isinstance(initial_val, float)
-                resolution = 100.0 if is_float else 1.0
-
-                # Disconnect old connections to prevent multiple updates
-                slider.valueChanged.disconnect()
-
-                # Update UI to reflect new settings
-                slider.setValue(int(initial_val * resolution))
-                value_label.setText(f"{initial_val:.2f}" if is_float else str(int(initial_val)))
-
-                # Create and connect the new update function
-                def new_update_value(value: int, s: Any = settings_section, k: str = key_name, res: float = resolution,
-                                     v_label: QLabel = value_label, is_flt: bool = is_float):
-                    real_val = value / res
-                    v_label.setText(f"{real_val:.2f}" if is_flt else str(int(real_val)))
-                    setattr(s, k, real_val)
-
-                slider.valueChanged.connect(new_update_value)
-            except Exception as e:
-                write_debug_log(f"Error reconnecting slider for '{key}': {e}")
-
-    @Slot(str, str)
     def update_log(self, message: str, color: str = "black"):
-        """Appends a colored, timestamped message to the log output."""
+        """Appends a colored, timestamped message to the log output.
+
+        REQ-8C.4 / R7-7: メッセージは必ずエスケープしてから HTML へ埋め込む
+        （ファイル名や例外文に `<` `&` が含まれてもログ表示が壊れない）。
+        """
+        from html import escape
+
         html_color = self._log_color_map.get(color, self._log_color_map["black"])
         timestamp = datetime.now().strftime("[%H:%M:%S] ")
-        html_message = f'<span style="color:{html_color};">{timestamp}{message}</span>'
-        
+        html_message = (f'<span style="color:{html_color};">'
+                        f'{escape(timestamp)}{escape(str(message))}</span>')
+
         self.log_output.append(html_message)
 
         if self.log_output.document().blockCount() > constants.MAX_LOG_LINES:
@@ -2371,6 +1935,34 @@ class MainWindow(QMainWindow):
             txt_path = (input_dir / rel_path).with_suffix('.txt')
             tags = tag_utils.read_tags(txt_path)
             self._tag_cache[rel_path] = set(tags)
+        # REQ-3.7 / R2-10: ここは新しい dict を作るので、グリッドへも渡し直さないと
+        # 検索フィルタが古いキャッシュを参照し続ける（Undo/Redo・ローダ完了の共通経路）。
+        self.grid_view_widget.update_tag_cache(self._tag_cache)
+
+    def _relative_cache_key(self, path: Path) -> str:
+        """タグキャッシュのキー（入力フォルダからの相対パス）へ変換する。"""
+        input_dir = Path(self.settings.paths.input_dir)
+        try:
+            return str(path.relative_to(input_dir))
+        except ValueError:
+            return path.name
+
+    def _rescale_current_image(self) -> None:
+        """保持済み pixmap から再スケールする（REQ-8A.3 / R12-1）。
+
+        リサイズのたびにディスクから再デコードしていた経路を置き換える。
+        元 pixmap が無い（未表示）ときだけ従来の読み込みへ落ちる。
+        """
+        pixmap = self._original_image_pixmap
+        if pixmap is None or pixmap.isNull():
+            current_item = self.image_list.currentItem()
+            if current_item:
+                self._load_and_fit_image(current_item)
+            return
+        self.image_label.setPixmap(pixmap.scaled(
+            self.image_label.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation))
 
     def _update_tag_cache_entry(self, rel_path: str) -> None:
         """指定ファイルのキャッシュエントリを更新する。"""
@@ -2380,28 +1972,10 @@ class MainWindow(QMainWindow):
         self._tag_cache[rel_path] = set(tags)
 
     def _highlight_files_for_tag(self, tag_name: str) -> None:
-        """指定タグを持つファイルをTagListWidgetでハイライトする。選択中アイテムはスキップする。"""
-        from PySide6.QtGui import QColor, QBrush
-        color = QColor("#4a5a2a") if self._is_dark_theme else QColor("#c8f0a0")
-        brush = QBrush(color)
-        current_item = self.image_list.currentItem()
-        for i in range(self.image_list.count()):
-            item = self.image_list.item(i)
-            if item is None or item is current_item:
-                continue
-            rel_path = item.data(Qt.ItemDataRole.UserRole + 1)
-            tags = self._tag_cache.get(rel_path, set())
-            if tag_name in tags:
-                item.setBackground(brush)
+        return self._tag_panel._highlight_files_for_tag(tag_name)
 
     def _clear_highlight(self) -> None:
-        """TagListWidgetの全アイテムのハイライトを解除する。"""
-        from PySide6.QtGui import QBrush
-        default_brush = QBrush()
-        for i in range(self.image_list.count()):
-            item = self.image_list.item(i)
-            if item is not None:
-                item.setBackground(default_brush)
+        return self._tag_panel._clear_highlight()
 
     def _update_undo_redo_buttons(self):
         """Updates the enabled state and tooltips of undo/redo buttons."""
@@ -2431,18 +2005,36 @@ class MainWindow(QMainWindow):
     @Slot()
     def _perform_undo(self):
         """Performs an undo operation."""
+        if self._is_processing():
+            write_debug_log("_perform_undo ignored while processing")
+            return
         if self.undo_manager.undo():
             self.update_log(self.locale_manager.get_string("MainWindow", "Undo_Success"), "green")
+            self._report_partial_undo()
             self._refresh_ui_after_undo_redo()
         else:
             self.update_log(self.locale_manager.get_string("MainWindow", "Undo_Failed"), "red")
         self._update_undo_redo_buttons()
+
+    def _report_partial_undo(self) -> None:
+        """部分成功を全成功として見せない（REQ-3.1 / NFR-10）。"""
+        if self.undo_manager.last_result is not UndoResult.PARTIAL:
+            return
+        failed = self.undo_manager.last_failed_paths
+        self.update_log(self.locale_manager.get_string(
+            "MainWindow", "Undo_Partial_Failure", count=len(failed)), "orange")
+        for path in failed[:10]:
+            write_debug_log(f"undo partial failure: {path}")
     
     @Slot()
     def _perform_redo(self):
         """Performs a redo operation."""
+        if self._is_processing():
+            write_debug_log("_perform_redo ignored while processing")
+            return
         if self.undo_manager.redo():
             self.update_log(self.locale_manager.get_string("MainWindow", "Redo_Success"), "green")
+            self._report_partial_undo()
             self._refresh_ui_after_undo_redo()
         else:
             self.update_log(self.locale_manager.get_string("MainWindow", "Redo_Failed"), "red")
@@ -2457,6 +2049,7 @@ class MainWindow(QMainWindow):
             self._load_image_tags(image_path, preserve_page=True)
         
         # Rebuild tag cache to reflect undo/redo changes
+        # （グリッドへの反映は _build_tag_cache が行う。R2-10）
         self._build_tag_cache()
         
         # Refresh bulk tag list
@@ -2464,6 +2057,22 @@ class MainWindow(QMainWindow):
         
         # Refresh grid view
         self.grid_view_widget.refresh_current_page()
+
+    @Slot()
+    def _on_model_status_changed(self):
+        """REQ-4.6（U-3）: ワーカーがディスク側で変えた verified をメモリへ反映する。
+
+        再読込はこのシグナル経由に限定する（通常の UI 更新では disk を読まない。
+        NFR-4）。読み直さないと、次の無関係な設定保存が古いメモリ値でディスクを
+        巻き戻す（R30-3）。
+        """
+        if self._is_shutting_down:
+            return
+        try:
+            self.settings.model.verified_models = load_settings(load_config()).model.verified_models
+        except Exception as e:
+            write_debug_log(f"model_status_changed: could not reload verified_models: {e}")
+        self._check_model_status_and_update_ui()
 
     def _check_model_status_and_update_ui(self, auto_start_download: bool = False, force_download: bool = False):
         """Checks for model files and updates the run button's state and appearance."""
@@ -2476,7 +2085,10 @@ class MainWindow(QMainWindow):
             self.run_button.setStyleSheet(constants.STYLE_BTN_ORANGE)
             self.run_button.setEnabled(True)
             if auto_start_download:
-                self.update_log(self.locale_manager.get_string("MainWindow", "Info_Model_NotFound_Start_Download"), "orange")
+                # REQ-8D.2 / R16-2: ここでは DL を開始しない（ボタンを DL 表示に
+                # するだけ）。「開始しました」と名乗らない実態どおりの 1 行にする。
+                self.update_log(self.locale_manager.get_string(
+                    "MainWindow", "Info_Model_NotFound_Download_Mode"), "orange")
 
     @Slot(int, float, float)
     def _update_download_progress(self, percentage: int, downloaded_mb: float, total_mb: float):
@@ -2553,8 +2165,16 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _image_viewer_dialog_closed(self):
-        """Slot to clean up the reference to the image viewer dialog when it closes."""
+        """Slot to clean up the reference to the image viewer dialog when it closes.
+
+        REQ-5.6 / R6-1: 参照を落とすだけでなく破棄する（閉じるたびに親の子として
+        残り、フル解像度 pixmap を抱えたまま蓄積していた）。順序を制御するため
+        WA_DeleteOnClose ではなく finished 起点で deleteLater する。
+        """
+        dialog = self._image_viewer_dialog
         self._image_viewer_dialog = None
+        if dialog is not None:
+            dialog.deleteLater()
 
     @Slot()
     def _show_grid_view(self):
@@ -2564,6 +2184,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, self.locale_manager.get_string("MainWindow", "No_Images_Found_Title"), self.locale_manager.get_string("MainWindow", "No_Images_Found_Message"))
             return
 
+        # REQ-4.3 / R18-2: グリッドへ切り替える前に未保存のキャプションを確定する。
+        self._save_current_caption()
         self.central_widget.setCurrentWidget(self.grid_view_widget)
         self.setWindowTitle(f"{constants.MSG_WINDOW_TITLE} - "
                             + self.locale_manager.get_string("GridView", "Window_Title"))
@@ -2575,6 +2197,8 @@ class MainWindow(QMainWindow):
     @Slot()
     def _show_main_view(self):
         """Switches the central widget back to the main view."""
+        # REQ-4.3: グリッド側の未保存編集も確定してから戻る。
+        self.grid_view_widget.flush_pending_edits()
         self.central_widget.setCurrentWidget(self.main_view_widget)
         self.setWindowTitle(constants.MSG_WINDOW_TITLE)
         self.showNormal() # Or restore previous geometry
@@ -2652,7 +2276,13 @@ class MainWindow(QMainWindow):
 
         msg = QMessageBox(self)
         msg.setWindowTitle(self.locale_manager.get_string("MainWindow", "Overwrite_Confirmation_Title"))
-        msg.setText(self.locale_manager.get_string("MainWindow", "Overwrite_Confirmation_Message", path_name=file_path.name))
+        # REQ-8B.6 / R25-2: どのファイルか分かるよう、入力フォルダからの相対パスで示す。
+        try:
+            shown_path = str(file_path.relative_to(Path(self.settings.paths.input_dir)))
+        except ValueError:
+            shown_path = str(file_path)
+        msg.setText(self.locale_manager.get_string(
+            "MainWindow", "Overwrite_Confirmation_Message", path_name=shown_path))
         msg.setIcon(QMessageBox.Icon.Question)
 
         btn_yes = msg.addButton(self.locale_manager.get_string("MainWindow", "Overwrite"), QMessageBox.ButtonRole.YesRole)
@@ -2666,6 +2296,9 @@ class MainWindow(QMainWindow):
 
         msg.exec()
         clicked = msg.clickedButton()
+        # REQ-5.6 / R20-3: ファイルごとに作るので、使い終わったら破棄する
+        # （親の子として残り続け、大量ファイルで蓄積していた）。
+        msg.deleteLater()
 
         if clicked == btn_yes_all:
             self._session_mode_override = ExistingFileMode.OVERWRITE
@@ -2685,5 +2318,13 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _update_input_dir(self, text: str):
-        """Updates the input directory path in the settings."""
-        self.settings.paths.input_dir = text
+        """Updates the input directory path in the settings.
+
+        REQ-8D.1 / R26-1: 相対パスは永続化前に絶対化する（起動時の CWD で意味が
+        変わらないように）。
+        """
+        if not text:
+            self.settings.paths.input_dir = text
+            return
+        path = Path(text).expanduser()
+        self.settings.paths.input_dir = str(path if path.is_absolute() else path.absolute())

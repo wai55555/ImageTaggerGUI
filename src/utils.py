@@ -11,7 +11,7 @@ from datetime import datetime
 import hashlib
 import configparser
 
-from constants import BASE_DIR
+from constants import WRITABLE_BASE_DIR as BASE_DIR
 
 LOG_FILE_PATH = BASE_DIR / "debug_log.txt"
 # 未捕捉例外は debug_log.txt とは別の error_log.txt に書く。write_debug_log() は
@@ -121,7 +121,9 @@ def write_debug_log(message: str, get_string: GetString | None = None):
     if not message.strip():
         return
 
-    lines = [ln for ln in message.split('\n') if ln.strip()]
+    # REQ-8C.4 / R17-3: 行頭のインデント（トレースバックの整形）を保つ。
+    # 空行だけを落とし、末尾の空白だけを除く。
+    lines = [ln.rstrip() for ln in message.split('\n') if ln.strip()]
     if not lines:
         return
 
@@ -139,7 +141,7 @@ def write_debug_log(message: str, get_string: GetString | None = None):
             _LOG_FH = open(LOG_FILE_PATH, 'a', encoding='utf-8')
         tag = nowtag()
         for line in lines:
-            _LOG_FH.write(tag + line.strip() + "\n")
+            _LOG_FH.write(tag + line + "\n")
         now = time.monotonic()
         if now - _LOG_LAST_FLUSH >= _LOG_FLUSH_INTERVAL_S:
             _LOG_FH.flush()
@@ -153,7 +155,18 @@ def write_debug_log(message: str, get_string: GetString | None = None):
         except Exception:
             pass
         _LOG_FH = None
-        print(f"{_get_string('Utils', 'Log_Write_Failed', message=message)}", file=sys.stderr)
+        # REQ-8C.4 / R14-6: ロガーは「例外を投げない」前提を守る。windowed ビルドでは
+        # sys.stderr が None なので、print 自体が失敗しうる（その場合も黙って諦める）。
+        try:
+            if sys.stderr is not None:
+                print(f"{_get_string('Utils', 'Log_Write_Failed', message=message)}", file=sys.stderr)
+        except (OSError, ValueError, AttributeError) as print_error:
+            # 最後の砦なので投げない。エラーログへの記録も失敗しうるため二重に守る
+            # （ログの失敗が呼び出し元の処理結果を変えてはいけない）。
+            try:
+                _write_error_log(f"log fallback print failed: {print_error}\n")
+            except OSError:
+                pass
     finally:
         _LOG_LOCK.release()
 

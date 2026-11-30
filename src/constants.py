@@ -15,7 +15,7 @@ APP_NAME = "ImageTaggerGUI"
 # because main_window.py needs to read it too (for the update-notification
 # check) and image_tagger_gui.py imports main_window at module level - the
 # reverse import would be circular.
-APP_VERSION = "1.9.0"
+APP_VERSION = "2.0.0"
 
 
 def _project_root_for_source() -> Path:
@@ -41,6 +41,7 @@ def get_resource_dir() -> Path:
     return _project_root_for_source()
 
 # --- Path Constants ---
+APP_DIR_NAME = "ImageTaggerGUI"
 BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else _project_root_for_source()
 
 # RESOURCE_DIR is where bundled, non-user-editable resources are located.
@@ -54,9 +55,48 @@ LANG_DIR = BASE_DIR / "lang"
 # to LANG_DIR on startup; this stays as the fallback if that copy could not be made.
 LANG_RESOURCE_DIR = RESOURCE_DIR / "lang"
 
-# User-facing paths are relative to BASE_DIR
-CONFIG_PATH = BASE_DIR / "config.ini"
-LOG_FILE_PATH = BASE_DIR / "debug_log.txt"
+# --- 書き込み可能なユーザーデータ置き場（REQ-9.4 / U-5） -------------------------
+#
+# 既定は exe 隣（zip 配布）。exe 隣が書き込み不可（Program Files 配下など）の
+# ときだけ、設定・ログ・VLM JSON・gpu_runtime/ をユーザー領域へ回す。
+# models/ は容量が大きく再 DL も高価なので回さない（DL 時に明示エラーにする）。
+
+
+def _user_data_dir() -> Path:
+    """OS ごとのユーザー領域（移行はしない。新規作成のみ）。"""
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / APP_DIR_NAME
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / APP_DIR_NAME
+    return Path.home() / ".local" / "share" / APP_DIR_NAME
+
+
+def _is_writable(directory: Path) -> bool:
+    probe = directory / f".write_probe_{os.getpid()}"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            if probe.exists():
+                probe.unlink()
+        except OSError:
+            pass
+
+
+WRITABLE_BASE_DIR = BASE_DIR if _is_writable(BASE_DIR) else _user_data_dir()
+# 設定・ログ・VLM JSON の置き場が exe 隣から退避されたか（起動ログ・About 用）。
+PATHS_REDIRECTED = WRITABLE_BASE_DIR != BASE_DIR
+
+# User-facing paths are relative to WRITABLE_BASE_DIR（exe 隣が書けるなら同じ場所）
+CONFIG_PATH = WRITABLE_BASE_DIR / "config.ini"
+LOG_FILE_PATH = WRITABLE_BASE_DIR / "debug_log.txt"
 
 # --- Model-related constants ---
 MODEL_SIZE_BYTES = 1271365853
@@ -67,6 +107,23 @@ MODELS_DIR = BASE_DIR / "models"
 # When frozen, the hand-authored model_config.json files are bundled under RESOURCE_DIR
 # (_internal/), separate from the user-writable MODELS_DIR. Non-frozen: same directory.
 MODELS_RESOURCE_DIR = RESOURCE_DIR / "models"
+
+
+def _log_seed_failure(src: Path, dest: Path, error: Exception) -> None:
+    """同梱ファイルのシード失敗を debug log に残す（REQ-B5）。
+
+    constants は起動時に import されるため、utils の import が循環しないよう遅延 import
+    する（utils は constants の BASE_DIR を読むだけで、この時点では既に定義済み）。
+    ログ自体の失敗でシードを止めてはならないので例外は握り潰す。
+    """
+    try:
+        from utils import write_debug_log
+        write_debug_log(
+            f"bundled seed: failed to copy {src} -> {dest}: {type(error).__name__}: {error}"
+        )
+    except Exception as log_error:
+        # REQ-8C.3: 握り潰さず最低限は残す（ここで再帰しないよう print は使わない）。
+        print(f"bundled seed: could not log the failure ({log_error!r})")
 
 
 def _seed_bundled_dir(resource_dir: Path, dest_root: Path) -> None:
@@ -92,17 +149,24 @@ def _seed_bundled_dir(resource_dir: Path, dest_root: Path) -> None:
         dest = dest_root / src.relative_to(resource_dir)
         if dest.exists():
             continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        # Copy to a sibling temp file and rename into place: os.replace() is atomic on the
-        # same volume, so an interrupted startup can never leave a truncated file behind.
-        # A partial file would otherwise satisfy the `dest.exists()` check above forever.
-        tmp = dest.with_name(dest.name + ".part")
+        # REQ-B5: 1ファイルの失敗で残り全部（および別ディレクトリ lang/ のシード）を
+        # 打ち切らない。毎起動同じ場所で止まり続けるのを防ぐため、ファイル単位で隔離する。
+        # コピー方式（.part + os.replace の原子性）は変えない。
         try:
-            shutil.copy2(src, tmp)
-            os.replace(tmp, dest)
-        finally:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # Copy to a sibling temp file and rename into place: os.replace() is atomic on the
+            # same volume, so an interrupted startup can never leave a truncated file behind.
+            # A partial file would otherwise satisfy the `dest.exists()` check above forever.
+            tmp = dest.with_name(dest.name + ".part")
+            try:
+                shutil.copy2(src, tmp)
+                os.replace(tmp, dest)
+            finally:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+        except (OSError, shutil.Error) as e:
+            _log_seed_failure(src, dest, e)
+            continue
 
 
 try:

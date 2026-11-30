@@ -68,6 +68,10 @@ class Ui_MainWindow(object):
     def _connect_signals(self, main_window: 'MainWindow'):
         """Connects all signals to their corresponding slots."""
         main_window.image_list.itemClicked.connect(main_window.select_image_item)
+        # REQ-8B.5 / R16-5: キーボードやプログラム的な選択変更でも表示中画像を追随させる。
+        # （同じ画像は select_image_item 側で二重読み込みしない）
+        main_window.image_list.currentItemChanged.connect(
+            lambda current, _previous: main_window.select_image_item(current))
         main_window.input_line.editingFinished.connect(main_window._on_input_path_changed)
         main_window.input_line.textChanged.connect(main_window._update_input_dir)  # type: ignore
         main_window.input_line.folder_dropped.connect(main_window._handle_folder_drop)  # type: ignore

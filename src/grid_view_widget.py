@@ -25,6 +25,7 @@ def filter_images_by_tag(
     tag_cache: dict[str, set[str]],
     search_text: str,
     base_dir: Path,
+    tags_lower_cache: dict[str, set[str]] | None = None,
 ) -> list[Path]:
     """タグキャッシュを使って、search_text を部分一致で含むタグを持つ画像のみを返す。
 
@@ -44,8 +45,10 @@ def filter_images_by_tag(
             rel_key = str(img_path.relative_to(base_dir))
         except ValueError:
             continue
-        tags = tag_cache.get(rel_key, set())
-        tags_lower = {t.lower() for t in tags}
+        if tags_lower_cache is not None:
+            tags_lower = tags_lower_cache.get(rel_key, set())
+        else:
+            tags_lower = {t.lower() for t in tag_cache.get(rel_key, set())}
         # AND 検索: 全キーワードがいずれかのタグに部分一致する場合のみ含める
         if all(any(needle in tag for tag in tags_lower) for needle in needles):
             result.append(img_path)
@@ -148,6 +151,12 @@ class ImageEditCellWidget(QWidget):
         self._caption_save_timer.setInterval(constants.CAPTION_AUTOSAVE_DELAY_MS)
         self._caption_save_timer.timeout.connect(self._save_caption)
         self.caption_edit.textChanged.connect(self._caption_save_timer.start)
+        # REQ-2.3（Phase 2）: 一括/タグ付け実行中はセルの書き込み経路をハンドラ側でも
+        # 止める。ウィジェットの enable 状態だけに依存しない。
+        self._editing_enabled: bool = True
+        # REQ-8A.3 / G: デコード済みの元 pixmap（パスが変わったときだけ読み直す）。
+        self._source_pixmap = None
+        self._source_pixmap_path = None
 
     # --- ADDED: Slot to handle the double click and emit the request ---
     @Slot()
@@ -156,12 +165,20 @@ class ImageEditCellWidget(QWidget):
             self.image_enlarge_requested.emit(self._global_index)
 
     # --- MODIFIED: load_data now accepts the global index ---
-    def load_data(self, image_path: Path, global_index: int):
+    def load_data(self, image_path: Path, global_index: int) -> bool:
+        """Loads this cell for `image_path`. Returns False when the switch was refused
+        because the outgoing caption could not be saved (the cell keeps the old image)."""
         prev_path = self._image_path
         if self._caption_mode:
             # Flush a pending debounced edit for the outgoing image before switching.
-            if prev_path is not None and prev_path != image_path:
-                self._save_caption()
+            if (prev_path is not None and prev_path != image_path
+                    and not self._save_caption()):
+                # 保存できないまま別画像へ切り替えると、次の確定で誤った .txt に
+                # 書いてしまう。切り替えを中止して編集内容を残す。
+                write_debug_log(
+                    "grid cell: keeping the previous image because the caption "
+                    "could not be saved")
+                return False
             # Reload the .txt unless the user has unsaved edits for this same image.
             # Skipping only while "dirty" protects text being typed during a re-render
             # (resize, page refresh) while still picking up external changes - notably
@@ -176,27 +193,23 @@ class ImageEditCellWidget(QWidget):
                 self._load_caption_text()
             elif not is_dirty:
                 self._load_caption_text()
-            return
+            return True
         self._image_path = image_path
         self._global_index = global_index
         # 同じ画像の場合はタグページを保持、異なる画像の場合のみリセット
         if prev_path != image_path:
             self._current_tag_page = 0
+            # REQ-8B.4 / R12-8: 未確定のタグ入力を持ち越さない（キャプション欄の
+            # 既存の扱いと揃える）。同じ画像の再描画では消さない。
+            self.add_tag_line.clear()
         self._update_tag_display()
+        return True
     
     def _get_translation_index(self, language: str) -> int:
-        """言語名からリストのインデックスを返す"""
-        lang_map = {
-            "日本語": 0,
-            "Français": 1,
-            "Deutsch": 2,
-            "Español": 3,
-            "Русский": 4,
-            "简体中文": 5,
-            "繁體中文": 6,
-            "한국어": 7
-        }
-        return lang_map.get(language, -1)
+        """言語名から翻訳列のインデックスを返す（REQ-8C.5 / R18-6: 正本は locale_manager）。"""
+        from locale_manager import translation_index
+
+        return translation_index(language)
 
     # ... (rest of the class is unchanged) ...
     def resizeEvent(self, event: QResizeEvent):
@@ -207,16 +220,37 @@ class ImageEditCellWidget(QWidget):
             self._rescale_image()
         else:
             self._update_tag_display()
+    def _source_pixmap_for_current_path(self):
+        """セルの元 pixmap をパス単位で保持する（REQ-8A.3 / G）。
+
+        再スケールのたびにディスクから再デコードしていた経路を置き換える。
+        パスが変わったときだけ読み直す。
+        """
+        if self._image_path is None:
+            return None
+        cached_path = getattr(self, "_source_pixmap_path", None)
+        cached = getattr(self, "_source_pixmap", None)
+        if cached is not None and cached_path == self._image_path:
+            return cached
+        pixmap = QPixmap(str(self._image_path))
+        self._source_pixmap_path = self._image_path
+        self._source_pixmap = None if pixmap.isNull() else pixmap
+        return self._source_pixmap
+
     def _rescale_image(self):
         if self._image_path and self.image_label.width() > 0 and self.image_label.height() > 0:
-            pixmap = QPixmap(str(self._image_path))
-            if not pixmap.isNull():
+            pixmap = self._source_pixmap_for_current_path()
+            if pixmap is not None:
                 scaled_pixmap = pixmap.scaled(self.image_label.size(),
                                               Qt.AspectRatioMode.KeepAspectRatio,
                                               Qt.TransformationMode.SmoothTransformation)
                 self.image_label.setPixmap(scaled_pixmap)
 
     def _load_caption_text(self):
+        # REQ-4.3: 未保存の編集がある間は、ファイル内容で編集中のテキストを
+        # 上書きしない（リサイズ・言語切替・モード再入・セル再利用の共通入口）。
+        if self.caption_edit.toPlainText() != self._caption_loaded_text:
+            return
         """Captioner mode: load the image's .txt as free text into caption_edit."""
         self._caption_save_timer.stop()
         if not self._image_path:
@@ -237,31 +271,57 @@ class ImageEditCellWidget(QWidget):
         self.caption_edit.blockSignals(False)
         self._caption_loaded_text = text
 
-    def _save_caption(self):
-        """Captioner mode: write caption_edit back to the .txt (focus-out or autosave); emit for undo."""
+    def _save_caption(self) -> bool:
+        """Captioner mode: write caption_edit back to the .txt (focus-out or autosave).
+
+        Returns True when nothing is left to write, False when the text could not be
+        persisted. Callers must not switch the cell to another image on False, otherwise
+        the unsaved text is later written into the wrong `.txt` (REQ-4.1 / NFR-11).
+        """
         self._caption_save_timer.stop()
+        # REQ-2.3: 一括/タグ付け実行中は書かない（実行中のワーカーと同じ .txt を
+        # 取り合わない）。錠をかける前の flush は set_editing_enabled が先に行う。
+        if not self._editing_enabled:
+            # 錠中は書かないが、未保存の本文を「保存済み」とみなさない。True を返すと
+            # load_data() が別画像へ切り替え、解除後の保存で誤った .txt に書いてしまう。
+            return self.caption_edit.toPlainText() == self._caption_loaded_text
         if not self._caption_mode or not self._image_path:
-            return
+            return True
+        # 未編集の欄でディスクを上書きしない（閉じる際の flush が、他経路で保存された
+        # 新しい内容を古い表示で上書きしないように）。
+        if self.caption_edit.toPlainText() == self._caption_loaded_text:
+            return True
         txt_path = tag_utils.get_txt_path(self._image_path)
         new_text = self.caption_edit.toPlainText()
         existed_before = txt_path.is_file()
         old_text = ""
-        try:
-            if existed_before:
+        if existed_before:
+            try:
                 old_text = txt_path.read_text(encoding="utf-8")
-        except Exception:
-            old_text = ""
+            except Exception as e:
+                # REQ-4.1 / NFR-11: 読めない既存内容を「空だった」として上書きしない。
+                # Undo（caption_edited）も出さない。
+                write_debug_log(
+                    f"grid caption save skipped: existing .txt is unreadable "
+                    f"({txt_path.name}: {type(e).__name__}: {e})")
+                self.caption_save_failed.emit(
+                    f"{txt_path.name}: {type(e).__name__}: {e}")
+                return False
         if new_text == old_text:
-            return
+            # ディスクと一致したら「保存済み」なので、読み込み済みの基準も更新する
+            # （古いままだと次の画像読込が未保存編集と誤認して読み込みを止める）。
+            self._caption_loaded_text = new_text
+            return True
         try:
             # REQ-2.3: 一時ファイル + os.replace で原子的に（REQ-2.7 の (iii) 段）。
             atomic_write_text(txt_path, new_text, fsync=False, verify=False)
         except Exception as e:
             write_debug_log(f"grid caption save failed for {txt_path.name}: {type(e).__name__}: {e}")
             self.caption_save_failed.emit(f"{txt_path.name}: {type(e).__name__}: {e}")
-            return
+            return False
         self._caption_loaded_text = new_text
         self.caption_edited.emit(txt_path, old_text, new_text, existed_before)
+        return True
 
     def set_caption_mode(self, on: bool):
         # Flush a pending caption edit while the save path is still active.
@@ -302,10 +362,12 @@ class ImageEditCellWidget(QWidget):
             display_text = tag
             
             # 英語以外かつ、辞書にタグが存在する場合
-            if lang_index != -1 and tag in self.tag_translation_map:
+            if lang_index != -1:
                 try:
-                    translations = self.tag_translation_map[tag]
-                    if len(translations) > lang_index:
+                    # REQ-H5: 生タグで外れたら正規化キー（'_'->' '）でも引く
+                    translations = tag_utils.get_tag_translations(
+                        self.tag_translation_map, tag)
+                    if translations is not None and len(translations) > lang_index:
                         display_text = translations[lang_index]
                 except IndexError:
                     pass # エラー時は英語のまま
@@ -331,19 +393,29 @@ class ImageEditCellWidget(QWidget):
         self.next_tag_page_btn.setEnabled(end_index < total_tags)
     @Slot()
     def _add_tag(self):
+        # REQ-2.3: グリッドのタグ追加も .txt を書く。錠中はハンドラでも止める。
+        if not self._editing_enabled:
+            return
         if not self._image_path:
             return
         tags_to_add_str = self.add_tag_line.text().strip()
         if not tags_to_add_str: return
-        tags_to_add = [t.strip() for t in tags_to_add_str.split(',') if t.strip()]
+        # REQ-H2: the same whitespace normalization as the single and bulk add.
+        tags_to_add = tag_utils.parse_tag_input(tags_to_add_str)
         if not tags_to_add: return
         txt_path = tag_utils.get_txt_path(self._image_path)
-        existing_tags = tag_utils.read_tags(txt_path)
-        actually_new_tags: list[str] = []; any_duplicates = False
-        for tag in tags_to_add:
-            if tag in existing_tags: any_duplicates = True
-            else:
-                if tag not in actually_new_tags: actually_new_tags.append(tag)
+        ok, existing_tags = tag_utils.read_tags_strict(txt_path)
+        if not ok:
+            # REQ-4.1 / R4-5: 読めない既存タグを「無かった」として上書きしない。
+            write_debug_log(f"grid add aborted: existing .txt is unreadable ({txt_path})")
+            QToolTip.showText(
+                self.add_tag_line.mapToGlobal(self.add_tag_line.rect().bottomLeft()),
+                self.locale_manager.get_string("GridView", "Error_Unreadable_Txt"),
+                self.add_tag_line)
+            return
+        # REQ-H1: compare case-insensitively, matching tagging_core.merge_tags.
+        actually_new_tags = tag_utils.filter_new_tags(existing_tags, tags_to_add)
+        any_duplicates = len(actually_new_tags) < len(tags_to_add)
         self.add_tag_line.clear()
         if any_duplicates:
             tooltip_message = self.locale_manager.get_string("GridView", "Tooltip_Duplication")
@@ -356,11 +428,17 @@ class ImageEditCellWidget(QWidget):
                 self.tags_added.emit(txt_path, actually_new_tags)
     @Slot(str)
     def _remove_tag(self, tag_to_remove: str):
+        # REQ-2.3 / R19-6: セルのタグチップからの削除経路も錠中は通さない。
+        if not self._editing_enabled:
+            return
         if not self._image_path: return
         txt_path = tag_utils.get_txt_path(self._image_path)
-        
-        # Get original index before removal
-        existing_tags = tag_utils.read_tags(txt_path)
+
+        # Get original index before removal（REQ-4.1: 読めないなら書かない）
+        ok, existing_tags = tag_utils.read_tags_strict(txt_path)
+        if not ok:
+            write_debug_log(f"grid remove aborted: existing .txt is unreadable ({txt_path})")
+            return
         original_index = existing_tags.index(tag_to_remove) if tag_to_remove in existing_tags else -1
         
         if tag_utils.remove_tag_from_file(txt_path, tag_to_remove):
@@ -426,8 +504,19 @@ class ImageEditCellWidget(QWidget):
         QToolTip.showText(cursor_pos, tooltip_text, self)
         QTimer.singleShot(2000, QToolTip.hideText)
     
-    def clear_data(self):
+    def clear_data(self) -> None:
+        # REQ-4.3 / R2-8: セル再利用の前に自動保存のデバウンス中身を確定する。
+        if (self._caption_mode and self._image_path is not None
+                and not self._save_caption()):
+            # 保存できなかった編集は捨てない（load_data の切替中止と同じ扱い）。
+            # 呼び出し側はこのセルを hide() するだけにし、パスと本文を保持して
+            # 次の flush で再試行できるようにする。
+            write_debug_log("grid cell clear_data: caption could not be saved; keeping the edit")
+            return
         self._image_path = None
+        # REQ-8A.3 / G: 別画像へ再利用されるときに古い pixmap を残さない。
+        self._source_pixmap = None
+        self._source_pixmap_path = None
         self._global_index = -1
         self._current_tag_page = 0
         self.image_label.clear()
@@ -452,11 +541,18 @@ class ImageEditCellWidget(QWidget):
         if not enabled:
             # Commit anything still inside the autosave debounce before locking.
             self._save_caption()
+        self._editing_enabled = enabled
         self._tag_area_widget.setEnabled(enabled)
         self.caption_edit.setReadOnly(not enabled)
 
     def set_search_text(self, text: str):
-        """検索文字列を設定し、タグ表示を更新する。"""
+        """検索文字列を設定し、タグ表示を更新する。
+
+        REQ-8A.4 / R12-3: 同じ文字列なら再構築しない（ページ送り 1 回で
+        `load_data` と二重に作り直していた）。
+        """
+        if text == self._search_text:
+            return
         self._search_text = text
         # In caption mode the search bar is hidden and irrelevant; skipping the refresh
         # here avoids reloading the .txt (and losing an unsaved edit) on every page render.
@@ -484,6 +580,8 @@ class GridViewWidget(QWidget):
         self._tag_cache: dict[str, set[str]] = {}
         self._search_text: str = ""
         self._base_dir: Path | None = None
+        # REQ-8A.2 / R1-6: 検索用の小文字キャッシュ（毎キー入力で作り直さない）。
+        self._tag_cache_lower: dict[str, set[str]] = {}
         self._caption_mode: bool = False
         self._editing_enabled: bool = True
         self.cells: List[ImageEditCellWidget] = []
@@ -582,8 +680,24 @@ class GridViewWidget(QWidget):
 
     @Slot(str)
     def _on_search_changed(self, text: str):
-        """検索欄のテキスト変更時に呼ばれるスロット。"""
+        """検索欄のテキスト変更時に呼ばれるスロット。
+
+        REQ-8A.2 / R1-6: キー入力ごとに全走査しない。200ms のデバウンスで 1 回に
+        まとめる（結果は同じ。空文字は即時に反映する）。
+        """
         self._search_text = text
+        if not hasattr(self, "_search_debounce"):
+            self._search_debounce = QTimer(self)
+            self._search_debounce.setSingleShot(True)
+            self._search_debounce.setInterval(200)
+            self._search_debounce.timeout.connect(self._run_search)
+        self._search_debounce.start()
+        if not text:
+            self._run_search()
+
+    def _run_search(self) -> None:
+        if hasattr(self, "_search_debounce"):
+            self._search_debounce.stop()
         self._apply_filter()
         self._current_page = 0
         self._display_page()
@@ -607,10 +721,29 @@ class GridViewWidget(QWidget):
             self._filtered_image_paths = list(self._image_paths)
         else:
             self._filtered_image_paths = filter_images_by_tag(
-                self._image_paths, self._tag_cache, self._search_text, self._base_dir
+                self._image_paths, self._tag_cache, self._search_text, self._base_dir,
+                tags_lower_cache=self._tag_cache_lower,
             )
 
+    def _clamp_current_page(self) -> None:
+        """現在ページを必ず範囲内へ収める（REQ-8B.2 / R2-11）。"""
+        total_pages = max(1, (len(self._filtered_image_paths) + 8) // 9)
+        self._current_page = max(0, min(self._current_page, total_pages - 1))
+
+    def _invalidate_viewer_dialog(self) -> None:
+        """一覧の差し替えで拡大表示を無効化する（REQ-8B.2 / R14-2）。"""
+        dialog = self._image_viewer_dialog
+        self._image_viewer_dialog = None
+        self._current_dialog_image_index = -1
+        if dialog is not None:
+            try:
+                dialog.close()
+            except RuntimeError:
+                pass
+            dialog.deleteLater()
+
     def _display_page(self):
+        self._clamp_current_page()
         start_index = self._current_page * 9
         page_paths = self._filtered_image_paths[start_index : start_index + 9]
 
@@ -618,7 +751,11 @@ class GridViewWidget(QWidget):
             if i < len(page_paths):
                 # --- MODIFIED: Pass the global index to the cell ---
                 global_index = start_index + i
-                cell.load_data(page_paths[i], global_index)
+                if not cell.load_data(page_paths[i], global_index):
+                    # 保存できなかったセルは前の画像を保持する。どのセルが追随して
+                    # いないかをログに残す（表示と内容のずれを追跡できるように）。
+                    write_debug_log(
+                        f"grid: cell {i} kept its previous image (unsaved caption)")
                 cell.set_search_text(self._search_text)
                 cell.show()
             else:
@@ -645,14 +782,33 @@ class GridViewWidget(QWidget):
             self._image_viewer_dialog.activateWindow()
 
     # --- ADDED: Helper method to load/update the image in the dialog ---
-    def _load_image_into_dialog(self, index: int):
-        if not (0 <= index < len(self._image_paths)) or not self._image_viewer_dialog:
-            return
+    def _dialog_image_paths(self) -> list[Path]:
+        """拡大表示が従う一覧（REQ-8B.1 / F）。
 
-        path = self._image_paths[index]
+        セルは `_filtered_image_paths`（検索フィルタ後）で作られるので、拡大と
+        前後ナビも同じリストを正とする。以前は未フィルタの `_image_paths` を
+        引いていたため、検索中に拡大すると別の画像が表示されていた。
+        フィルタが空（＝検索していない）ときは `_filtered_image_paths` が
+        `_image_paths` のコピーになっている。
+        """
+        return self._filtered_image_paths or self._image_paths
+
+    def _load_image_into_dialog(self, index: int) -> bool:
+        """指定位置の画像をダイアログへ読み込む。成功したときだけ True。
+
+        REQ-8B.2 / R4-10: 読み込みに失敗したら False を返し、呼び出し側は
+        `_current_dialog_image_index` を進めない（失敗画像を飛ばして次へ進むと、
+        表示中の画像とインデックスがずれる）。
+        """
+        paths = self._dialog_image_paths()
+        if not (0 <= index < len(paths)) or not self._image_viewer_dialog:
+            return False
+
+        path = paths[index]
         pixmap = QPixmap(str(path))
         if pixmap.isNull():
-            return
+            write_debug_log(f"grid viewer: could not load {path}; keeping the current index")
+            return False
 
         # Set initial size and position only if it's the first time showing
         if not self._image_viewer_dialog.isVisible():
@@ -669,28 +825,46 @@ class GridViewWidget(QWidget):
             self._image_viewer_dialog.move(screen_rect.center() - self._image_viewer_dialog.rect().center())
         
         self._image_viewer_dialog.setPixmap(pixmap)
+        return True
 
     # --- ADDED: Slots for handling navigation signals from the dialog ---
     @Slot()
     def _navigate_dialog_image_next(self):
-        if self._current_dialog_image_index < len(self._image_paths) - 1:
-            self._current_dialog_image_index += 1
-            self._load_image_into_dialog(self._current_dialog_image_index)
+        paths = self._dialog_image_paths()
+        target = self._current_dialog_image_index + 1
+        # REQ-8B.2 / R4-10: 失敗したらインデックスを進めない
+        if target < len(paths) and self._load_image_into_dialog(target):
+            self._current_dialog_image_index = target
 
     @Slot()
     def _navigate_dialog_image_prev(self):
-        if self._current_dialog_image_index > 0:
-            self._current_dialog_image_index -= 1
-            self._load_image_into_dialog(self._current_dialog_image_index)
+        target = self._current_dialog_image_index - 1
+        if target >= 0 and self._load_image_into_dialog(target):
+            self._current_dialog_image_index = target
 
     # --- ADDED: Cleanup slot for when the dialog is closed ---
     @Slot()
     def _on_image_viewer_closed(self):
+        # REQ-5.6 / R6-1: 参照を落とすだけでなく破棄する（pixmap を保持し続けない）。
+        dialog = self._image_viewer_dialog
         self._image_viewer_dialog = None
+        if dialog is not None:
+            dialog.deleteLater()
 
 
     # ... (rest of the file is unchanged) ...
+    def _editing_text(self) -> bool:
+        """グリッド内のテキスト入力にフォーカスがあるか（REQ-8B.4 / R16-8）。"""
+        focus = QApplication.focusWidget()
+        return (focus is not None
+                and isinstance(focus, (QLineEdit, QTextEdit))
+                and self.isAncestorOf(focus))
+
     def wheelEvent(self, event: QWheelEvent):
+        if self._editing_text():
+            # 編集中はページを飛ばさず、通常のスクロールに任せる。
+            super().wheelEvent(event)
+            return
         delta = event.angleDelta().y()
         if delta > 0:
             self.prev_page()
@@ -710,6 +884,9 @@ class GridViewWidget(QWidget):
         self.search_line_edit.clear()
         self._filtered_image_paths = list(image_paths)
         self._current_page = 0
+        # REQ-8B.2 / R14-2: 一覧が差し替わったら、開いている拡大表示は無効化する
+        # （前の一覧の画像を表示したまま操作を続けない）。
+        self._invalidate_viewer_dialog()
         self._display_page()
     def prev_page(self):
         if self._current_page > 0:
@@ -738,6 +915,13 @@ class GridViewWidget(QWidget):
         for cell in self.cells:
             cell.set_tag_display_language(language, translation_map)
     
+    def flush_pending_edits(self) -> None:
+        """未保存のセル編集を確定する（ビュー切替・終了時の共通入口。REQ-4.3）。"""
+        for cell in self.cells:
+            if (cell._caption_mode and cell._image_path is not None
+                    and not cell._save_caption()):
+                write_debug_log("grid flush: a caption could not be saved and was kept")
+
     def set_editing_enabled(self, enabled: bool):
         """Called while a tagging/captioning run is active. Deliberately leaves the
         "back to main view" button and the page navigation alive so the user is not
@@ -775,5 +959,8 @@ class GridViewWidget(QWidget):
     def update_tag_cache(self, tag_cache: dict[str, set[str]]):
         """タグキャッシュを更新し、現在の検索条件でフィルタリングを再適用する。"""
         self._tag_cache = tag_cache
+        # REQ-8A.2 / R1-6: キー入力ごとに全画像の小文字 set を作り直さない。
+        self._tag_cache_lower = {
+            key: {tag.lower() for tag in tags} for key, tags in tag_cache.items()}
         self._apply_filter()
         self._display_page()

@@ -114,8 +114,10 @@ def build_prompt_preview(
     placements = tuple(_preview_placement(protocol) for protocol in placement_names)
     custom_system_prompt_active = bool(profile.custom_system_prompt.strip())
     settings = (
+        # REQ-8C.7 / P: custom_system_prompt が有効なら prompt_mode も上書きされる
+        # （プレビューで「既定のまま」に見えないようにする）。
         PromptPreviewSetting("prompt_mode", profile.prompt_mode.value, "prompt",
-                             False),
+                             custom_system_prompt_active),
         PromptPreviewSetting("language", profile.language, "prompt", custom_system_prompt_active),
         PromptPreviewSetting("detail_level", profile.detail_level.value, "prompt",
                              custom_system_prompt_active,

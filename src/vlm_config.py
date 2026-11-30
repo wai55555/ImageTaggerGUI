@@ -8,11 +8,12 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from constants import BASE_DIR
+from constants import WRITABLE_BASE_DIR as BASE_DIR
 from utils import write_debug_log
 from vlm_connections import VlmConnection, default_builtin_connections, normalize_model_id
 from vlm_models import (
@@ -30,27 +31,144 @@ VLM_PROFILES_VERSION = 1
 
 # --- vlm_connections.json（カスタム接続定義） ---------------------------------------
 
+# REQ-4.2 / NFR-11: 壊れた設定 JSON を「空だった」として開かないための記録。
+# ファイル名 → 理由。読み込みが成功したら消える。
+_LOAD_PROBLEMS: dict[str, str] = {}
+
+
+def load_problems() -> dict[str, str]:
+    """直近の読み込みで壊れていた設定 JSON（ファイル名 → 理由）。"""
+    return dict(_LOAD_PROBLEMS)
+
+
+def _set_problem(name: str, reason: str) -> None:
+    _LOAD_PROBLEMS[name] = reason
+    write_debug_log(f"vlm_config: {name} is unreadable ({reason}); the file is left untouched")
+
+
+def _clear_problem(name: str) -> None:
+    _LOAD_PROBLEMS.pop(name, None)
+
+
+def _reader_accepts(raw: bytes, *, expected_version: int, list_key: str) -> bool:
+    """現行ローダーがこの生バイト列を読めるか（バックアップ要否の判定）。
+
+    構文だけでなく、ローダーが拒否する条件（BOM 付き＝utf-8 で復号できない、
+    未知バージョン、トップレベルが dict でない、対象キーが list でない）も含める。
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    version = data.get("version")
+    if version is not None:
+        if isinstance(version, bool):
+            return False
+        try:
+            if int(version) != expected_version:
+                return False
+        except (TypeError, ValueError):
+            return False
+    entries = data.get(list_key)
+    return isinstance(entries, list)
+
+
+def _backup_unreadable(path: Path, *, expected_version: int, list_key: str) -> bool:
+    """壊れた既存ファイルを、上書きする前に退避する（REQ-4.2 / NFR-11）。
+
+    戻り値は「保存してよいか」。現行ローダーが読めないファイルだけを対象にし、
+    正常なファイルはコピーしない。退避に失敗した場合は False を返し、呼び出し側は
+    保存を中止する（原本を失わないことを優先する）。
+    """
+    if not path.is_file():
+        return True
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        write_debug_log(f"vlm_config: could not read {path.name} for backup: {e}")
+        return False
+    if _reader_accepts(raw, expected_version=expected_version, list_key=list_key):
+        return True
+    dest = path.with_name(f"{path.name}.broken-{time.strftime('%Y%m%d-%H%M%S')}.bak")
+    try:
+        tmp = dest.with_name(dest.name + ".part")
+        tmp.write_bytes(raw)
+        os.replace(tmp, dest)
+        write_debug_log(f"vlm_config: backed up unreadable {path.name} to {dest.name}")
+        return True
+    except OSError as e:
+        write_debug_log(f"vlm_config: could not back up {path.name}: {e}")
+        return False
+
+
+def _json_version_ok(data: dict, expected: int, *, name: str) -> bool:
+    """設定 JSON の `version` を検証する（REQ-D9）。
+
+    - `version` が無い場合は現行形式（version=expected 相当）として読む
+      —旧版や手編集で version を持たないファイルを無効化しない（NFR-2）。
+    - 未知の将来 version（と、数値として読めない値）は明示的に失敗させる。
+      黙って読むと、意味の変わったフィールドを現行解釈で実行してしまう。
+    """
+    if "version" not in data:
+        return True
+    raw = data.get("version")
+    if isinstance(raw, bool):  # int(True) == 1 で通してしまわない
+        write_debug_log(
+            f"vlm_config: ignoring {name}: unsupported version {raw!r} (expected {expected})")
+        return False
+    try:
+        version = int(raw)
+    except (TypeError, ValueError):
+        write_debug_log(
+            f"vlm_config: ignoring {name}: unsupported version {raw!r} (expected {expected})")
+        return False
+    if version != expected:
+        write_debug_log(
+            f"vlm_config: ignoring {name}: unsupported version {version} (expected {expected})")
+        return False
+    return True
+
+
 def load_custom_connections() -> list[dict]:
     """vlm_connections.json のカスタム接続定義（生 dict）を返す。壊れていれば []。"""
+    name = VLM_CONNECTIONS_PATH.name
     if not VLM_CONNECTIONS_PATH.is_file():
+        _clear_problem(name)
         return []
     try:
         with VLM_CONNECTIONS_PATH.open("r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError) as e:
-        write_debug_log(f"vlm_config: cannot read {VLM_CONNECTIONS_PATH.name}: {e}")
+        _set_problem(name, f"{type(e).__name__}: {e}")
         return []
     if not isinstance(data, dict):
+        _set_problem(name, "top-level JSON is not an object")
+        return []
+    if not _json_version_ok(data, VLM_CONNECTIONS_VERSION, name=name):
+        _set_problem(name, "unsupported version")
         return []
     conns = data.get("connections")
     if not isinstance(conns, list):
+        _set_problem(name, "connections is not a list")
         return []
+    _clear_problem(name)
     return [c for c in conns if isinstance(c, dict) and c.get("connection_id")]
 
 
 def save_custom_connections(connections: list[dict]) -> bool:
     """カスタム接続定義を原子的に書き出す。秘密値は含めない前提（呼び出し側の責務）。"""
     payload = {"version": VLM_CONNECTIONS_VERSION, "connections": connections}
+    # REQ-4.2: 壊れている原本は上書き前に退避する（黙って失わない）。
+    # 退避できない場合は保存しない（原本を守る方を優先する）。
+    if not _backup_unreadable(VLM_CONNECTIONS_PATH, expected_version=VLM_CONNECTIONS_VERSION,
+                              list_key="connections"):
+        return False
     tmp = VLM_CONNECTIONS_PATH.with_name(f"{VLM_CONNECTIONS_PATH.stem}.{uuid.uuid4().hex}.tmp")
     try:
         with tmp.open("w", encoding="utf-8") as f:
@@ -58,6 +176,7 @@ def save_custom_connections(connections: list[dict]) -> bool:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, VLM_CONNECTIONS_PATH)
+        _clear_problem(VLM_CONNECTIONS_PATH.name)
         return True
     except (OSError, TypeError, ValueError) as e:
         write_debug_log(f"vlm_config: cannot write {VLM_CONNECTIONS_PATH.name}: {e}")
@@ -135,22 +254,36 @@ def new_connection_id(prefix: str = "custom") -> str:
 # `vlm_capable` を保存し、再起動後にもプロセス内カタログへ依存しない。
 
 def load_user_profiles() -> list[dict]:
+    name = VLM_PROFILES_PATH.name
     if not VLM_PROFILES_PATH.is_file():
+        _clear_problem(name)
         return []
     try:
         with VLM_PROFILES_PATH.open("r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError) as e:
-        write_debug_log(f"vlm_config: cannot read {VLM_PROFILES_PATH.name}: {e}")
+        _set_problem(name, f"{type(e).__name__}: {e}")
         return []
-    profs = data.get("profiles") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        _set_problem(name, "top-level JSON is not an object")
+        return []
+    if not _json_version_ok(data, VLM_PROFILES_VERSION, name=name):
+        _set_problem(name, "unsupported version")
+        return []
+    profs = data.get("profiles")
     if not isinstance(profs, list):
+        _set_problem(name, "profiles is not a list")
         return []
+    _clear_problem(name)
     return [p for p in profs if isinstance(p, dict) and p.get("profile_id")]
 
 
 def save_user_profiles(profiles: list[dict]) -> bool:
     payload = {"version": VLM_PROFILES_VERSION, "profiles": profiles}
+    # REQ-4.2: 壊れている原本は上書き前に退避する（退避できなければ保存しない）。
+    if not _backup_unreadable(VLM_PROFILES_PATH, expected_version=VLM_PROFILES_VERSION,
+                              list_key="profiles"):
+        return False
     tmp = VLM_PROFILES_PATH.with_name(f"{VLM_PROFILES_PATH.stem}.{uuid.uuid4().hex}.tmp")
     try:
         with tmp.open("w", encoding="utf-8") as f:
@@ -158,6 +291,7 @@ def save_user_profiles(profiles: list[dict]) -> bool:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, VLM_PROFILES_PATH)
+        _clear_problem(VLM_PROFILES_PATH.name)
         return True
     except (OSError, TypeError, ValueError) as e:
         write_debug_log(f"vlm_config: cannot write {VLM_PROFILES_PATH.name}: {e}")
@@ -168,6 +302,21 @@ def save_user_profiles(profiles: list[dict]) -> bool:
                 tmp.unlink()
         except OSError:
             pass
+
+
+def _profile_aliases(raw: object) -> list[str]:
+    """`aliases` を文字列の並びに正規化する（REQ-D10）。
+
+    手編集 JSON で `"aliases": "gemma-4-31b"` のように文字列が入ると、素の反復では
+    1文字ずつ alias として登録され、`resolve_alias()` が短い入力に誤一致しうる。
+    文字列は単一の alias として扱い、リスト／タプル以外の型は無視する。
+    """
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        return [stripped] if stripped else []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(a) for a in raw if str(a).strip()]
 
 
 def _profile_from_dict(d: dict) -> VlmModelProfile | None:
@@ -202,7 +351,7 @@ def _profile_from_dict(d: dict) -> VlmModelProfile | None:
         family=str(d.get("family", "")),
         base_model=str(d.get("base_model", d.get("canonical_model_id", pid))),
         quantization="unknown",
-        aliases=tuple(str(a) for a in (d.get("aliases") or []) if str(a).strip()),
+        aliases=tuple(_profile_aliases(d.get("aliases"))),
         bindings=bindings,
     )
 
