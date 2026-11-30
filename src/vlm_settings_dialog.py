@@ -1068,6 +1068,21 @@ class VlmSettingsDialog(QDialog):
                 # 選択なしのままにし、保存時に検証で止める（利用者に明示される）。
                 self.custom_select.setCurrentIndex(-1)
 
+    def _remember_new_secret(self, ref: str) -> None:
+        """新しく作られた secret_ref を「変更前は未登録」として控える（R4-3）。"""
+        if not ref:
+            return
+        if not hasattr(self, "_secret_snapshots"):
+            self._secret_snapshots: dict[str, tuple[str | None, bool]] = {}
+        self._secret_snapshots.setdefault(ref, (None, False))
+
+    @staticmethod
+    def _secret_ref_of(connection: dict | None) -> str:
+        if not isinstance(connection, dict):
+            return ""
+        auth = connection.get("auth")
+        return str(auth.get("secret_ref") or "") if isinstance(auth, dict) else ""
+
     def _snapshot_secret(self, *connections: dict | None) -> None:
         """REQ-5.3 / R4-3: 子ダイアログが keyring へ書く前の値を控える。
 
@@ -1106,8 +1121,10 @@ class VlmSettingsDialog(QDialog):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             added = dlg.result_connection()
         if added:
-            # REQ-5.3 / R4-3: 親の確定前に keyring へ入るので、直前の状態を控える。
-            self._snapshot_secret(added)
+            # REQ-5.3 / R4-3: 子は accept 前に keyring へ書くため、事後に値を読むと
+            # 「書き込み後」を控えてしまう。新規接続の secret_ref は一意なので、
+            # 変更前は必ず未登録（None）として扱えばキャンセル時に削除できる。
+            self._remember_new_secret(self._secret_ref_of(added))
             self._custom_connections.append(added)
             self._refresh_custom_list()
 
@@ -1118,13 +1135,16 @@ class VlmSettingsDialog(QDialog):
         current = next((c for c in self._custom_connections if c["connection_id"] == cid), None)
         if current is None:
             return
+        # 子は accept 前に keyring を書き換えるので、exec の前に控える。
+        self._snapshot_secret(current)
         dlg = CustomConnectionDialog(self._t, current, self)
         updated = None
         if dlg.exec() == QDialog.DialogCode.Accepted:
             updated = dlg.result_connection()
         if updated:
-            # REQ-5.3 / R4-3: 変更前の secret を控えておく（キャンセルで戻す）。
-            self._snapshot_secret(current, updated)
+            # 新しい ref に切り替わった場合に備え、未知の ref だけを「未登録」として控える
+            # （既に exec 前に控えた ref は上書きしない）。
+            self._remember_new_secret(self._secret_ref_of(updated))
             self._custom_connections = [updated if c["connection_id"] == cid else c
                                         for c in self._custom_connections]
             self._refresh_custom_list()

@@ -515,13 +515,16 @@ class MainWindow(QMainWindow):
         キャプションを確定してから捨てる（REQ-4.3。書く先は「前の」画像なので、
         切替後の対象には影響しない）。
         """
-        self._save_current_caption()
-        self._caption_save_timer.stop()
-        self._current_caption_image_path = None
-        self._caption_loaded_text = ""
-        self.caption_text_edit.blockSignals(True)
-        self.caption_text_edit.clear()
-        self.caption_text_edit.blockSignals(False)
+        if self._save_current_caption():
+            self._caption_save_timer.stop()
+            self._current_caption_image_path = None
+            self._caption_loaded_text = ""
+            self.caption_text_edit.blockSignals(True)
+            self.caption_text_edit.clear()
+            self.caption_text_edit.blockSignals(False)
+        else:
+            # 保存できなかった編集は捨てない（対象パスも残し、原因を直して再試行できる）。
+            write_debug_log("_reset_folder_state: caption could not be saved; keeping the edit")
         self._all_tags = []
         self._current_image_tags = []
         self._current_image_tag_page = 0
@@ -795,18 +798,25 @@ class MainWindow(QMainWindow):
         self.caption_text_edit.blockSignals(False)
         self._caption_loaded_text = content
 
-    def _save_current_caption(self) -> None:
+    def _save_current_caption(self) -> bool:
         """Saves caption_text_edit's content back to the currently loaded image's .txt file.
-        Called on focus-out (eventFilter) rather than on every keystroke. Records an
-        EditCaptionAction so the change is undoable, and only when something changed."""
+
+        Returns True when there is nothing left to write (saved, unchanged, or not in
+        caption mode) and False when the content could not be persisted, so callers can
+        keep the user's text instead of discarding it (REQ-4.1 / NFR-11).
+        """
         self._caption_save_timer.stop()
         if not self._is_text_output_mode():
-            return
+            return True
         image_path = self._current_caption_image_path
         if image_path is None:
-            return
+            return True
         txt_path = image_path.with_suffix('.txt')
         new_text = self.caption_text_edit.toPlainText()
+        # 未編集の欄でディスクを上書きしない（ワーカーが書いた生成結果を、画面の
+        # 再読込より先に閉じた場合でも失わない）。
+        if new_text == self._caption_loaded_text:
+            return True
         existed_before = txt_path.is_file()
         old_text = ""
         if existed_before:
@@ -821,21 +831,22 @@ class MainWindow(QMainWindow):
                 self.update_log(self.locale_manager.get_string(
                     "MainWindow", "Error_Tag_File_Load_Failed", e=e,
                     txt_path_name=txt_path.name), "red")
-                return
+                return False
         if new_text == old_text:
             self._caption_loaded_text = new_text
-            return
+            return True
         try:
             # REQ-2.3: 一時ファイル + os.replace で原子的に（REQ-2.7 の (iii) 段）。
             atomic_write_text(txt_path, new_text, fsync=False, verify=False)
             write_debug_log(self.locale_manager.get_string("MainWindow", "Caption_Saved", txt_path_name=txt_path.name))
         except Exception as e:
             self.update_log(self.locale_manager.get_string("MainWindow", "Error_Caption_Save_Failed", txt_path_name=txt_path.name, e=e), "red")
-            return
+            return False
         self._caption_loaded_text = new_text
         self.undo_manager.push(EditCaptionAction(
             file_path=txt_path, old_text=old_text, new_text=new_text, file_existed_before=existed_before))
         self._update_undo_redo_buttons()
+        return True
 
     @Slot(int)
     def _on_existing_mode_changed(self, index: int):
@@ -1339,6 +1350,9 @@ class MainWindow(QMainWindow):
             return
         # REQ-3.5 / R20-2: フォルダをまたいだ Undo を防ぐ。履歴は切替時に消す
         # （_batch_failed_paths の破棄と同じ方針。どの切替経路でもここを通る）。
+        # 先に旧フォルダの未保存編集を確定させ、その EditCaptionAction が新フォルダの
+        # 履歴に残らないようにする（残すと切替後の Undo が旧フォルダを書き換える）。
+        self._save_current_caption()
         self.undo_manager.clear()
         self._update_undo_redo_buttons()
         # フォルダが変わったら「失敗のみ」用のセッション失敗集合は無効。破棄する

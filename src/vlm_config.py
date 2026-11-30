@@ -50,31 +50,61 @@ def _clear_problem(name: str) -> None:
     _LOAD_PROBLEMS.pop(name, None)
 
 
-def _backup_unreadable(path: Path) -> Path | None:
+def _reader_accepts(raw: bytes, *, expected_version: int, list_key: str) -> bool:
+    """現行ローダーがこの生バイト列を読めるか（バックアップ要否の判定）。
+
+    構文だけでなく、ローダーが拒否する条件（BOM 付き＝utf-8 で復号できない、
+    未知バージョン、トップレベルが dict でない、対象キーが list でない）も含める。
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    version = data.get("version")
+    if version is not None:
+        if isinstance(version, bool):
+            return False
+        try:
+            if int(version) != expected_version:
+                return False
+        except (TypeError, ValueError):
+            return False
+    entries = data.get(list_key)
+    return isinstance(entries, list)
+
+
+def _backup_unreadable(path: Path, *, expected_version: int, list_key: str) -> bool:
     """壊れた既存ファイルを、上書きする前に退避する（REQ-4.2 / NFR-11）。
 
-    パースできないファイルだけを対象にする（正常なファイルはコピーしない）。
-    退避先は同じディレクトリの ``<name>.broken-YYYYmmdd-HHMMSS.bak``。
+    戻り値は「保存してよいか」。現行ローダーが読めないファイルだけを対象にし、
+    正常なファイルはコピーしない。退避に失敗した場合は False を返し、呼び出し側は
+    保存を中止する（原本を失わないことを優先する）。
     """
     if not path.is_file():
-        return None
+        return True
     try:
         raw = path.read_bytes()
-    except OSError:
-        return None
-    try:
-        json.loads(raw.decode("utf-8-sig"))
-        return None
-    except (ValueError, UnicodeDecodeError):
-        pass
+    except OSError as e:
+        write_debug_log(f"vlm_config: could not read {path.name} for backup: {e}")
+        return False
+    if _reader_accepts(raw, expected_version=expected_version, list_key=list_key):
+        return True
     dest = path.with_name(f"{path.name}.broken-{time.strftime('%Y%m%d-%H%M%S')}.bak")
     try:
-        dest.write_bytes(raw)
+        tmp = dest.with_name(dest.name + ".part")
+        tmp.write_bytes(raw)
+        os.replace(tmp, dest)
         write_debug_log(f"vlm_config: backed up unreadable {path.name} to {dest.name}")
-        return dest
+        return True
     except OSError as e:
         write_debug_log(f"vlm_config: could not back up {path.name}: {e}")
-        return None
+        return False
 
 
 def _json_version_ok(data: dict, expected: int, *, name: str) -> bool:
@@ -135,7 +165,10 @@ def save_custom_connections(connections: list[dict]) -> bool:
     """カスタム接続定義を原子的に書き出す。秘密値は含めない前提（呼び出し側の責務）。"""
     payload = {"version": VLM_CONNECTIONS_VERSION, "connections": connections}
     # REQ-4.2: 壊れている原本は上書き前に退避する（黙って失わない）。
-    _backup_unreadable(VLM_CONNECTIONS_PATH)
+    # 退避できない場合は保存しない（原本を守る方を優先する）。
+    if not _backup_unreadable(VLM_CONNECTIONS_PATH, expected_version=VLM_CONNECTIONS_VERSION,
+                              list_key="connections"):
+        return False
     tmp = VLM_CONNECTIONS_PATH.with_name(f"{VLM_CONNECTIONS_PATH.stem}.{uuid.uuid4().hex}.tmp")
     try:
         with tmp.open("w", encoding="utf-8") as f:
@@ -247,8 +280,10 @@ def load_user_profiles() -> list[dict]:
 
 def save_user_profiles(profiles: list[dict]) -> bool:
     payload = {"version": VLM_PROFILES_VERSION, "profiles": profiles}
-    # REQ-4.2: 壊れている原本は上書き前に退避する。
-    _backup_unreadable(VLM_PROFILES_PATH)
+    # REQ-4.2: 壊れている原本は上書き前に退避する（退避できなければ保存しない）。
+    if not _backup_unreadable(VLM_PROFILES_PATH, expected_version=VLM_PROFILES_VERSION,
+                              list_key="profiles"):
+        return False
     tmp = VLM_PROFILES_PATH.with_name(f"{VLM_PROFILES_PATH.stem}.{uuid.uuid4().hex}.tmp")
     try:
         with tmp.open("w", encoding="utf-8") as f:

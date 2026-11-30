@@ -169,8 +169,14 @@ class ImageEditCellWidget(QWidget):
         prev_path = self._image_path
         if self._caption_mode:
             # Flush a pending debounced edit for the outgoing image before switching.
-            if prev_path is not None and prev_path != image_path:
-                self._save_caption()
+            if (prev_path is not None and prev_path != image_path
+                    and not self._save_caption()):
+                # 保存できないまま別画像へ切り替えると、次の確定で誤った .txt に
+                # 書いてしまう。切り替えを中止して編集内容を残す。
+                write_debug_log(
+                    "grid cell: keeping the previous image because the caption "
+                    "could not be saved")
+                return
             # Reload the .txt unless the user has unsaved edits for this same image.
             # Skipping only while "dirty" protects text being typed during a re-render
             # (resize, page refresh) while still picking up external changes - notably
@@ -262,15 +268,20 @@ class ImageEditCellWidget(QWidget):
         self.caption_edit.blockSignals(False)
         self._caption_loaded_text = text
 
-    def _save_caption(self):
-        """Captioner mode: write caption_edit back to the .txt (focus-out or autosave); emit for undo."""
+    def _save_caption(self) -> bool:
+        """Captioner mode: write caption_edit back to the .txt (focus-out or autosave).
+
+        Returns True when nothing is left to write, False when the text could not be
+        persisted. Callers must not switch the cell to another image on False, otherwise
+        the unsaved text is later written into the wrong `.txt` (REQ-4.1 / NFR-11).
+        """
         self._caption_save_timer.stop()
         # REQ-2.3: 一括/タグ付け実行中は書かない（実行中のワーカーと同じ .txt を
         # 取り合わない）。錠をかける前の flush は set_editing_enabled が先に行う。
         if not self._editing_enabled:
-            return
+            return True
         if not self._caption_mode or not self._image_path:
-            return
+            return True
         txt_path = tag_utils.get_txt_path(self._image_path)
         new_text = self.caption_edit.toPlainText()
         existed_before = txt_path.is_file()
@@ -286,18 +297,19 @@ class ImageEditCellWidget(QWidget):
                     f"({txt_path.name}: {type(e).__name__}: {e})")
                 self.caption_save_failed.emit(
                     f"{txt_path.name}: {type(e).__name__}: {e}")
-                return
+                return False
         if new_text == old_text:
-            return
+            return True
         try:
             # REQ-2.3: 一時ファイル + os.replace で原子的に（REQ-2.7 の (iii) 段）。
             atomic_write_text(txt_path, new_text, fsync=False, verify=False)
         except Exception as e:
             write_debug_log(f"grid caption save failed for {txt_path.name}: {type(e).__name__}: {e}")
             self.caption_save_failed.emit(f"{txt_path.name}: {type(e).__name__}: {e}")
-            return
+            return False
         self._caption_loaded_text = new_text
         self.caption_edited.emit(txt_path, old_text, new_text, existed_before)
+        return True
 
     def set_caption_mode(self, on: bool):
         # Flush a pending caption edit while the save path is still active.
@@ -482,8 +494,9 @@ class ImageEditCellWidget(QWidget):
     
     def clear_data(self):
         # REQ-4.3 / R2-8: セル再利用の前に自動保存のデバウンス中身を確定する。
-        if self._caption_mode and self._image_path is not None:
-            self._save_caption()
+        if (self._caption_mode and self._image_path is not None
+                and not self._save_caption()):
+            write_debug_log("grid cell clear_data: caption could not be saved")
         self._image_path = None
         # REQ-8A.3 / G: 別画像へ再利用されるときに古い pixmap を残さない。
         self._source_pixmap = None
@@ -885,8 +898,9 @@ class GridViewWidget(QWidget):
     def flush_pending_edits(self) -> None:
         """未保存のセル編集を確定する（ビュー切替・終了時の共通入口。REQ-4.3）。"""
         for cell in self.cells:
-            if cell._caption_mode and cell._image_path is not None:
-                cell._save_caption()
+            if (cell._caption_mode and cell._image_path is not None
+                    and not cell._save_caption()):
+                write_debug_log("grid flush: a caption could not be saved and was kept")
 
     def set_editing_enabled(self, enabled: bool):
         """Called while a tagging/captioning run is active. Deliberately leaves the

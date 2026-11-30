@@ -105,12 +105,13 @@ class _Outcome:
     def ok(self) -> None:
         self.succeeded += 1
 
-    def fail(self, path: Path | None, exc: BaseException | None = None) -> None:
+    def fail(self, path: Path | None, exc: BaseException | None = None, *,
+             permanent: bool = False) -> None:
         if path is not None:
             self.failures.append(path)
-        permanent = isinstance(exc, PermissionError) or (
+        is_permanent = permanent or isinstance(exc, PermissionError) or (
             path is not None and _permanently_missing(path))
-        if not permanent:
+        if not is_permanent:
             # 一時的な失敗が 1 つでもあれば、履歴からは外さない（再試行の余地を残す）。
             self.transient = True
 
@@ -388,6 +389,18 @@ class EditCaptionAction(UndoAction):
         return self._write(self.old_text)
 
     def redo(self) -> bool:
+        # 外部の書き換えを Undo の再実行で上書きしない（REQ-3.4 と同じ原則）。
+        try:
+            current = (read_text(self.file_path, encoding="utf-8")
+                       if self.file_path.exists() else None)
+        except (OSError, UnicodeError) as e:
+            write_debug_log(f"EditCaption redo read failed for {self.file_path}: {e}")
+            return self._fail(self.file_path, e)
+        if current is not None and current not in (self.old_text, self.new_text):
+            write_debug_log(
+                "EditCaption redo skipped: the file was changed after the undo "
+                f"({self.file_path.name})")
+            return self._fail(self.file_path)
         return self._write(self.new_text)
 
     def description(self) -> str:
@@ -479,6 +492,20 @@ class _FileSnapshotAction(UndoAction):
         return self._write(self.previous_content)
 
     def redo(self) -> bool:
+        # REQ-3.4 と同じ原則を redo にも適用する: 現在の内容が「Undo 直後の状態」
+        # （previous_content）でも「自分の書き込み」（new_content）でもなく、かつ
+        # ファイルが存在するなら、外部の書き換えを上書きしない。
+        try:
+            current = (read_text(self.file_path, encoding="utf-8")
+                       if self.file_path.exists() else None)
+        except (OSError, UnicodeError) as e:
+            write_debug_log(f"{type(self).__name__} redo read failed for {self.file_path}: {e}")
+            return self._fail(self.file_path, e)
+        if current is not None and current not in (self.previous_content, self.new_content):
+            write_debug_log(
+                f"{type(self).__name__} redo skipped: the file was changed after the undo "
+                f"({self.file_path.name})")
+            return self._fail(self.file_path)
         return self._write(self.new_content)
 
 
@@ -521,12 +548,16 @@ class CompositeUndoAction(UndoAction):
         for action in reversed(self.actions):
             result = as_undo_result(action.undo())
             if result is UndoResult.FAILED:
+                # 子が「恒久失敗」と判定したものは、ここで再判定せずに引き継ぐ
+                # （PermissionError は対象と親フォルダが存在するため、再判定すると
+                # 一時失敗に化けて履歴から外れなくなる）。
+                child_permanent = bool(getattr(action, "permanent_failure", False))
                 paths = getattr(action, "failed_paths", None) or []
                 if paths:
                     for path in paths:
-                        outcome.fail(path)
+                        outcome.fail(path, permanent=child_permanent)
                 else:
-                    outcome.fail(None)
+                    outcome.fail(None, permanent=child_permanent)
             else:
                 outcome.ok()
         return self._apply(outcome)
@@ -536,12 +567,13 @@ class CompositeUndoAction(UndoAction):
         for action in self.actions:
             result = as_undo_result(action.redo())
             if result is UndoResult.FAILED:
+                child_permanent = bool(getattr(action, "permanent_failure", False))
                 paths = getattr(action, "failed_paths", None) or []
                 if paths:
                     for path in paths:
-                        outcome.fail(path)
+                        outcome.fail(path, permanent=child_permanent)
                 else:
-                    outcome.fail(None)
+                    outcome.fail(None, permanent=child_permanent)
             else:
                 outcome.ok()
         return self._apply(outcome)

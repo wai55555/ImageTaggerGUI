@@ -248,15 +248,19 @@ class GpuRuntimeInstaller:
                 backup = dst.with_name(dst.name + ".bak")
                 own_copy = self._root / name
                 try:
-                    # REQ-9.5 / U-10: 現 dst が我々のコピーと一致するときだけ操作する。
-                    # 一致しない（他者が上書きした）なら触らず、警告だけ残す。
-                    if dst.is_file() and own_copy.is_file():
+                    # REQ-9.5 / U-10: 所有を証明できるときだけ操作する。own_copy が
+                    # 無い（壊れた gpu_runtime/ から復旧中など）場合は照合できないため、
+                    # 他者が置いた DLL を消さないように何もしない。
+                    if dst.is_file():
+                        if not own_copy.is_file():
+                            log_dbg(f"gpu_runtime: cannot prove ownership of {name}; leaving it")
+                            continue
                         ours = (dst.stat().st_size == own_copy.stat().st_size
                                 and calculate_sha256(dst, 65536) == calculate_sha256(own_copy, 65536))
                         if not ours:
                             log_dbg(f"gpu_runtime: {name} was replaced by something else; leaving it")
                             continue
-                    dst.unlink(missing_ok=True)
+                        dst.unlink(missing_ok=True)
                     if backup.is_file():
                         os.replace(backup, dst)
                         log_dbg(f"gpu_runtime: restored the pre-existing {name} from backup")

@@ -68,6 +68,18 @@ def long_path_str(path: PathLike) -> str:
     return "\\\\?\\" + p
 
 
+def is_file(path: PathLike) -> bool:
+    """拡張長パス変換を通した「ファイルが存在するか」（REQ-B2）。
+
+    `Path.is_file()` は 260 文字を超えるパスで False を返すことがあり、既存 .txt を
+    「新規」と誤認すると APPEND が上書きになる。読み書きと同じ正本を通す。
+    """
+    try:
+        return os.path.isfile(long_path_str(path))
+    except (OSError, ValueError):
+        return False
+
+
 def read_text(
     path: PathLike,
     *,

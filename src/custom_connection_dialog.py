@@ -284,6 +284,21 @@ class CustomConnectionDialog(QDialog):
         self._confirmed_external_http_url = base_url
         return True
 
+    def _confirm_insecure_tls(self) -> bool:
+        """TLS 検証を切ったまま通信・保存してよいか確認する（REQ-5.7 / R3-S2）。
+
+        保存だけでなく、Save 前のモデル一覧取得も同じ接続・同じ証明書検証設定で
+        API キーを送るため、同じ確認を取る。
+        """
+        if self.verify_tls_check.isChecked():
+            return True
+        answer = QMessageBox.warning(
+            self, self._t("Vlm", "Custom_Dialog_Title"),
+            self._t("Vlm", "Custom_Verify_Tls_Warning"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
     def _fetch_model_list(self) -> None:
         if self._model_thread is not None:
             return
@@ -293,6 +308,9 @@ class CustomConnectionDialog(QDialog):
         # editingFinished can trigger discovery before Save. Ask before resolving an
         # entered/stored key or constructing the worker, so declining sends nothing.
         if not self._confirm_external_http(conn.base_url, conn.kind):
+            return
+        # 証明書検証を切っている接続では、一覧取得でも API キーが平文相当で送られる。
+        if not self._confirm_insecure_tls():
             return
         # REQ-5.8 / R13-1: 取得開始時点の ID を覚えておき、完了時に手入力が
         # 変わっていたら上書きしない。
@@ -402,14 +420,8 @@ class CustomConnectionDialog(QDialog):
 
         # REQ-5.7 / R3-S2: 証明書検証を切る設定は無言で保存しない。外部 http の同意と
         # 同じ水準の確認を取る（拒否すると保存しない）。
-        if not self.verify_tls_check.isChecked():
-            answer = QMessageBox.warning(
-                self, self._t("Vlm", "Custom_Dialog_Title"),
-                self._t("Vlm", "Custom_Verify_Tls_Warning"),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+        if not self._confirm_insecure_tls():
+            return
 
         if atype != "none":
             key = self.api_key_edit.text().strip()

@@ -3,6 +3,7 @@ import io
 import math
 import os
 import threading
+import time
 from typing import Any
 from dataclasses import dataclass, field, is_dataclass, fields
 from pathlib import Path
@@ -483,6 +484,9 @@ def load_config() -> configparser.ConfigParser:
                 write_debug_log(
                     f"ConfigUtils: config.ini could not be parsed; starting with defaults "
                     f"({type(e).__name__}: {e})")
+                # REQ-4.2 / NFR-11: 解析できなかった原本は、その後の自動保存で上書き
+                # される前に退避する（壊れた INI を利用者が修復できる状態を残す）。
+                _backup_config_file()
                 return get_default_config()
             write_debug_log(_get_string("ConfigUtils", "Config_File_Load_Success", CONFIG_PATH=CONFIG_PATH), _get_string)
         else:
@@ -492,6 +496,26 @@ def load_config() -> configparser.ConfigParser:
             except Exception as e:
                 write_debug_log(_get_string("ConfigUtils", "Config_File_Creation_Failed", e=e), _get_string)
         return config
+
+
+def _backup_config_file() -> None:
+    """解析できなかった config.ini を `<name>.broken-<ts>.bak` へ退避する。
+
+    退避に失敗しても起動は続ける（保存側が原本を上書きしないよう、呼び出し元は
+    既定値で動く）。失敗は debug log に残す。
+    """
+    try:
+        raw = CONFIG_PATH.read_bytes()
+    except OSError as e:
+        write_debug_log(f"ConfigUtils: could not read config.ini for backup: {e}")
+        return
+    dest = CONFIG_PATH.with_name(
+        f"{CONFIG_PATH.name}.broken-{time.strftime('%Y%m%d-%H%M%S')}.bak")
+    try:
+        dest.write_bytes(raw)
+        write_debug_log(f"ConfigUtils: backed up unreadable {CONFIG_PATH.name} to {dest.name}")
+    except OSError as e:
+        write_debug_log(f"ConfigUtils: could not back up {CONFIG_PATH.name}: {e}")
 
 
 def _parse_verified_models(config: configparser.ConfigParser) -> dict[str, bool]:

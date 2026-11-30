@@ -161,8 +161,12 @@ def write_debug_log(message: str, get_string: GetString | None = None):
             if sys.stderr is not None:
                 print(f"{_get_string('Utils', 'Log_Write_Failed', message=message)}", file=sys.stderr)
         except (OSError, ValueError, AttributeError) as print_error:
-            # 最後の砦なので投げないが、握り潰さずエラーログへは残す。
-            _write_error_log(f"log fallback print failed: {print_error}\n")
+            # 最後の砦なので投げない。エラーログへの記録も失敗しうるため二重に守る
+            # （ログの失敗が呼び出し元の処理結果を変えてはいけない）。
+            try:
+                _write_error_log(f"log fallback print failed: {print_error}\n")
+            except OSError:
+                pass
     finally:
         _LOG_LOCK.release()
 

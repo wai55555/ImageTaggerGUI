@@ -289,6 +289,10 @@ class WorkerHost:
         """Initializes and starts the _ui("DownloaderWorker")."""
         if self.mw._download_thread and self.mw._download_thread.isRunning():
             return
+        # REQ-2.3: processEvents を挟む経路から再入しても、他の実行中処理と重ねない。
+        if self.mw._is_processing():
+            write_debug_log("_start_download_thread ignored while another run is active")
+            return
 
         self.mw._is_downloading = True
         self.mw._update_ui_for_processing(True, 'downloading')

@@ -32,6 +32,7 @@ from typing import Any, Callable
 
 import constants
 from batch_types import ExistingFileMode, OverwriteDecision
+from text_io import is_file as text_is_file
 
 # 1 件処理の結果種別。
 # - written:   書き込み成功（change に FileChange 相当を入れる）
@@ -139,7 +140,7 @@ def resolve_existing(
         呼び出し側が残件を failed へ寄せてループを抜ける（ASK のダイアログ前に停止が
         入った場合。resolver は呼ばない）。
     """
-    if not output_path.is_file():
+    if not text_is_file(output_path):
         return True, None, False
     if mode is ExistingFileMode.SKIP:
         return False, OverwriteDecision.SKIP, False
@@ -231,7 +232,7 @@ def run_batch(
             pending = image_paths[index]
             if index in duplicates:
                 continue
-            if mode is ExistingFileMode.SKIP and output_path_for(pending).is_file():
+            if mode is ExistingFileMode.SKIP and text_is_file(output_path_for(pending)):
                 result.skipped += 1
                 continue
             mark_failed(pending)
@@ -266,7 +267,7 @@ def run_batch(
             # 相対パス計算（relative_to）など、現行どおり既存ファイル判定より前に走る。
             on_item_start(context)
 
-        context.existed = context.output_path.is_file()
+        context.existed = text_is_file(context.output_path)
         will_write, decision, stop_requested = resolve_existing(
             context.output_path, mode, decision_resolver, stop_checker,
         )
