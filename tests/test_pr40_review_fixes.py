@@ -529,7 +529,8 @@ def test_settings_dialog_snapshots_and_restores_both_secret_layers(monkeypatch):
 
     _qt_app()
     monkeypatch.setattr(vlm_secrets, "read_persisted_secret", lambda ref: (True, "K"))
-    monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "S")
+    # snapshot は「生のセッション値」を使う（get_secret は keyring 値を返しうる）
+    monkeypatch.setattr(vlm_secrets, "session_secret", lambda ref: "S")
     calls: list[tuple] = []
     monkeypatch.setattr(
         vlm_secrets, "restore_secret",
@@ -663,3 +664,79 @@ def test_snapshot_records_a_keyring_read_failure_and_restore_keeps_the_key(monke
     assert vlm_secrets.restore_secret("ref", session_value=None, keyring_value=None,
                                       keyring_known=False) is False
     assert store[(vlm_secrets._SERVICE, "ref")] == "K"
+
+
+# ---------------------------------------------------------------------------
+# 4th review round: clear_data keeps unsaved text, raw session snapshot
+# ---------------------------------------------------------------------------
+
+
+def test_clear_data_keeps_an_unsaved_caption(monkeypatch, tmp_path):
+    """#1: 保存に失敗したセルはクリアしない（hide だけで編集を保持）。"""
+    import grid_view_widget
+    from locale_manager import LocaleManager
+
+    _qt_app()
+    lang = Path(grid_view_widget.__file__).resolve().parent.parent / "lang"
+    cell = grid_view_widget.ImageEditCellWidget(LocaleManager("en", lang))
+    try:
+        image = tmp_path / "a.png"
+        image.write_bytes(b"x")
+        txt = image.with_suffix(".txt")
+        txt.write_text("old", encoding="utf-8")
+        cell._image_path = image
+        cell.set_caption_mode(True)
+        cell.caption_edit.setPlainText("typed")
+
+        real_read = Path.read_text
+
+        def boom(self, *a, **k):
+            if self == txt:
+                raise OSError("locked")
+            return real_read(self, *a, **k)
+
+        monkeypatch.setattr(Path, "read_text", boom)
+        cell.clear_data()
+
+        assert cell._image_path == image
+        assert cell.caption_edit.toPlainText() == "typed"
+
+        monkeypatch.undo()
+        cell.clear_data()                       # 保存できれば通常どおりクリア
+        assert cell._image_path is None
+    finally:
+        cell.deleteLater()
+
+
+def test_snapshot_records_the_raw_session_value(monkeypatch):
+    """#2: keyring の値（有効値）をセッション値として記録しない。"""
+    import app_settings
+    import vlm_secrets
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _qt_app()
+    monkeypatch.setattr(vlm_secrets, "read_persisted_secret", lambda ref: (True, "K"))
+    monkeypatch.setattr(vlm_secrets, "session_secret", lambda ref: None)
+    monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "K")
+
+    settings = app_settings.load_settings(app_settings.get_default_config())
+    dialog = VlmSettingsDialog(settings, lambda s, k, **kw: k)
+    try:
+        dialog._snapshot_secret({"auth": {"secret_ref": "vlm/custom/y"}})
+        assert dialog._secret_snapshots["vlm/custom/y"] == (None, "K", True)
+    finally:
+        dialog.close()
+
+
+def test_session_secret_ignores_the_keyring(monkeypatch):
+    import vlm_secrets
+
+    store = {(vlm_secrets._SERVICE, "ref"): "K"}
+    monkeypatch.setattr(vlm_secrets, "keyring", _FakeKeyring(store))
+
+    assert vlm_secrets.session_secret("ref") is None     # keyring の K は返さない
+    vlm_secrets._session_store["ref"] = "S"
+    try:
+        assert vlm_secrets.session_secret("ref") == "S"
+    finally:
+        vlm_secrets._session_store.pop("ref", None)

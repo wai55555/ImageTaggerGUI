@@ -1102,8 +1102,10 @@ class VlmSettingsDialog(QDialog):
             # セッション値と keyring 値を別々に控える（get_secret はセッション優先で
             # keyring の実値を隠すため、persisted_secret で直接読む）。
             keyring_known, keyring_value = vlm_secrets.read_persisted_secret(ref)
+            # セッションは「生の値」を控える（get_secret は keyring の値を返すことがあり、
+            # それをセッションへ書き戻すと keyring 更新後も古い値が優先されてしまう）。
             self._secret_snapshots[ref] = (
-                vlm_secrets.get_secret(ref),
+                vlm_secrets.session_secret(ref),
                 keyring_value,
                 keyring_known,
             )

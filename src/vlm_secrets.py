@@ -280,6 +280,19 @@ def delete_secret(secret_ref: str) -> bool:
     return removed
 
 
+def session_secret(secret_ref: str) -> str | None:
+    """セッション中だけ保持している値をそのまま返す（keyring・env を見ない）。
+
+    復元の snapshot 用。`get_secret` は keyring の値を返すことがあるため、それを
+    セッション値として記録すると、キャンセル後に「keyring を更新しても古い値が
+    優先される」状態を作ってしまう。
+    """
+    if not secret_ref:
+        return None
+    with _lock:
+        return _session_store.get(secret_ref) or None
+
+
 def read_persisted_secret(secret_ref: str) -> tuple[bool, str | None]:
     """keyring の値だけを読む。戻り値は `(読めたか, 値)`。
 

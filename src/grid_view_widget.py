@@ -504,11 +504,15 @@ class ImageEditCellWidget(QWidget):
         QToolTip.showText(cursor_pos, tooltip_text, self)
         QTimer.singleShot(2000, QToolTip.hideText)
     
-    def clear_data(self):
+    def clear_data(self) -> None:
         # REQ-4.3 / R2-8: セル再利用の前に自動保存のデバウンス中身を確定する。
         if (self._caption_mode and self._image_path is not None
                 and not self._save_caption()):
-            write_debug_log("grid cell clear_data: caption could not be saved")
+            # 保存できなかった編集は捨てない（load_data の切替中止と同じ扱い）。
+            # 呼び出し側はこのセルを hide() するだけにし、パスと本文を保持して
+            # 次の flush で再試行できるようにする。
+            write_debug_log("grid cell clear_data: caption could not be saved; keeping the edit")
+            return
         self._image_path = None
         # REQ-8A.3 / G: 別画像へ再利用されるときに古い pixmap を残さない。
         self._source_pixmap = None
