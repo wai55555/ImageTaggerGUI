@@ -312,13 +312,9 @@ def load_tag_translation_map(model_dir: Path, *fallback_dirs: Path | None) -> di
     return mapping
 
 
-def _file_sha256(path: Path) -> str:
-    """Return the SHA-256 of a whole file (the delivery-manifest's base check, D-1)."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _bytes_sha256(data: bytes) -> str:
+    """Return the SHA-256 of in-memory bytes (the delivery-manifest's base check, D-1)."""
+    return hashlib.sha256(data).hexdigest()
 
 
 def _json_fingerprint(value: Any) -> str:
@@ -438,7 +434,17 @@ def _load_validated_pixai_v1_locale(
         )
         return None
 
-    actual_split_sha = _json_fingerprint(clone.get("tags_split"))
+    actual_split_sha = ""
+    try:
+        actual_split_sha = _json_fingerprint(clone.get("tags_split"))
+    except (TypeError, ValueError) as e:
+        # json.loads accepts lone surrogates, but UTF-8 encoding them for the digest
+        # raises. Isolate the failure to this language instead of aborting the map.
+        write_debug_log(
+            f"pixai v1 translations: could not fingerprint {clone_path.name} tags_split "
+            f"({type(e).__name__}: {e}); falling back to English for {locale}"
+        )
+        return None
     if actual_split_sha != expected_split_sha:
         write_debug_log(
             f"pixai v1 translations: {clone_path.name} tags_split fingerprint {actual_split_sha} "
@@ -507,13 +513,16 @@ def load_pixai_v1_translation_map(
         return {}
 
     try:
-        actual_bytes = base_path.stat().st_size
-        actual_sha = _file_sha256(base_path)
+        # Read once: hashing one open and parsing another would let the file change
+        # between validation and use, pairing clones with unverified tags.
+        base_raw = base_path.read_bytes()
     except OSError as e:
         write_debug_log(
-            f"pixai v1 translations: could not hash {base_path}: {type(e).__name__}: {e}"
+            f"pixai v1 translations: could not read {base_path}: {type(e).__name__}: {e}"
         )
         return {}
+    actual_bytes = len(base_raw)
+    actual_sha = _bytes_sha256(base_raw)
 
     if actual_bytes != expected_bytes or actual_sha != expected_sha:
         # The clone rows are index-aligned to this exact base file. A different config
@@ -525,8 +534,15 @@ def load_pixai_v1_translation_map(
         )
         return {}
 
-    base = _read_json_object(base_path, "base config")
-    if base is None:
+    try:
+        base = json.loads(base_raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        write_debug_log(
+            f"pixai v1 translations: could not parse {base_path}: {type(e).__name__}: {e}"
+        )
+        return {}
+    if not isinstance(base, dict):
+        write_debug_log(f"pixai v1 translations: {base_path} is not a JSON object")
         return {}
     base_tags = base.get("tags")
     if not isinstance(base_tags, list) or not all(isinstance(tag, str) for tag in base_tags):

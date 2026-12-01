@@ -159,8 +159,14 @@ def test_missing_base_config_returns_empty_without_raising(tmp_path):
 
 def test_base_hash_mismatch_disables_the_whole_map_and_logs(monkeypatch, tmp_path):
     root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS})
-    # 同じサイズ/別内容でもハッシュで落ちることを確認する。
-    _write_json(root / "config.json", {"tags": ["OTHER", "CONTENT", "HERE"], "tags_split": []})
+    # 先頭2タグを入れ替える: バイト数は同じで SHA-256 だけが変わる。
+    before = (root / "config.json").read_bytes()
+    data = _read_json(root / "config.json")
+    data["tags"][0], data["tags"][1] = data["tags"][1], data["tags"][0]
+    _write_json(root / "config.json", data)
+    after = (root / "config.json").read_bytes()
+    assert len(after) == len(before)
+    assert hashlib.sha256(after).hexdigest() != hashlib.sha256(before).hexdigest()
     logs = _capture_logs(monkeypatch)
 
     assert tag_utils.load_pixai_v1_translation_map(root) == {}
@@ -231,6 +237,20 @@ def test_broken_locale_json_only_disables_that_language(tmp_path):
     _assert_jp_ok_fr_falls_back(mapping)
 
 
+def test_unfingerprintable_tags_split_only_disables_that_language(tmp_path):
+    """孤立サロゲートは json.load は通るが UTF-8 エンコードで失敗する。"""
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+    raw = json.dumps({"tags": FR_TAGS, "tags_split": [["general", 99]]}, ensure_ascii=False)
+    # 生の JSON エスケープとして書き、json.load に孤立サロゲートを作らせる。
+    (root / "config.fr.json").write_text(
+        raw.replace('"general"', '"\\ud800"'), encoding="utf-8"
+    )
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    _assert_jp_ok_fr_falls_back(mapping)
+
+
 def test_empty_clone_cell_falls_back_to_english(tmp_path):
     """部分破損した clone の空セルでタグ表示を消さない（v0.9 ローダと同じ扱い）。"""
     root = _build_delivery(
@@ -250,21 +270,28 @@ def test_empty_clone_cell_falls_back_to_english(tmp_path):
 
 
 def test_v1_overrides_only_real_translations_on_top_of_v09(monkeypatch):
-    v09 = {"1girl": ["v09-jp", "v09-fr"] + ["v09"] * 6, "only-v09": ["x"] * 8}
+    v09 = {"1girl": ["v09-jp", "v09-fr"] + ["v09"] * 6, "only-v09": ["x"] * 8,
+           "krita (medium)": ["v09-jp", "v09-fr"] + ["v09"] * 6}
     v1 = {
         # slot 0 is a real translation, slot 1 is the English fallback.
         "1girl": ["v1-jp", "1girl"] + ["1girl"] * 6,
         "only-v1": ["v1"] * 8,
+        # clone に英語のまま残ったセル（大文字・アンダースコア違い）。
+        "krita (medium)": ["Krita (medium)"] * 8,
     }
     monkeypatch.setattr(main_window, "load_tag_translation_map", lambda *args: dict(v09))
     monkeypatch.setattr(main_window, "load_pixai_v1_translation_map", lambda *args: dict(v1))
 
-    mapping = main_window.MainWindow._load_shared_tag_translation_map(SimpleNamespace())
+    mapping = main_window.MainWindow._load_shared_tag_translation_map(SimpleNamespace(
+        _is_v1_english_fallback=main_window.MainWindow._is_v1_english_fallback,
+    ))
 
     assert mapping["1girl"][0] == "v1-jp"      # v1.0 の実訳が勝つ
     assert mapping["1girl"][1] == "v09-fr"     # v1.0 が英語フォールバックなら v0.9 を残す
     assert mapping["only-v09"] == ["x"] * 8    # v0.9 にしかないキーは残る
     assert mapping["only-v1"] == ["v1"] * 8    # v1.0 にしかないキーは追加される
+    # 大文字/アンダースコアだけ違う英語表記はフォールバック扱いで v0.9 を消さない。
+    assert mapping["krita (medium)"][0] == "v09-jp"
 
 
 # ---------------------------------------------------------------------------

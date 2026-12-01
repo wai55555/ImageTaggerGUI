@@ -464,14 +464,21 @@ class MainWindow(QMainWindow):
                 continue
             for slot, value in enumerate(translations):
                 # `tag` is the normalized English key, so a value equal to it is the
-                # English fallback slot, not a translation (REQ-6).
-                if value == tag:
+                # English fallback slot, not a translation (REQ-6). Compare without
+                # case/underscore/spacing so "Krita (medium)" (a clone cell left in
+                # English) does not overwrite a real v0.9 translation.
+                if self._is_v1_english_fallback(value, tag):
                     continue
                 if slot < len(existing):
                     existing[slot] = value
                 else:
                     existing.append(value)
         return mapping
+
+    @staticmethod
+    def _is_v1_english_fallback(value: str, english_tag: str) -> bool:
+        """True when a v1.0 cell is just the English tag in another spelling."""
+        return value.strip().replace("_", " ").casefold() == english_tag.strip().casefold()
 
     @staticmethod
     def _path_stamp(path: Path) -> tuple[bool, float]:
