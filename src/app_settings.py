@@ -137,7 +137,7 @@ class Window:
 
 @dataclass
 class Model:
-    model_id: str = "pixai-tagger-v0.9"
+    model_id: str = "pixai-tagger-v1.0"
     verified_models: dict[str, bool] = field(default_factory=dict)
 
 # 生成キャプションを既存 .txt の内容とどう組み合わせるか。
@@ -353,7 +353,7 @@ def get_default_config() -> configparser.ConfigParser:
         'Limits': {'general': '55', 'character': '1', 'rating': '0', 'copyright': '0', 'style': '0', 'artist': '0', 'meta': '0', 'model': '0', 'quality': '0', 'year': '0', 'touched': ''},
         'Behavior': {'enable_solo_character_limit': 'True', 'convert_underscore_to_space': 'True', 'existing_file_mode': 'ASK', 'onnx_threads': '0', 'target_mode': 'ALL', 'onnx_device': 'auto', 'gpu_setup_prompt': 'ask', 'update_check': 'ask', 'update_check_last': '', 'update_skip_version': ''},
         'Window': {'geometry': DEFAULT_WINDOW_GEOMETRY, 'tag_display_rows': '6', 'tag_display_cols': '5'},
-        'Model': {'model_id': 'pixai-tagger-v0.9', 'verified_models': ''},
+        'Model': {'model_id': 'pixai-tagger-v1.0', 'verified_models': ''},
         'Caption': {'task': 'MORE_DETAILED_CAPTION', 'placement': 'OVERWRITE'},
         'Vlm': {
             'enabled': 'False',
@@ -602,7 +602,7 @@ def load_settings(config: configparser.ConfigParser) -> AppSettings:
             tag_display_cols=_get_int(config, 'Window', 'tag_display_cols', 5)
         ),
         model=Model(
-            model_id=config.get('Model', 'model_id', fallback='pixai-tagger-v0.9'),
+            model_id=config.get('Model', 'model_id', fallback='pixai-tagger-v1.0'),
             verified_models=_parse_verified_models(config)
         ),
         caption=Caption(

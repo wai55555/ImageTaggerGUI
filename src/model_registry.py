@@ -64,12 +64,12 @@ _PIXAI_CONFIG: dict[str, Any] = {
 }
 
 
-# Curated model-picker order (user request 2026-08-31): roughly popularity order,
-# with the natural-language captioner pinned last. Any model_id not listed here still
-# loads, but sorts after these entries, alphabetically by model_id.
+# Curated model-picker order (user request 2026-08-31; v1.0 first from v2.0.0): roughly
+# popularity order, with the natural-language captioner pinned last. Any model_id not
+# listed here still loads, but sorts after these entries, alphabetically by model_id.
 _MODEL_DISPLAY_ORDER: tuple[str, ...] = (
-    "pixai-tagger-v0.9",
     "pixai-tagger-v1.0",
+    "pixai-tagger-v0.9",
     "wd_eva02_large_v3",
     "oppaioracle_v1_1",
     "camie_tagger_v2",
@@ -89,6 +89,16 @@ def _pixai_entry() -> ModelEntry:
         model_dir=constants.MODEL_PATH.parent,
         config=_PIXAI_CONFIG,
     )
+
+
+def pixai_fallback_entry() -> ModelEntry:
+    """Return the PixAI v0.9 pseudo-entry used when a stored model_id is unknown.
+
+    REQ-12.3: this is the abnormal-case receptacle, not the default. It stays v0.9 even
+    though v1.0 is now the picker's first (default) entry, so an old or hidden
+    manual-download model_id cannot silently switch the user to another model.
+    """
+    return _pixai_entry()
 
 
 def _iter_model_config_dirs() -> "list[Path]":

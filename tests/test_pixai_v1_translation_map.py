@@ -1,0 +1,355 @@
+"""PixAI Tagger v1.0 clone translation loader（spec REQ-2〜REQ-9）。
+
+実データ（30,877 タグ × 8 言語）は重いので、ここでは小さな合成ベース config から
+delivery-manifest（ファイル全体の SHA-256）と meta（tags_split の fingerprint）を
+生成し、実データと同じ検証経路を通す。base のハッシュ照合・言語単位の隔離・
+index 対応・キー正規化・共有マップへのマージ・再読込スタンプを固定する。
+"""
+from __future__ import annotations
+
+import configparser
+import hashlib
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import app_settings
+import constants
+import main_window
+import tag_utils
+
+ORDER = list(tag_utils._TRANSLATION_LANGUAGE_SUFFIXES)
+
+
+# ---------------------------------------------------------------------------
+# Fixture helpers
+# ---------------------------------------------------------------------------
+
+
+def _fingerprint(value) -> str:
+    """LOADER_CONTRACT.md §3 と同じ式。式を変えると実データ検証も変わる。"""
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_json(path: Path, data) -> None:
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def _read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _mutate_json(path: Path, mutate) -> None:
+    data = _read_json(path)
+    mutate(data)
+    _write_json(path, data)
+
+
+def _build_delivery(
+    root: Path,
+    base_tags: list[str],
+    translations: dict[str, list[str]],
+    *,
+    split=None,
+    base_file_bytes: bytes | None = None,
+) -> Path:
+    """Write a minimal v1.0 delivery and return its directory.
+
+    The manifest's base hash/size always describe the bytes actually written, unless
+    `base_file_bytes` supplies a different file after the manifest is built.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    split = [["general", len(base_tags)]] if split is None else split
+    base = {"tags": base_tags, "tags_split": split}
+    _write_json(root / "config.json", base)
+
+    for locale, tags in translations.items():
+        _write_json(root / f"config.{locale}.json", {"tags": tags, "tags_split": split})
+
+    meta = {
+        "tag_count": len(base_tags),
+        "tags_split_sha256": _fingerprint(split),
+        "locales": {
+            locale: {
+                "language": locale,
+                "tag_count": len(base_tags),
+                "tags_split_sha256": _fingerprint(split),
+            }
+            for locale in ORDER
+        },
+    }
+    _write_json(root / "config.i18n.meta.json", meta)
+
+    base_path = root / "config.json"
+    if base_file_bytes is not None:
+        base_path.write_bytes(base_file_bytes)
+    base_data = base_path.read_bytes()
+    manifest = {
+        "schema": "pixai-tagger-i18n-delivery/1",
+        "base": {
+            "name": "config.json",
+            "bytes": len(base_data),
+            "sha256": hashlib.sha256(base_data).hexdigest(),
+        },
+    }
+    _write_json(root / "config.i18n.delivery-manifest.json", manifest)
+    return root
+
+
+def _capture_logs(monkeypatch) -> list[str]:
+    logs: list[str] = []
+    monkeypatch.setattr(tag_utils, "write_debug_log", lambda message, *a, **k: logs.append(str(message)))
+    return logs
+
+
+BASE_TAGS = ["1girl", "long_hair", "solo"]
+JP_TAGS = ["1人の女の子", "長い髪", "solo"]
+FR_TAGS = ["1fille", "cheveux_longs", "solo"]
+
+
+# ---------------------------------------------------------------------------
+# REQ-9.1: normal case
+# ---------------------------------------------------------------------------
+
+
+def test_translations_fallbacks_and_key_normalisation(tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    # キーは v0.9 と同じく `_` → 空白。
+    assert set(mapping) == {"1girl", "long hair", "solo"}
+    # 8 言語のスロットは既存定義の順序（jp, fr, ...）。
+    assert len(mapping["1girl"]) == len(ORDER)
+    assert mapping["1girl"][0] == "1人の女の子"
+    assert mapping["1girl"][1] == "1fille"
+    assert mapping["long hair"][0] == "長い髪"
+    assert mapping["long hair"][1] == "cheveux_longs"
+    # clone と英語が同じセルは翻訳ではなく英語フォールバック（REQ-4）。
+    assert mapping["solo"] == ["solo"] * len(ORDER)
+
+
+def test_canonical_directory_is_the_first_with_both_metadata_files(tmp_path):
+    model_dir = tmp_path / "missing_model_dir"
+    fallback = _build_delivery(tmp_path / "fallback", BASE_TAGS, {"jp": JP_TAGS})
+
+    mapping = tag_utils.load_pixai_v1_translation_map(model_dir, fallback)
+
+    assert mapping["1girl"][0] == "1人の女の子"
+
+
+# ---------------------------------------------------------------------------
+# REQ-9.2 / 9.3 / 9.4: base identity and missing metadata
+# ---------------------------------------------------------------------------
+
+
+def test_missing_base_config_returns_empty_without_raising(tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS})
+    (root / "config.json").unlink()          # モデル未ダウンロード
+
+    assert tag_utils.load_pixai_v1_translation_map(root) == {}
+
+
+def test_base_hash_mismatch_disables_the_whole_map_and_logs(monkeypatch, tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS})
+    # 同じサイズ/別内容でもハッシュで落ちることを確認する。
+    _write_json(root / "config.json", {"tags": ["OTHER", "CONTENT", "HERE"], "tags_split": []})
+    logs = _capture_logs(monkeypatch)
+
+    assert tag_utils.load_pixai_v1_translation_map(root) == {}
+
+    assert any("does not match the delivery manifest" in line for line in logs)
+    # 言語単位の部分適用をしていない（全言語ぶん無効）。
+    assert not any(tag_utils.load_pixai_v1_translation_map(root))
+
+
+def test_missing_manifest_or_meta_returns_empty(tmp_path):
+    no_manifest = _build_delivery(tmp_path / "no_manifest", BASE_TAGS, {"jp": JP_TAGS})
+    (no_manifest / "config.i18n.delivery-manifest.json").unlink()
+    assert tag_utils.load_pixai_v1_translation_map(no_manifest) == {}
+
+    no_meta = _build_delivery(tmp_path / "no_meta", BASE_TAGS, {"jp": JP_TAGS})
+    (no_meta / "config.i18n.meta.json").unlink()
+    assert tag_utils.load_pixai_v1_translation_map(no_meta) == {}
+
+
+# ---------------------------------------------------------------------------
+# REQ-9.5〜9.8: per-locale isolation
+# ---------------------------------------------------------------------------
+
+
+def _assert_jp_ok_fr_falls_back(mapping: dict[str, list[str]]) -> None:
+    assert mapping["1girl"][0] == "1人の女の子"
+    assert mapping["1girl"][1] == "1girl"
+
+
+def test_locale_tag_count_mismatch_only_disables_that_language(tmp_path):
+    root = _build_delivery(
+        tmp_path / "v1", BASE_TAGS,
+        {"jp": JP_TAGS, "fr": FR_TAGS[:-1]},   # fr だけ件数不足
+    )
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    _assert_jp_ok_fr_falls_back(mapping)
+
+
+def test_locale_tags_split_fingerprint_mismatch_only_disables_that_language(tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+    _mutate_json(root / "config.fr.json", lambda data: data.update({"tags_split": [["general", 99]]}))
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    _assert_jp_ok_fr_falls_back(mapping)
+
+
+def test_meta_language_mismatch_only_disables_that_language(tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+    _mutate_json(
+        root / "config.i18n.meta.json",
+        lambda data: data["locales"]["fr"].update({"language": "de"}),
+    )
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    _assert_jp_ok_fr_falls_back(mapping)
+
+
+def test_broken_locale_json_only_disables_that_language(tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+    (root / "config.fr.json").write_text("{not json", encoding="utf-8")
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    _assert_jp_ok_fr_falls_back(mapping)
+
+
+# ---------------------------------------------------------------------------
+# REQ-9.9: merge into the shared map
+# ---------------------------------------------------------------------------
+
+
+def test_v1_overrides_only_real_translations_on_top_of_v09(monkeypatch):
+    v09 = {"1girl": ["v09-jp", "v09-fr"] + ["v09"] * 6, "only-v09": ["x"] * 8}
+    v1 = {
+        # slot 0 is a real translation, slot 1 is the English fallback.
+        "1girl": ["v1-jp", "1girl"] + ["1girl"] * 6,
+        "only-v1": ["v1"] * 8,
+    }
+    monkeypatch.setattr(main_window, "load_tag_translation_map", lambda *args: dict(v09))
+    monkeypatch.setattr(main_window, "load_pixai_v1_translation_map", lambda *args: dict(v1))
+
+    mapping = main_window.MainWindow._load_shared_tag_translation_map(SimpleNamespace())
+
+    assert mapping["1girl"][0] == "v1-jp"      # v1.0 の実訳が勝つ
+    assert mapping["1girl"][1] == "v09-fr"     # v1.0 が英語フォールバックなら v0.9 を残す
+    assert mapping["only-v09"] == ["x"] * 8    # v0.9 にしかないキーは残る
+    assert mapping["only-v1"] == ["v1"] * 8    # v1.0 にしかないキーは追加される
+
+
+# ---------------------------------------------------------------------------
+# REQ-9.10: normalisation collision keeps the later row
+# ---------------------------------------------------------------------------
+
+
+def test_normalised_key_collision_keeps_the_later_row(tmp_path):
+    root = _build_delivery(
+        tmp_path / "v1",
+        ["a_b", "a b"],
+        {"jp": ["first", "second"]},
+    )
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    assert list(mapping) == ["a b"]
+    assert mapping["a b"][0] == "second"
+
+
+# ---------------------------------------------------------------------------
+# REQ-9.11: reload stamp includes the v1.0 files
+# ---------------------------------------------------------------------------
+
+
+def _stamp_window(monkeypatch, tmp_path):
+    user_models = tmp_path / "models"
+    resource_models = tmp_path / "resource_models"
+    monkeypatch.setattr(constants, "MODELS_DIR", user_models)
+    monkeypatch.setattr(constants, "MODELS_RESOURCE_DIR", resource_models)
+    monkeypatch.setattr(
+        constants, "MODEL_PATH", user_models / constants.MODEL_DIR_NAME / "model.onnx"
+    )
+
+    load_calls: list[int] = []
+
+    def fake_load():
+        load_calls.append(1)
+        return {"1girl": ["1人の女の子"] + ["1girl"] * 7}
+
+    window = SimpleNamespace(
+        _path_stamp=main_window.MainWindow._path_stamp,
+        _tag_map_stamp=None,
+        tag_translation_map={},
+        _tag_display_language="English",
+        display_current_tag_page=lambda: None,
+        _display_image_tag_page=lambda: None,
+        grid_view_widget=SimpleNamespace(set_tag_display_language=lambda *a: None),
+        _load_shared_tag_translation_map=fake_load,
+    )
+    window._shared_tag_csv_stamp = lambda: main_window.MainWindow._shared_tag_csv_stamp(window)
+    v1_dir = user_models / constants.PIXAI_V1_DIR_NAME
+    return window, v1_dir, load_calls
+
+
+def test_v1_file_appearance_and_update_change_the_reload_stamp(monkeypatch, tmp_path):
+    window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+
+    # 何も無い状態のスタンプを保存し、変化が無ければ再読込しない。
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+
+    # v1.0 ディレクトリに3ファイルが現れる → 同一セッションでも再読込する。
+    v1_dir.mkdir(parents=True)
+    for name in ("config.json", "config.i18n.meta.json", "config.i18n.delivery-manifest.json"):
+        (v1_dir / name).write_text("{}", encoding="utf-8")
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is True
+
+    # mtime の更新だけでも再読込する（ダウンロード完了時の置き換えを拾う）。
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    target = v1_dir / "config.json"
+    os.utime(target, (target.stat().st_atime, target.stat().st_mtime + 60))
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is True
+    assert len(load_calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# REQ-12: default model and fallback
+# ---------------------------------------------------------------------------
+
+
+def test_default_model_id_is_pixai_v1():
+    """REQ-12.1: 設定が無い状態の設定読み込みで model_id は v1.0。"""
+    settings = app_settings.load_settings(app_settings.get_default_config())
+    assert settings.model.model_id == "pixai-tagger-v1.0"
+
+    sparse = configparser.ConfigParser(interpolation=None)
+    sparse.read_dict({"Model": {"verified_models": ""}})
+    assert app_settings.load_settings(sparse).model.model_id == "pixai-tagger-v1.0"
+
+    assert app_settings.Model().model_id == "pixai-tagger-v1.0"
+
+
+def test_existing_config_model_id_is_not_migrated():
+    """REQ-12.2: 既存ユーザーの選択（config.ini の model_id）は書き換えない。"""
+    existing = configparser.ConfigParser(interpolation=None)
+    existing.read_dict({"Model": {"model_id": "pixai-tagger-v0.9", "verified_models": ""}})
+
+    settings = app_settings.load_settings(existing)
+
+    assert settings.model.model_id == "pixai-tagger-v0.9"

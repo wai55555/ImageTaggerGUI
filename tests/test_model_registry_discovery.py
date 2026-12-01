@@ -71,9 +71,21 @@ def test_display_order_then_alphabetical_for_unlisted(models_dirs):
 
     ids = [e.model_id for e in model_registry.discover_models()]
 
-    # キュレーション順（pixai-v1.0 → camie）→ 未掲載は model_id 昇順。
-    assert ids == ["pixai-tagger-v0.9", "pixai-tagger-v1.0", "camie_tagger_v2",
+    # キュレーション順（pixai-v1.0 → pixai-v0.9 → camie）→ 未掲載は model_id 昇順。
+    # REQ-12.3: v1.0 が既定として先頭、v0.9 は2番目。
+    assert ids == ["pixai-tagger-v1.0", "pixai-tagger-v0.9", "camie_tagger_v2",
                    "aaa-model", "bbb-model"]
+
+
+def test_unknown_model_id_fallback_stays_the_v09_pseudo_entry(models_dirs):
+    """REQ-12.3: 既定が v1.0 になっても、異常時の受け皿は v0.9 擬似エントリのまま。"""
+    user_root, _ = models_dirs
+    _write_manifest(user_root, "pixai_v1", _manifest("pixai-tagger-v1.0"))
+
+    fallback = model_registry.pixai_fallback_entry()
+
+    assert fallback.model_id == "pixai-tagger-v0.9"
+    assert fallback.config == model_registry._PIXAI_CONFIG
 
 
 def test_model_dir_is_the_user_writable_models_dir(models_dirs):

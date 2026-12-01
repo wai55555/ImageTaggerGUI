@@ -1,6 +1,8 @@
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 import csv
+import hashlib
+import json
 
 import constants
 from text_io import atomic_write_text, read_text
@@ -168,6 +170,13 @@ def remove_tag_from_file(txt_path: Path, tag_to_remove: str) -> bool:
 # on a case-sensitive filesystem the lowercase forms silently fail to load.
 _TRANSLATION_LANGUAGE_SUFFIXES = ["jp", "fr", "de", "es", "ru", "zh_CN", "zh_TW", "ko"]
 
+# PixAI Tagger v1.0 translation delivery (spec REQ-2/REQ-3). The locale clones are
+# `config.<locale>.json`; the two i18n files are validation-only metadata and are
+# never treated as locales (D-2 / LOADER_CONTRACT.md §3).
+_PIXAI_V1_BASE_FILE = "config.json"
+_PIXAI_V1_META_FILE = "config.i18n.meta.json"
+_PIXAI_V1_MANIFEST_FILE = "config.i18n.delivery-manifest.json"
+
 def load_tag_translation_map(model_dir: Path, *fallback_dirs: Path | None) -> dict[str, list[str]]:
     """
     指定されたディレクトリの `selected_tags.csv`（英語, PixAI形式）を基準に、
@@ -299,5 +308,268 @@ def load_tag_translation_map(model_dir: Path, *fallback_dirs: Path | None) -> di
             f"tag translations: failed to load {english_csv_path}: "
             f"{type(e).__name__}: {e}"
         )
+
+    return mapping
+
+
+def _file_sha256(path: Path) -> str:
+    """Return the SHA-256 of a whole file (the delivery-manifest's base check, D-1)."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _json_fingerprint(value: Any) -> str:
+    """Fingerprint a JSON value exactly as LOADER_CONTRACT.md §3 / main.py does.
+
+    The separators and `ensure_ascii=False` are part of the contract: a different
+    serialisation produces a different digest for identical data.
+    """
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _read_json_object(path: Path, label: str) -> dict[str, Any] | None:
+    """Read a JSON object, logging (not raising) on missing/broken/non-object files."""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data: Any = json.load(handle)
+    except (OSError, ValueError) as e:
+        # json.JSONDecodeError and UnicodeDecodeError are both ValueErrors, so a
+        # truncated download / wrong encoding is isolated here.
+        write_debug_log(f"pixai v1 translations: could not read {label} {path}: {type(e).__name__}: {e}")
+        return None
+    if not isinstance(data, dict):
+        write_debug_log(f"pixai v1 translations: {label} {path} is not a JSON object")
+        return None
+    return data
+
+
+def _find_pixai_v1_canonical_dir(model_dir: Path, fallback_dirs: Sequence[Path | None]) -> Path | None:
+    """Return the first directory holding BOTH i18n metadata files (REQ-2).
+
+    Generation consistency matters more than per-file fallback: the base config.json
+    and every clone must come from the same directory, otherwise indices can line up
+    while the translations belong to another generation (cf. REQ-H6 for v0.9).
+    """
+    seen: set[Path] = set()
+    candidates: list[Path | None] = [model_dir, *fallback_dirs]
+    for directory in candidates:
+        if directory is None or directory in seen:
+            continue
+        seen.add(directory)
+        if (directory / _PIXAI_V1_META_FILE).is_file() and (directory / _PIXAI_V1_MANIFEST_FILE).is_file():
+            return directory
+    return None
+
+
+def _load_validated_pixai_v1_locale(
+    canonical_dir: Path,
+    locale: str,
+    locale_entry: Any,
+    meta: dict[str, Any],
+    base_tag_count: int,
+) -> list[str] | None:
+    """Return one locale's `tags` array, or None when that language must fall back.
+
+    REQ-3.2 validates each language independently so a broken clone only disables
+    itself: (a) readable JSON, (b) `tags` is a string list of the expected count,
+    (c) the clone's `tags_split` fingerprint matches meta, (d) meta's language
+    matches the filename.
+    """
+    if not isinstance(locale_entry, dict):
+        write_debug_log(
+            f"pixai v1 translations: {locale} has no meta entry; falling back to English for {locale}"
+        )
+        return None
+
+    if locale_entry.get("language") != locale:
+        write_debug_log(
+            f"pixai v1 translations: meta language {locale_entry.get('language')!r} "
+            f"does not match locale {locale!r}; falling back to English for {locale}"
+        )
+        return None
+
+    expected_count: Any = locale_entry.get("tag_count", meta.get("tag_count"))
+    if not isinstance(expected_count, int) or isinstance(expected_count, bool):
+        write_debug_log(
+            f"pixai v1 translations: {locale} has no valid tag_count in meta; "
+            f"falling back to English for {locale}"
+        )
+        return None
+
+    expected_split_sha: Any = locale_entry.get("tags_split_sha256", meta.get("tags_split_sha256"))
+    if not isinstance(expected_split_sha, str) or not expected_split_sha:
+        write_debug_log(
+            f"pixai v1 translations: {locale} has no tags_split_sha256 in meta; "
+            f"falling back to English for {locale}"
+        )
+        return None
+
+    clone_path = canonical_dir / f"config.{locale}.json"
+    if not clone_path.is_file():
+        write_debug_log(
+            f"pixai v1 translations: {clone_path.name} is missing; falling back to English for {locale}"
+        )
+        return None
+
+    clone = _read_json_object(clone_path, f"{locale} clone")
+    if clone is None:
+        return None
+
+    tags = clone.get("tags")
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        write_debug_log(
+            f"pixai v1 translations: {clone_path.name} has no string `tags` list; "
+            f"falling back to English for {locale}"
+        )
+        return None
+
+    if len(tags) != expected_count or len(tags) != base_tag_count:
+        # A count mismatch makes index pairing impossible. Never zip a shorter list: the
+        # rest would silently shift by the missing rows (Index Alignment rule).
+        write_debug_log(
+            f"pixai v1 translations: {clone_path.name} has {len(tags)} tags but meta has "
+            f"{expected_count} and the base config has {base_tag_count}; "
+            f"falling back to English for {locale}"
+        )
+        return None
+
+    actual_split_sha = _json_fingerprint(clone.get("tags_split"))
+    if actual_split_sha != expected_split_sha:
+        write_debug_log(
+            f"pixai v1 translations: {clone_path.name} tags_split fingerprint {actual_split_sha} "
+            f"does not match meta {expected_split_sha}; falling back to English for {locale}"
+        )
+        return None
+
+    return tags
+
+
+def load_pixai_v1_translation_map(
+    model_dir: Path, *fallback_dirs: Path | None
+) -> dict[str, list[str]]:
+    """Load the PixAI Tagger v1.0 clone translations as `{english_tag: [8 langs]}`.
+
+    The return shape matches `load_tag_translation_map()` so the display side needs no
+    changes (REQ-5). Differences from the v0.9 CSV loader:
+
+    - Everything (base `config.json`, clones, meta, manifest) is resolved from a single
+      canonical directory (REQ-2), never file-by-file across directories.
+    - The downloaded base `config.json` must match the delivery-manifest's whole-file
+      SHA-256 and byte size (D-1). A mismatch disables the entire v1.0 map because the
+      index correspondence can no longer be trusted.
+    - Each locale is validated independently (REQ-3); failures fall back to English for
+      that language only.
+    - Only cells that differ from the base English tag are used as translations
+      (REQ-4). Every other slot keeps the English tag.
+
+    Returns an empty dict when no canonical directory exists or the base config has not
+    been downloaded yet (REQ-3.1); reload after the download is REQ-8's job.
+    """
+    canonical_dir = _find_pixai_v1_canonical_dir(model_dir, fallback_dirs)
+    if canonical_dir is None:
+        write_debug_log(
+            "pixai v1 translations: no directory has both "
+            f"{_PIXAI_V1_META_FILE} and {_PIXAI_V1_MANIFEST_FILE}; v1.0 map is empty"
+        )
+        return {}
+
+    manifest = _read_json_object(canonical_dir / _PIXAI_V1_MANIFEST_FILE, "delivery manifest")
+    meta = _read_json_object(canonical_dir / _PIXAI_V1_META_FILE, "i18n meta")
+    if manifest is None or meta is None:
+        return {}
+
+    base_info = manifest.get("base")
+    if not isinstance(base_info, dict):
+        write_debug_log("pixai v1 translations: delivery manifest has no `base` object; v1.0 map is empty")
+        return {}
+    expected_sha = base_info.get("sha256")
+    expected_bytes = base_info.get("bytes")
+    if (
+        not isinstance(expected_sha, str)
+        or not expected_sha
+        or not isinstance(expected_bytes, int)
+        or isinstance(expected_bytes, bool)
+    ):
+        write_debug_log("pixai v1 translations: delivery manifest base has no valid sha256/bytes; v1.0 map is empty")
+        return {}
+
+    base_path = canonical_dir / _PIXAI_V1_BASE_FILE
+    if not base_path.is_file():
+        # Expected before the model download completes; not an error (REQ-3.1).
+        write_debug_log(
+            f"pixai v1 translations: {base_path} is not downloaded yet; v1.0 map is empty"
+        )
+        return {}
+
+    try:
+        actual_bytes = base_path.stat().st_size
+        actual_sha = _file_sha256(base_path)
+    except OSError as e:
+        write_debug_log(
+            f"pixai v1 translations: could not hash {base_path}: {type(e).__name__}: {e}"
+        )
+        return {}
+
+    if actual_bytes != expected_bytes or actual_sha != expected_sha:
+        # The clone rows are index-aligned to this exact base file. A different config
+        # means the index correspondence is void, so no language is partially applied.
+        write_debug_log(
+            f"pixai v1 translations: {base_path} does not match the delivery manifest "
+            f"(bytes {actual_bytes} vs {expected_bytes}, sha256 {actual_sha} vs "
+            f"{expected_sha}); disabling the whole v1.0 map"
+        )
+        return {}
+
+    base = _read_json_object(base_path, "base config")
+    if base is None:
+        return {}
+    base_tags = base.get("tags")
+    if not isinstance(base_tags, list) or not all(isinstance(tag, str) for tag in base_tags):
+        write_debug_log(
+            f"pixai v1 translations: {base_path} has no string `tags` list; v1.0 map is empty"
+        )
+        return {}
+
+    top_level_count = meta.get("tag_count")
+    if isinstance(top_level_count, int) and not isinstance(top_level_count, bool):
+        if len(base_tags) != top_level_count:
+            write_debug_log(
+                f"pixai v1 translations: {base_path} has {len(base_tags)} tags but meta says "
+                f"{top_level_count}; disabling the whole v1.0 map"
+            )
+            return {}
+
+    locale_entries = meta.get("locales")
+    if not isinstance(locale_entries, dict):
+        write_debug_log("pixai v1 translations: meta has no `locales` object; v1.0 map is empty")
+        return {}
+
+    locale_tags: list[list[str] | None] = []
+    for locale in _TRANSLATION_LANGUAGE_SUFFIXES:
+        locale_tags.append(
+            _load_validated_pixai_v1_locale(
+                canonical_dir, locale, locale_entries.get(locale), meta, len(base_tags)
+            )
+        )
+
+    mapping: dict[str, list[str]] = {}
+    for index, raw_english in enumerate(base_tags):
+        if not raw_english.strip():
+            continue
+        # Same display-side key normalisation as the v0.9 loader; key collisions keep
+        # the later row (dict assignment), which REQ-5 asks to freeze in a test.
+        english_tag = raw_english.strip().replace("_", " ")
+        values: list[str] = []
+        for tags in locale_tags:
+            if tags is not None and tags[index] != raw_english:
+                values.append(tags[index])
+            else:
+                values.append(english_tag)
+        mapping[english_tag] = values
 
     return mapping

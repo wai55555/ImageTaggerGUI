@@ -69,11 +69,16 @@ from locale_manager import (
     normalize_language_code,
 )
 from model_mode_controller import ModelModeController
-from model_registry import ModelEntry, config_mapping, discover_models, get_model_entry
+from model_registry import (
+    ModelEntry,
+    config_mapping,
+    get_model_entry,
+    pixai_fallback_entry,
+)
 from settings_binding import SettingsBinding
 from startup_prompts import StartupPrompts
 from tag_panel import TagPanel
-from tag_utils import load_tag_translation_map
+from tag_utils import load_pixai_v1_translation_map, load_tag_translation_map
 from tagging_core import ExistingFileMode, OverwriteDecision
 from text_io import atomic_write_text
 from ui_main_window import Ui_MainWindow
@@ -378,7 +383,7 @@ class MainWindow(QMainWindow):
         
         self.tag_translation_map: dict[str, list[str]] = {}
         # REQ-4.7 / R31-1: 翻訳 CSV の「正本」が現れたかを判定するためのスタンプ。
-        self._tag_map_stamp: tuple[bool, float] | None = None
+        self._tag_map_stamp: tuple[tuple[bool, float], ...] | None = None
         # キャプション編集欄が最後にロード／保存した内容（REQ-4.3 の dirty 判定）。
         self._caption_loaded_text: str = ""
         self._tag_display_language: str = "English"
@@ -436,18 +441,59 @@ class MainWindow(QMainWindow):
         self._maybe_prompt_update_check()
 
     def _load_shared_tag_translation_map(self) -> dict[str, list[str]]:
-        """Load PixAI's shared translations; tags without a match stay in English."""
-        return load_tag_translation_map(constants.MODEL_PATH.parent,
-                                        constants.MODELS_DIR / constants.MODEL_DIR_NAME,
-                                        constants.MODELS_RESOURCE_DIR / constants.MODEL_DIR_NAME)
+        """Load PixAI's shared translations; tags without a match stay in English.
 
-    def _shared_tag_csv_stamp(self) -> tuple[bool, float]:
-        """正本（最優先ディレクトリ）の selected_tags.csv の有無と mtime。"""
-        path = constants.MODEL_PATH.parent / "selected_tags.csv"
+        REQ-6: the v0.9 CSV map stays the base (it also covers every non-PixAI model),
+        then the v1.0 clone map overrides only slots that actually translated the tag.
+        A v1.0 slot that fell back to English must not erase a v0.9 translation.
+        """
+        mapping = load_tag_translation_map(constants.MODEL_PATH.parent,
+                                           constants.MODELS_DIR / constants.MODEL_DIR_NAME,
+                                           constants.MODELS_RESOURCE_DIR / constants.MODEL_DIR_NAME)
+        v1_mapping = load_pixai_v1_translation_map(
+            constants.MODELS_DIR / constants.PIXAI_V1_DIR_NAME,
+            constants.MODELS_RESOURCE_DIR / constants.PIXAI_V1_DIR_NAME,
+        )
+        for tag, translations in v1_mapping.items():
+            existing = mapping.get(tag)
+            if existing is None:
+                mapping[tag] = list(translations)
+                continue
+            for slot, value in enumerate(translations):
+                # `tag` is the normalized English key, so a value equal to it is the
+                # English fallback slot, not a translation (REQ-6).
+                if value == tag:
+                    continue
+                if slot < len(existing):
+                    existing[slot] = value
+                else:
+                    existing.append(value)
+        return mapping
+
+    @staticmethod
+    def _path_stamp(path: Path) -> tuple[bool, float]:
+        """Existence + mtime, used by the composite translation-map stamp (REQ-8)."""
         try:
             return (True, path.stat().st_mtime) if path.is_file() else (False, 0.0)
         except OSError:
             return (False, 0.0)
+
+    def _shared_tag_csv_stamp(self) -> tuple[tuple[bool, float], ...]:
+        """Stamp every file whose appearance/update must trigger a map reload.
+
+        REQ-8: the v0.9 CSV is no longer enough. After a v1.0 model download completes
+        in the same session, config.json / meta / manifest appear under the v1.0
+        directory and the map has to be rebuilt without restarting the app.
+        """
+        paths = [constants.MODEL_PATH.parent / "selected_tags.csv"]
+        for root in (constants.MODELS_DIR, constants.MODELS_RESOURCE_DIR):
+            v1_dir = root / constants.PIXAI_V1_DIR_NAME
+            paths.extend((
+                v1_dir / "config.json",
+                v1_dir / "config.i18n.meta.json",
+                v1_dir / "config.i18n.delivery-manifest.json",
+            ))
+        return tuple(self._path_stamp(path) for path in paths)
 
     def _refresh_shared_tag_translation_map(self, *, force: bool = False) -> bool:
         """REQ-4.7 / R31-1: 翻訳の正本が現れた／更新されたときだけ読み直す。
@@ -1829,7 +1875,9 @@ class MainWindow(QMainWindow):
             return entry
         # Stale / hidden-manual-download model_id: normalize the setting to the fallback
         # so the downloader and every other consumer agree on which model is active.
-        fallback = discover_models()[0]
+        # REQ-12.3: this fallback is the PixAI v0.9 pseudo-entry (the abnormal-case
+        # receptacle), NOT simply the first picker entry - v1.0 now sorts first.
+        fallback = pixai_fallback_entry()
         if self.settings.model.model_id != fallback.model_id:
             write_debug_log(f"Unknown model_id '{self.settings.model.model_id}'; falling back to '{fallback.model_id}'.")
             self.settings.model.model_id = fallback.model_id

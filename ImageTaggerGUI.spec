@@ -51,6 +51,21 @@ _model_datas += [
     if os.path.isfile(os.path.join(_pixai_dir, f'selected_tags_{suffix}.csv'))
 ]
 
+# PixAI Tagger v1.0 translation delivery (spec REQ-1.4): an EXPLICIT list, matching the
+# v0.9 CSVs. A `config*.json` glob would also sweep up the downloaded config.json and drag
+# the build into depending on the developer's local download state (the v0.9 trap).
+# config.i18n.delivery-manifest.json is bundled for runtime validation only (D-2).
+_pixai_v1_dir = os.path.join(_project_root, 'models', 'pixai-tagger-v1.0')
+_model_datas += [
+    (os.path.join(_pixai_v1_dir, name), os.path.relpath(_pixai_v1_dir, _project_root))
+    for name in (
+        'config.de.json', 'config.es.json', 'config.fr.json', 'config.jp.json',
+        'config.ko.json', 'config.ru.json', 'config.zh_CN.json', 'config.zh_TW.json',
+        'config.i18n.meta.json', 'config.i18n.delivery-manifest.json',
+    )
+    if os.path.isfile(os.path.join(_pixai_v1_dir, name))
+]
+
 
 # The runtime GPU-component manifest, if a release build has generated it
 # (tools/gen_gpu_components.py). Lands at _internal/gpu_components.json, which

@@ -74,13 +74,19 @@ def test_shared_map_wiring_and_real_csv_parsing(monkeypatch, tmp_path):
     _point_constants_at(monkeypatch, model_dir, primary_root, resource_root)
 
     calls: list[tuple[Path, ...]] = []
+    v1_calls: list[tuple[Path, ...]] = []
 
     def recording_loader(*search_dirs):
         # 記録しつつ、本物の実装へ委譲する（内側のロジックもテストされる）。
         calls.append(tuple(search_dirs))
         return tag_utils.load_tag_translation_map(*search_dirs)
 
+    def recording_v1_loader(*search_dirs):
+        v1_calls.append(tuple(search_dirs))
+        return tag_utils.load_pixai_v1_translation_map(*search_dirs)
+
     monkeypatch.setattr(main_window, "load_tag_translation_map", recording_loader)
+    monkeypatch.setattr(main_window, "load_pixai_v1_translation_map", recording_v1_loader)
 
     mapping = main_window.MainWindow._load_shared_tag_translation_map(SimpleNamespace())
 
@@ -90,6 +96,11 @@ def test_shared_map_wiring_and_real_csv_parsing(monkeypatch, tmp_path):
         primary_root / constants.MODEL_DIR_NAME,
         resource_root / constants.MODEL_DIR_NAME,
     )]
+    # REQ-7: v1.0 は専用ディレクトリ群（v0.9 の定数を流用しない）。
+    assert v1_calls == [
+        (primary_root / constants.PIXAI_V1_DIR_NAME,
+         resource_root / constants.PIXAI_V1_DIR_NAME),
+    ]
 
     # 英語タグ（アンダースコア→空白）がキーになり、日本語は 1 列目に入る。
     assert set(mapping) == {"1girl", "solo", "blue eyes"}

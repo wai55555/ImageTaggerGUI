@@ -8,7 +8,7 @@
 ## Release title
 
 ```
-v2.0.0 — Reliability & data-safety overhaul / 堅牢性とデータ保護の全面改修
+v2.0.0 — PixAI Tagger v1.0 tag translations & reliability overhaul / PixAI Tagger v1.0 のタグ翻訳と堅牢性の全面改修
 ```
 
 ---
@@ -17,13 +17,36 @@ v2.0.0 — Reliability & data-safety overhaul / 堅牢性とデータ保護の�
 
 ## What's Changed / 主な変更
 
-v2.0.0 is an internal-quality release: the review loops' 129 UI/state/undo/data-safety findings and
-the remaining review-loop phases are merged. No new features or UI layout changes. Tag output,
-config keys and file layouts are unchanged, except for the corrections listed below.
+v2.0.0 is the release that adds PixAI Tagger v1.0 tag translations (the main feature),
+together with the review loops' 129 UI/state/undo/data-safety findings and the remaining
+review-loop phases. UI layout is unchanged. Tag output and config keys are unchanged,
+except for the corrections listed below.
 
-v2.0.0 は内部品質のリリースです。レビューループで確定した UI・状態管理・Undo・データ保護の
-指摘 129 件と、レビューループ側の残フェーズを取り込みました。新機能や UI レイアウトの変更は
-ありません。タグ出力・設定キー・ファイル配置は従来どおりで、以下に挙げる修正のみ挙動が変わります。
+v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビューループで確定した UI・
+状態管理・Undo・データ保護の指摘 129 件、レビューループ側の残フェーズを取り込んだ
+リリースです。UI レイアウトは変更していません。タグ出力・設定キーは従来どおりで、
+以下に挙げる修正のみ挙動が変わります。
+
+---
+
+### PixAI Tagger v1.0 tag translations / PixAI Tagger v1.0 のタグ翻訳
+- PixAI Tagger v1.0's tags can now be read in the app's display languages (Japanese, French,
+  German, Spanish, Russian, Simplified Chinese, Traditional Chinese and Korean).
+- Tags without a translation stay in English, and tags that were not translated in a given
+  language fall back to the English tag for that language only.
+- PixAI Tagger v0.9's translation display is unchanged; the existing shared translation map
+  is still used and only real v1.0 translations override it.
+- PixAI Tagger v1.0 is now the default model for new installs. A `model_id` already saved in
+  `config.ini` is not migrated, so existing users keep the model they selected.
+
+- PixAI Tagger v1.0 のタグを、アプリの表示言語（日本語・フランス語・ドイツ語・スペイン語・
+  ロシア語・簡体字中国語・繁体字中国語・韓国語）で読めるようにしました。
+- 翻訳が無いタグは英語のまま表示し、その言語だけ翻訳が無い場合はその言語だけ英語のタグへ
+  フォールバックします。
+- PixAI Tagger v0.9 の翻訳表示は従来どおりです。既存の共有翻訳マップを使い、v1.0 の実際の
+  翻訳がある箇所だけを上書きします。
+- 新規インストール時の既定モデルを PixAI Tagger v1.0 にしました。`config.ini` に保存済みの
+  `model_id` は移行しないため、既存ユーザーは選択中のモデルのままです。
 
 ---
 
@@ -112,14 +135,16 @@ v2.0.0 は内部品質のリリースです。レビューループで確定し�
 ---
 
 ## Notes / 注意
-- No new features or UI layout changes. Tag output, `config.ini` keys and file layouts are
-  unchanged except where this note lists a correction.
+- UI layout is unchanged. Tag output and `config.ini` keys are unchanged except where this
+  note lists a correction. Existing `config.ini` files are not migrated to the new default
+  model; only new installs start with PixAI Tagger v1.0.
 - `%LOCALAPPDATA%\ImageTaggerGUI` is used only when the install folder is not writable; nothing is
   migrated automatically. / 書き込み不可の環境でのみ使われ、自動移行はしません。
 - CI now runs lint/type/tests on every push to `dev`/`main` and on pull requests.
 
-- 新機能・UI レイアウト変更はありません。本注意で挙げた修正を除き、タグ出力・`config.ini` の
-  キー・ファイル配置は従来どおりです。
+- UI レイアウトは変更していません。本注意で挙げた修正を除き、タグ出力・`config.ini` の
+  キーは従来どおりです。既存の `config.ini` を新しい既定モデルへ移行することはせず、
+  PixAI Tagger v1.0 が既定になるのは新規インストール時だけです。
 - CI は `dev`/`main` への push と Pull Request で lint・型・テストを実行します。
 
 **Full changelog**: https://github.com/wai55555/ImageTaggerGUI/compare/v1.9.0...v2.0.0
