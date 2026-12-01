@@ -322,6 +322,10 @@ class AppSettings:
 # --- Config Utilities (from config_utils.py) ---
 from constants import BASE_DIR, CONFIG_PATH, MODEL_DIR_NAME
 
+# The model_id that pre-multi-model configs implicitly used. Kept as a named constant
+# because only the default changed to v1.0 (REQ-12); legacy configs still mean v0.9.
+_LEGACY_PIXAI_MODEL_ID = "pixai-tagger-v0.9"
+
 # REQ-B6(a): config.ini の read-modify-write（読む→変える→書く）を1つの
 # クリティカルセクションとして直列化するプロセス内ロック。粒度は config.ini 単位で、
 # 推論・DL 等の無関係な処理はブロックしない。RLock なので、ロックを保持したまま
@@ -488,6 +492,17 @@ def load_config() -> configparser.ConfigParser:
                 # される前に退避する（壊れた INI を利用者が修復できる状態を残す）。
                 _backup_config_file()
                 return get_default_config()
+            # REQ-12.2: a pre-multi-model config has `[Model] verified` and no model_id,
+            # so its implicit selection was v0.9. Changing the default must not silently
+            # switch those users to the new v1.0 model (and a download prompt).
+            # `verified` is never written by current defaults/save_config, so its mere
+            # presence identifies the legacy form; check the file, not the seeded parser.
+            if config.has_option('Model', 'verified') and not _file_declares_model_id(CONFIG_PATH):
+                config.set('Model', 'model_id', _LEGACY_PIXAI_MODEL_ID)
+                write_debug_log(
+                    "ConfigUtils: legacy [Model] verified without model_id; "
+                    f"keeping the implicit {_LEGACY_PIXAI_MODEL_ID}"
+                )
             write_debug_log(_get_string("ConfigUtils", "Config_File_Load_Success", CONFIG_PATH=CONFIG_PATH), _get_string)
         else:
             try:
@@ -496,6 +511,25 @@ def load_config() -> configparser.ConfigParser:
             except Exception as e:
                 write_debug_log(_get_string("ConfigUtils", "Config_File_Creation_Failed", e=e), _get_string)
         return config
+
+
+def _file_declares_model_id(path: Path) -> bool:
+    """True only when the file itself has a non-empty `[Model] model_id`.
+
+    `get_default_config()` seeds model_id with the new default before the file is read,
+    so the merged ConfigParser cannot answer this question.
+    """
+    raw = configparser.ConfigParser(interpolation=None)
+    try:
+        with path.open('r', encoding='utf-8') as handle:
+            raw.read_file(handle)
+    except (configparser.Error, OSError, UnicodeDecodeError) as e:
+        write_debug_log(
+            f"ConfigUtils: could not inspect {path.name} for a model_id: "
+            f"{type(e).__name__}: {e}"
+        )
+        return False
+    return bool(raw.get('Model', 'model_id', fallback='').strip())
 
 
 def _backup_config_file() -> None:
@@ -535,7 +569,7 @@ def _parse_verified_models(config: configparser.ConfigParser) -> dict[str, bool]
     """
     if config.has_option('Model', 'verified'):
         legacy_verified = _get_bool(config, 'Model', 'verified', False)
-        return {"pixai-tagger-v0.9": legacy_verified}
+        return {_LEGACY_PIXAI_MODEL_ID: legacy_verified}
 
     raw = config.get('Model', 'verified_models', fallback='')
     result: dict[str, bool] = {}

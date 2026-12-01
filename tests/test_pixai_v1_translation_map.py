@@ -396,3 +396,24 @@ def test_existing_config_model_id_is_not_migrated():
     settings = app_settings.load_settings(existing)
 
     assert settings.model.model_id == "pixai-tagger-v0.9"
+
+
+def test_legacy_verified_config_without_model_id_keeps_v09(isolated_app_config):
+    """マルチモデル以前の設定は暗黙の v0.9。新既定 v1.0 に切り替えない。"""
+    isolated_app_config.write_text("[Model]\nverified = True\n", encoding="utf-8")
+
+    settings = app_settings.load_settings(app_settings.load_config())
+
+    assert settings.model.model_id == "pixai-tagger-v0.9"
+    assert settings.model.verified_models == {"pixai-tagger-v0.9": True}
+
+
+def test_legacy_verified_config_with_explicit_model_id_keeps_that_choice(isolated_app_config):
+    """旧 verified が残っていても、ファイルに model_id があればそれを優先する。"""
+    isolated_app_config.write_text(
+        "[Model]\nmodel_id = pixai-tagger-v1.0\nverified = True\n", encoding="utf-8"
+    )
+
+    settings = app_settings.load_settings(app_settings.load_config())
+
+    assert settings.model.model_id == "pixai-tagger-v1.0"
