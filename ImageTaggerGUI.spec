@@ -56,14 +56,25 @@ _model_datas += [
 # the build into depending on the developer's local download state (the v0.9 trap).
 # config.i18n.delivery-manifest.json is bundled for runtime validation only (D-2).
 _pixai_v1_dir = os.path.join(_project_root, 'models', 'pixai-tagger-v1.0')
+_pixai_v1_files = (
+    'config.de.json', 'config.es.json', 'config.fr.json', 'config.jp.json',
+    'config.ko.json', 'config.ru.json', 'config.zh_CN.json', 'config.zh_TW.json',
+    'config.i18n.meta.json', 'config.i18n.delivery-manifest.json',
+)
+# A release must ship the complete delivery: silently dropping a missing file would
+# produce a build that falls back to English for part of the feature. Fail here instead.
+_missing_pixai_v1 = [
+    name for name in _pixai_v1_files
+    if not os.path.isfile(os.path.join(_pixai_v1_dir, name))
+]
+if _missing_pixai_v1:
+    raise SystemExit(
+        'ImageTaggerGUI.spec: missing PixAI Tagger v1.0 translation file(s): '
+        + ', '.join(_missing_pixai_v1)
+    )
 _model_datas += [
     (os.path.join(_pixai_v1_dir, name), os.path.relpath(_pixai_v1_dir, _project_root))
-    for name in (
-        'config.de.json', 'config.es.json', 'config.fr.json', 'config.jp.json',
-        'config.ko.json', 'config.ru.json', 'config.zh_CN.json', 'config.zh_TW.json',
-        'config.i18n.meta.json', 'config.i18n.delivery-manifest.json',
-    )
-    if os.path.isfile(os.path.join(_pixai_v1_dir, name))
+    for name in _pixai_v1_files
 ]
 
 

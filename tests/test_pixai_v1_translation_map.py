@@ -231,6 +231,19 @@ def test_broken_locale_json_only_disables_that_language(tmp_path):
     _assert_jp_ok_fr_falls_back(mapping)
 
 
+def test_empty_clone_cell_falls_back_to_english(tmp_path):
+    """部分破損した clone の空セルでタグ表示を消さない（v0.9 ローダと同じ扱い）。"""
+    root = _build_delivery(
+        tmp_path / "v1",
+        BASE_TAGS,
+        {"jp": ["1人の女の子", "", "solo"]},
+    )
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    assert mapping["long hair"][0] == "long hair"
+
+
 # ---------------------------------------------------------------------------
 # REQ-9.9: merge into the shared map
 # ---------------------------------------------------------------------------

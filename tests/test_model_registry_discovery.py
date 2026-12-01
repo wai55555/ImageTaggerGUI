@@ -8,6 +8,7 @@ discover_models() 本体**である。スキーマ不正・重複・manual_downl
 """
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,6 +87,15 @@ def test_unknown_model_id_fallback_stays_the_v09_pseudo_entry(models_dirs):
 
     assert fallback.model_id == "pixai-tagger-v0.9"
     assert fallback.config == model_registry._PIXAI_CONFIG
+
+    # 実際の解決経路（設定に古い/隠れた model_id が残っている場合）も確認する。
+    import main_window
+
+    window = SimpleNamespace(settings=SimpleNamespace(model=SimpleNamespace(model_id="removed-model")))
+    entry = main_window.MainWindow._current_model_entry(window)
+
+    assert entry.model_id == "pixai-tagger-v0.9"
+    assert window.settings.model.model_id == "pixai-tagger-v0.9"
 
 
 def test_model_dir_is_the_user_writable_models_dir(models_dirs):

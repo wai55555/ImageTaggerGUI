@@ -566,7 +566,10 @@ def load_pixai_v1_translation_map(
         english_tag = raw_english.strip().replace("_", " ")
         values: list[str] = []
         for tags in locale_tags:
-            if tags is not None and tags[index] != raw_english:
+            # A blank cell is not a usable translation (a partially broken clone could
+            # otherwise erase the label). Treat it like the English fallback, as the
+            # v0.9 loader does.
+            if tags is not None and tags[index] != raw_english and tags[index].strip():
                 values.append(tags[index])
             else:
                 values.append(english_tag)

@@ -421,6 +421,9 @@ class MainWindow(QMainWindow):
         self._report_storage_location()
         self._report_vlm_config_problems()
         self.tag_translation_map = self._load_shared_tag_translation_map()
+        # REQ-8: remember the state the map was built from, so the first tagging run
+        # does not re-parse every v1.0 clone just because the stamp started as None.
+        self._tag_map_stamp = self._shared_tag_csv_stamp()
         # REQ-8D.1 / R16-1: config 由来の存在しないフォルダを作り直さない。
         self.reload_image_list(create_missing=False)
         self.reload_tags_only()
@@ -493,6 +496,12 @@ class MainWindow(QMainWindow):
                 v1_dir / "config.i18n.meta.json",
                 v1_dir / "config.i18n.delivery-manifest.json",
             ))
+            # A repaired/replaced clone must also be picked up, not only the download
+            # completion files (the clones are read by the same loader).
+            paths.extend(
+                v1_dir / f"config.{locale}.json"
+                for locale in tag_utils._TRANSLATION_LANGUAGE_SUFFIXES
+            )
         return tuple(self._path_stamp(path) for path in paths)
 
     def _refresh_shared_tag_translation_map(self, *, force: bool = False) -> bool:
@@ -1724,6 +1733,7 @@ class MainWindow(QMainWindow):
             
             # Reload tag translation map as files are now available
             self.tag_translation_map = self._load_shared_tag_translation_map()
+            self._tag_map_stamp = self._shared_tag_csv_stamp()
             
             # Update UI with new translation map
             self.display_current_tag_page()

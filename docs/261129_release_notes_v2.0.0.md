@@ -32,19 +32,19 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
 ### PixAI Tagger v1.0 tag translations / PixAI Tagger v1.0 のタグ翻訳
 - PixAI Tagger v1.0's tags can now be read in the app's display languages (Japanese, French,
   German, Spanish, Russian, Simplified Chinese, Traditional Chinese and Korean).
-- Tags without a translation stay in English, and tags that were not translated in a given
-  language fall back to the English tag for that language only.
-- PixAI Tagger v0.9's translation display is unchanged; the existing shared translation map
-  is still used and only real v1.0 translations override it.
+- When v1.0 has no translation for a tag in a language, the app keeps an existing v0.9
+  translation for that tag when one exists, and shows the English tag otherwise.
+- The translation map is shared by all models: overlapping tags may therefore show a v1.0
+  translation even when a v0.9 model is selected. Other v0.9 translations are unchanged.
 - PixAI Tagger v1.0 is now the default model for new installs. A `model_id` already saved in
   `config.ini` is not migrated, so existing users keep the model they selected.
 
 - PixAI Tagger v1.0 のタグを、アプリの表示言語（日本語・フランス語・ドイツ語・スペイン語・
   ロシア語・簡体字中国語・繁体字中国語・韓国語）で読めるようにしました。
-- 翻訳が無いタグは英語のまま表示し、その言語だけ翻訳が無い場合はその言語だけ英語のタグへ
-  フォールバックします。
-- PixAI Tagger v0.9 の翻訳表示は従来どおりです。既存の共有翻訳マップを使い、v1.0 の実際の
-  翻訳がある箇所だけを上書きします。
+- v1.0 にその言語の翻訳が無いタグは、v0.9 の翻訳があればそれを残し、無ければ英語のタグを
+  表示します。
+- 翻訳マップは全モデル共有のため、v0.9 モデルを選んでいても重複するタグは v1.0 の翻訳で
+  表示されることがあります。それ以外の v0.9 の翻訳表示は従来どおりです。
 - 新規インストール時の既定モデルを PixAI Tagger v1.0 にしました。`config.ini` に保存済みの
   `model_id` は移行しないため、既存ユーザーは選択中のモデルのままです。
 

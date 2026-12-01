@@ -55,6 +55,9 @@ class ModelModeController:
         """Refresh tag labels from the shared PixAI translations for the active model."""
         mw = self.mw
         mw.tag_translation_map = mw._load_shared_tag_translation_map()
+        # REQ-8: direct loads also record what they were built from, or the next
+        # _refresh_shared_tag_translation_map() would parse the v1.0 clones again.
+        mw._tag_map_stamp = mw._shared_tag_csv_stamp()
         mw.display_current_tag_page()
         mw._display_image_tag_page()
         mw.grid_view_widget.set_tag_display_language(mw._tag_display_language, mw.tag_translation_map)
