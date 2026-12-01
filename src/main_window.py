@@ -478,7 +478,12 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _is_v1_english_fallback(value: str, english_tag: str) -> bool:
         """True when a v1.0 cell is just the English tag in another spelling."""
-        return value.strip().replace("_", " ").casefold() == english_tag.strip().casefold()
+        def normalize(text: str) -> str:
+            # Collapse every whitespace run (full-width included) as well as `_`, so
+            # "Krita  (medium)" / "Krita_(medium)" both count as the English tag.
+            return tag_utils.normalize_tag_whitespace(text.replace("_", " ")).casefold()
+
+        return normalize(value) == normalize(english_tag)
 
     @staticmethod
     def _path_stamp(path: Path) -> tuple[bool, float]:

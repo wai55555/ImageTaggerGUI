@@ -277,7 +277,7 @@ def test_v1_overrides_only_real_translations_on_top_of_v09(monkeypatch):
         "1girl": ["v1-jp", "1girl"] + ["1girl"] * 6,
         "only-v1": ["v1"] * 8,
         # clone に英語のまま残ったセル（大文字・アンダースコア違い）。
-        "krita (medium)": ["Krita (medium)"] * 8,
+        "krita (medium)": ["Krita_(medium)"] * 8,
     }
     monkeypatch.setattr(main_window, "load_tag_translation_map", lambda *args: dict(v09))
     monkeypatch.setattr(main_window, "load_pixai_v1_translation_map", lambda *args: dict(v1))
@@ -292,6 +292,9 @@ def test_v1_overrides_only_real_translations_on_top_of_v09(monkeypatch):
     assert mapping["only-v1"] == ["v1"] * 8    # v1.0 にしかないキーは追加される
     # 大文字/アンダースコアだけ違う英語表記はフォールバック扱いで v0.9 を消さない。
     assert mapping["krita (medium)"][0] == "v09-jp"
+    # 空白連続・全角空白も同じに扱う（正規化の単体確認）。
+    assert main_window.MainWindow._is_v1_english_fallback("Krita  (medium)", "krita (medium)")
+    assert main_window.MainWindow._is_v1_english_fallback("Krita　(medium)", "krita (medium)")
 
 
 # ---------------------------------------------------------------------------
