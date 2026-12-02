@@ -63,10 +63,18 @@ class ModelModeController:
         stamp = mw._shared_tag_csv_stamp()
         if mw.tag_translation_map and mw._tag_map_stamp == stamp:
             return
+        previous_stamp = mw._tag_map_stamp
         # Capture before loading, like _refresh_shared_tag_translation_map(), so a
         # clone that changes during the load is picked up by the next refresh.
         mw._tag_map_stamp = stamp
-        mw.tag_translation_map = mw._load_shared_tag_translation_map()
+        new_map = mw._load_shared_tag_translation_map()
+        if not new_map:
+            # Same semantics as _refresh_shared_tag_translation_map(): an empty read
+            # neither replaces the working translations nor counts as "checked", so the
+            # next refresh (or model switch) retries instead of keeping a stale map.
+            mw._tag_map_stamp = previous_stamp
+            return
+        mw.tag_translation_map = new_map
         mw.display_current_tag_page()
         mw._display_image_tag_page()
         mw.grid_view_widget.set_tag_display_language(mw._tag_display_language, mw.tag_translation_map)

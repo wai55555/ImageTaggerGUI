@@ -642,6 +642,45 @@ def test_empty_load_retries_once_and_then_waits_for_a_file_change(monkeypatch, t
 
 
 # ---------------------------------------------------------------------------
+# 失敗時は既存のマップとスタンプを保持し、全経路で同じ意味論にする
+# ---------------------------------------------------------------------------
+
+
+def test_forced_refresh_keeps_the_current_map_when_the_load_fails(monkeypatch, tmp_path):
+    """ダウンロード完了経路: 空振りで既存の訳を空マップに置き換えない。"""
+    window, _v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    working = {"1girl": ["1人の女の子"] + ["1girl"] * 7}
+    window.tag_translation_map = dict(working)
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    window._load_shared_tag_translation_map = lambda: load_calls.append(1) or {}
+
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window, force=True) is False
+    assert window.tag_translation_map == working
+    assert len(load_calls) == 1
+
+
+def test_model_switch_keeps_the_map_and_the_stamp_when_the_load_fails(monkeypatch, tmp_path):
+    window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    working = {"1girl": ["1人の女の子"] + ["1girl"] * 7}
+    window.tag_translation_map = dict(working)
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    window._load_shared_tag_translation_map = lambda: load_calls.append(1) or {}
+    controller = model_mode_controller.ModelModeController(window)
+
+    v1_dir.mkdir(parents=True)
+    (v1_dir / "config.json").write_text("{}", encoding="utf-8")
+    stamp_before = window._tag_map_stamp
+    controller._reload_translation_map()
+
+    # 空マップで既存の訳を潰さず、スタンプも消費しない。
+    assert window.tag_translation_map == working
+    assert window._tag_map_stamp == stamp_before
+    # スタンプがずれたままなので、次の _refresh が同じ状態でもう一度試す。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    assert len(load_calls) == 2
+
+
+# ---------------------------------------------------------------------------
 # REQ-12: default model and fallback
 # ---------------------------------------------------------------------------
 

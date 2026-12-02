@@ -1761,15 +1761,11 @@ class MainWindow(QMainWindow):
             self.settings.model.verified_models = load_settings(config).model.verified_models
             self._check_model_status_and_update_ui() # On success, check status to show "TAG" button
             
-            # Reload tag translation map as files are now available. Capture the stamp
-            # first so a change during the load is still detected by the next refresh.
-            self._tag_map_stamp = self._shared_tag_csv_stamp()
-            self.tag_translation_map = self._load_shared_tag_translation_map()
-            
-            # Update UI with new translation map
-            self.display_current_tag_page()
-            self._display_image_tag_page()
-            self.grid_view_widget.set_tag_display_language(self._tag_display_language, self.tag_translation_map)
+            # Reload the tag translation map now that the files are available. force=True
+            # because the stamp may already match what was captured before the download;
+            # if the read comes back empty, the previous map and stamp are kept so the
+            # next refresh retries instead of leaving the UI with no translations.
+            self._refresh_shared_tag_translation_map(force=True)
         else:
             self.update_log(self.locale_manager.get_string("MainWindow", "Model_Download_Failed"), "red")
             self._check_model_status_and_update_ui(force_download=True) # On failure/stop, force "Download" button
