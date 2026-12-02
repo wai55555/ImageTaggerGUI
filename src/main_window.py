@@ -550,14 +550,18 @@ class MainWindow(QMainWindow):
         """Load the shared map for `stamp`, sharing one retry budget per file state.
 
         Both reload entry points use this (the periodic refresh and the model switch),
-        so a delivery that keeps coming back empty is re-read at most twice per file
-        state no matter which entry point tries first.
+        so a delivery that keeps coming back empty is read at most twice in a row per
+        file state no matter which entry point tries first. After that the state is
+        abandoned and only retried once per cooldown window.
 
         Returns None when the read produced nothing: the caller must then keep the
         current map. `_tag_map_stamp` is left unchanged in that case so the next call
         retries; after the second empty result the stamp is recorded as abandoned
-        instead, which stops the reload from running after every batch.
+        instead, which stops the reload from running after every batch. A read that was
+        itself the cooldown retry goes straight back to abandoned, so one window costs
+        exactly one read.
         """
+        was_abandoned = self._tag_map_abandoned_stamp == stamp
         previous_stamp = self._tag_map_stamp
         # Capture before loading, so a clone that changes during the load is picked up
         # by the next refresh.
@@ -568,17 +572,17 @@ class MainWindow(QMainWindow):
             self._tag_map_abandoned_stamp = None
             self._tag_map_abandoned_at = None
             return new_map
-        if self._tag_map_retry_stamp == stamp:
-            # The same state already produced an empty map twice, so the delivery is
-            # broken rather than momentarily unreadable. Stop re-reading the whole
-            # delivery after every batch; a file change (or the retry cooldown below)
-            # still retries.
+        if was_abandoned or self._tag_map_retry_stamp == stamp:
+            # Either the same state already produced an empty map twice, or this read
+            # was the one retry the cooldown allowed. Both mean the delivery is broken
+            # rather than momentarily unreadable: stop re-reading the whole delivery
+            # after every batch and restart the quiet period.
             self._tag_map_stamp = stamp
             self._tag_map_retry_stamp = None
             self._tag_map_abandoned_stamp = stamp
             self._tag_map_abandoned_at = time.monotonic()
             write_debug_log(
-                "tag translations: the shared map is still empty after two reads of the "
+                "tag translations: the shared map is still empty after retrying the "
                 "same files; pausing reload attempts until a file changes or the "
                 f"{_TAG_MAP_RETRY_COOLDOWN_SECONDS:.0f}s retry cooldown expires"
             )
