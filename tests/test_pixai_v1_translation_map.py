@@ -288,6 +288,27 @@ def test_reordered_clone_fails_the_manifest_hash_and_only_disables_itself(monkey
 
 
 # ---------------------------------------------------------------------------
+# clone セルは格納前に strip する
+# ---------------------------------------------------------------------------
+
+
+def test_padded_clone_cell_is_stored_stripped(tmp_path):
+    """前後空白付きのセルが空白込みでマップに入らない（v0.9 ローダと同じ扱い）。"""
+    root = _build_delivery(
+        tmp_path / "v1",
+        BASE_TAGS,
+        {"jp": ["  1人の女の子  ", "\t長い髪\n", "   "]},
+    )
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    assert mapping["1girl"][0] == "1人の女の子"
+    assert mapping["long hair"][0] == "長い髪"
+    # 空白だけのセルは翻訳ではなく英語フォールバックのまま。
+    assert mapping["solo"][0] == "solo"
+
+
+# ---------------------------------------------------------------------------
 # REQ-9.9: merge into the shared map
 # ---------------------------------------------------------------------------
 

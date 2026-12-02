@@ -651,9 +651,12 @@ def load_pixai_v1_translation_map(
         for tags in locale_tags:
             # A blank cell is not a usable translation (a partially broken clone could
             # otherwise erase the label). Treat it like the English fallback, as the
-            # v0.9 loader does.
-            if tags is not None and tags[index] != raw_english and tags[index].strip():
-                values.append(tags[index])
+            # v0.9 loader does. The cell is stored stripped: the v0.9 loader strips its
+            # cells too, and a padded v1.0-only key would reach the UI with whitespace
+            # no normalisation step removes.
+            cell = tags[index].strip() if tags is not None else ""
+            if cell and cell != raw_english.strip():
+                values.append(cell)
             else:
                 values.append(english_tag)
         mapping[english_tag] = values
