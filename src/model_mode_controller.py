@@ -54,9 +54,18 @@ class ModelModeController:
     def _reload_translation_map(self) -> None:
         """Refresh tag labels from the shared PixAI translations for the active model."""
         mw = self.mw
-        # REQ-8: capture before loading, like _refresh_shared_tag_translation_map(), so a
+        # REQ-8: only rebuild when a source file appeared/was updated. on_model_changed()
+        # also runs for display-only switches (the VLM toggle passes seed_defaults=False)
+        # and on startup right after initial_load() already built the map, so reloading
+        # unconditionally re-read the whole delivery on the UI thread for nothing.
+        # An empty current map still reloads: that is the state a failed/never-completed
+        # load leaves behind, and it must stay retryable.
+        stamp = mw._shared_tag_csv_stamp()
+        if mw.tag_translation_map and mw._tag_map_stamp == stamp:
+            return
+        # Capture before loading, like _refresh_shared_tag_translation_map(), so a
         # clone that changes during the load is picked up by the next refresh.
-        mw._tag_map_stamp = mw._shared_tag_csv_stamp()
+        mw._tag_map_stamp = stamp
         mw.tag_translation_map = mw._load_shared_tag_translation_map()
         mw.display_current_tag_page()
         mw._display_image_tag_page()

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import app_settings
 import constants
 import main_window
+import model_mode_controller
 import tag_utils
 
 ORDER = list(tag_utils._TRANSLATION_LANGUAGE_SUFFIXES)
@@ -513,7 +514,8 @@ def test_normalised_key_collision_keeps_the_later_row(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _stamp_window(monkeypatch, tmp_path):
+def _patch_translation_constants(monkeypatch, tmp_path) -> Path:
+    """翻訳ファイルの探索先を空のテンポラリへ向け、v1.0 ディレクトリを返す。"""
     user_models = tmp_path / "models"
     resource_models = tmp_path / "resource_models"
     monkeypatch.setattr(constants, "MODELS_DIR", user_models)
@@ -521,6 +523,11 @@ def _stamp_window(monkeypatch, tmp_path):
     monkeypatch.setattr(
         constants, "MODEL_PATH", user_models / constants.MODEL_DIR_NAME / "model.onnx"
     )
+    return user_models / constants.PIXAI_V1_DIR_NAME
+
+
+def _stamp_window(monkeypatch, tmp_path):
+    v1_dir = _patch_translation_constants(monkeypatch, tmp_path)
 
     load_calls: list[int] = []
 
@@ -539,7 +546,6 @@ def _stamp_window(monkeypatch, tmp_path):
         _load_shared_tag_translation_map=fake_load,
     )
     window._shared_tag_csv_stamp = lambda: main_window.MainWindow._shared_tag_csv_stamp(window)
-    v1_dir = user_models / constants.PIXAI_V1_DIR_NAME
     return window, v1_dir, load_calls
 
 
@@ -561,6 +567,47 @@ def test_v1_file_appearance_and_update_change_the_reload_stamp(monkeypatch, tmp_
     target = v1_dir / "config.json"
     os.utime(target, (target.stat().st_atime, target.stat().st_mtime + 60))
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is True
+    assert len(load_calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# モデル切替は翻訳ファイルが変わったときだけ読み直す
+# ---------------------------------------------------------------------------
+
+
+def test_model_switch_reloads_only_when_the_translation_files_change(monkeypatch, tmp_path):
+    window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    controller = model_mode_controller.ModelModeController(window)
+
+    # 初回（スタンプ未記録・マップ空）は読む。
+    controller._reload_translation_map()
+    assert len(load_calls) == 1
+
+    # ファイルが変わっていないモデル切替（VLM トグル等）では読み直さない。
+    controller._reload_translation_map()
+    assert len(load_calls) == 1
+
+    # 正本が現れた／更新されたら読み直す。
+    v1_dir.mkdir(parents=True)
+    (v1_dir / "config.json").write_text("{}", encoding="utf-8")
+    controller._reload_translation_map()
+    assert len(load_calls) == 2
+
+
+def test_model_switch_retries_while_the_map_is_empty(monkeypatch, tmp_path):
+    window, _v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+
+    def empty_load():
+        load_calls.append(1)
+        return {}
+
+    window._load_shared_tag_translation_map = empty_load
+    controller = model_mode_controller.ModelModeController(window)
+
+    controller._reload_translation_map()
+    controller._reload_translation_map()
+
+    # 空マップは「適用済み」ではないので、スタンプが同じでも再試行する。
     assert len(load_calls) == 2
 
 
