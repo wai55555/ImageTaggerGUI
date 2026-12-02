@@ -503,7 +503,22 @@ class MainWindow(QMainWindow):
         in the same session, config.json / meta / manifest appear under the v1.0
         directory and the map has to be rebuilt without restarting the app.
         """
-        paths = [constants.MODEL_PATH.parent / "selected_tags.csv"]
+        # load_tag_translation_map() searches these directories in order for
+        # `selected_tags.csv` AND the per-language `selected_tags_<lang>.csv`. Every file
+        # it may read belongs in the stamp: a language CSV that is not covered here can
+        # be replaced without the reload check noticing.
+        v09_dirs = (
+            constants.MODEL_PATH.parent,
+            constants.MODELS_DIR / constants.MODEL_DIR_NAME,
+            constants.MODELS_RESOURCE_DIR / constants.MODEL_DIR_NAME,
+        )
+        paths: list[Path] = []
+        for directory in dict.fromkeys(v09_dirs):  # 重複除去（順序は保つ）
+            paths.append(directory / "selected_tags.csv")
+            paths.extend(
+                directory / f"selected_tags_{locale}.csv"
+                for locale in tag_utils._TRANSLATION_LANGUAGE_SUFFIXES
+            )
         for root in (constants.MODELS_DIR, constants.MODELS_RESOURCE_DIR):
             v1_dir = root / constants.PIXAI_V1_DIR_NAME
             paths.extend((

@@ -681,6 +681,34 @@ def test_model_switch_keeps_the_map_and_the_stamp_when_the_load_fails(monkeypatc
 
 
 # ---------------------------------------------------------------------------
+# v0.9 の言語別 CSV の置き換えもスタンプで検知する
+# ---------------------------------------------------------------------------
+
+
+def test_replacing_a_language_csv_triggers_a_reload(monkeypatch, tmp_path):
+    window, _v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    controller = model_mode_controller.ModelModeController(window)
+
+    controller._reload_translation_map()
+    assert len(load_calls) == 1
+    # 何も変わっていなければ（VLM トグル等）読み直さない。
+    controller._reload_translation_map()
+    assert len(load_calls) == 1
+
+    v09_dir = tmp_path / "models" / constants.MODEL_DIR_NAME
+    v09_dir.mkdir(parents=True)
+    csv_path = v09_dir / "selected_tags_jp.csv"
+    csv_path.write_text("1人の女の子\n", encoding="utf-8")
+    controller._reload_translation_map()
+    assert len(load_calls) == 2
+
+    # 同一ファイルの差し替え（mtime 更新）も拾う。
+    os.utime(csv_path, (csv_path.stat().st_atime, csv_path.stat().st_mtime + 60))
+    controller._reload_translation_map()
+    assert len(load_calls) == 3
+
+
+# ---------------------------------------------------------------------------
 # REQ-12: default model and fallback
 # ---------------------------------------------------------------------------
 
