@@ -1,6 +1,6 @@
 {
   "schema": "pixai-tagger-i18n-delivery/1",
-  "generated_at": "2026-12-02T00:21:26+00:00",
+  "generated_at": "2026-12-02T00:34:20+00:00",
   "base": {
     "name": "config.json",
     "bytes": 693918,
@@ -22,8 +22,8 @@
     },
     {
       "name": "config.fr.json",
-      "bytes": 741411,
-      "sha256": "8fb9d0b569476bcd06dd009b24c39fc6bdf1e296480c0919281a485693b9d6f0",
+      "bytes": 741420,
+      "sha256": "ce85e7b65cb1a14b4a9aa92335d7187f8844b23112eddeaae378186723a4e73a",
       "lines": 30972
     },
     {
