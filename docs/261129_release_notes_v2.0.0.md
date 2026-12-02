@@ -36,8 +36,9 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
   translation for that tag when one exists, and shows the English tag otherwise.
 - The translation map is shared by all models: overlapping tags may therefore show a v1.0
   translation even when a v0.9 model is selected. Other v0.9 translations are unchanged.
-- PixAI Tagger v1.0 is now the default model for new installs. A `model_id` already saved in
-  `config.ini` is not migrated, so existing users keep the model they selected.
+- PixAI Tagger v1.0 is now the default model for new installs and for configurations that
+  do not store a `model_id`. A saved `model_id` is not migrated. Pre-multi-model configs
+  that only have `[Model] verified` keep their implicit v0.9 model.
 
 - PixAI Tagger v1.0 のタグを、アプリの表示言語（日本語・フランス語・ドイツ語・スペイン語・
   ロシア語・簡体字中国語・繁体字中国語・韓国語）で読めるようにしました。
@@ -45,8 +46,9 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
   表示します。
 - 翻訳マップは全モデル共有のため、v0.9 モデルを選んでいても重複するタグは v1.0 の翻訳で
   表示されることがあります。それ以外の v0.9 の翻訳表示は従来どおりです。
-- 新規インストール時の既定モデルを PixAI Tagger v1.0 にしました。`config.ini` に保存済みの
-  `model_id` は移行しないため、既存ユーザーは選択中のモデルのままです。
+- 新規インストール時と、`model_id` が保存されていない設定では PixAI Tagger v1.0 が
+  既定になります。保存済みの `model_id` は移行しません。マルチモデル以前の
+  `[Model] verified` だけを持つ設定は、暗黙の v0.9 を維持します。
 
 ---
 
@@ -137,14 +139,16 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
 ## Notes / 注意
 - UI layout is unchanged. Tag output and `config.ini` keys are unchanged except where this
   note lists a correction. Existing `config.ini` files are not migrated to the new default
-  model; only new installs start with PixAI Tagger v1.0.
+  model; they use v1.0 only when no `model_id` is stored, except legacy verified-only
+  configs which keep v0.9.
 - `%LOCALAPPDATA%\ImageTaggerGUI` is used only when the install folder is not writable; nothing is
   migrated automatically. / 書き込み不可の環境でのみ使われ、自動移行はしません。
 - CI now runs lint/type/tests on every push to `dev`/`main` and on pull requests.
 
 - UI レイアウトは変更していません。本注意で挙げた修正を除き、タグ出力・`config.ini` の
   キーは従来どおりです。既存の `config.ini` を新しい既定モデルへ移行することはせず、
-  PixAI Tagger v1.0 が既定になるのは新規インストール時だけです。
+  `model_id` が保存されていない場合だけ v1.0 を使います（旧 `[Model] verified` のみの
+  設定は v0.9 を維持）。
 - CI は `dev`/`main` への push と Pull Request で lint・型・テストを実行します。
 
 **Full changelog**: https://github.com/wai55555/ImageTaggerGUI/compare/v1.9.0...v2.0.0

@@ -54,10 +54,10 @@ class ModelModeController:
     def _reload_translation_map(self) -> None:
         """Refresh tag labels from the shared PixAI translations for the active model."""
         mw = self.mw
-        mw.tag_translation_map = mw._load_shared_tag_translation_map()
-        # REQ-8: direct loads also record what they were built from, or the next
-        # _refresh_shared_tag_translation_map() would parse the v1.0 clones again.
+        # REQ-8: capture before loading, like _refresh_shared_tag_translation_map(), so a
+        # clone that changes during the load is picked up by the next refresh.
         mw._tag_map_stamp = mw._shared_tag_csv_stamp()
+        mw.tag_translation_map = mw._load_shared_tag_translation_map()
         mw.display_current_tag_page()
         mw._display_image_tag_page()
         mw.grid_view_widget.set_tag_display_language(mw._tag_display_language, mw.tag_translation_map)

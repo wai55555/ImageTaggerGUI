@@ -420,10 +420,11 @@ class MainWindow(QMainWindow):
         """Performs the initial loading of images and tags after the main window is shown."""
         self._report_storage_location()
         self._report_vlm_config_problems()
-        self.tag_translation_map = self._load_shared_tag_translation_map()
-        # REQ-8: remember the state the map was built from, so the first tagging run
-        # does not re-parse every v1.0 clone just because the stamp started as None.
+        # REQ-8: capture the stamp BEFORE loading. If a clone changes while the map is
+        # being read, the post-load state must not be recorded as "already applied" -
+        # the next refresh has to see the difference and reload.
         self._tag_map_stamp = self._shared_tag_csv_stamp()
+        self.tag_translation_map = self._load_shared_tag_translation_map()
         # REQ-8D.1 / R16-1: config 由来の存在しないフォルダを作り直さない。
         self.reload_image_list(create_missing=False)
         self.reload_tags_only()
@@ -1743,9 +1744,10 @@ class MainWindow(QMainWindow):
             self.settings.model.verified_models = load_settings(config).model.verified_models
             self._check_model_status_and_update_ui() # On success, check status to show "TAG" button
             
-            # Reload tag translation map as files are now available
-            self.tag_translation_map = self._load_shared_tag_translation_map()
+            # Reload tag translation map as files are now available. Capture the stamp
+            # first so a change during the load is still detected by the next refresh.
             self._tag_map_stamp = self._shared_tag_csv_stamp()
+            self.tag_translation_map = self._load_shared_tag_translation_map()
             
             # Update UI with new translation map
             self.display_current_tag_page()
