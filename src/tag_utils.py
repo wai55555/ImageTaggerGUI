@@ -328,12 +328,22 @@ def _json_fingerprint(value: Any) -> str:
     ).hexdigest()
 
 
+# json raises RecursionError (not a ValueError) for deeply nested input, and every
+# caller of these loaders runs on the UI thread with no surrounding try, so a single
+# hand-crafted file would take the whole window down. Handle it like any other parse
+# failure. MemoryError is deliberately NOT caught: a real out-of-memory condition is
+# not recoverable by falling back to English, and swallowing it would leave the
+# process in an unknown state.
+_JSON_READ_ERRORS = (OSError, ValueError, RecursionError)
+_JSON_PARSE_ERRORS = (ValueError, UnicodeDecodeError, RecursionError)
+
+
 def _read_json_object(path: Path, label: str) -> dict[str, Any] | None:
     """Read a JSON object, logging (not raising) on missing/broken/non-object files."""
     try:
         with path.open("r", encoding="utf-8") as handle:
             data: Any = json.load(handle)
-    except (OSError, ValueError) as e:
+    except _JSON_READ_ERRORS as e:
         # json.JSONDecodeError and UnicodeDecodeError are both ValueErrors, so a
         # truncated download / wrong encoding is isolated here.
         write_debug_log(f"pixai v1 translations: could not read {label} {path}: {type(e).__name__}: {e}")
@@ -439,7 +449,7 @@ def _load_validated_pixai_v1_locale(
 
     try:
         clone: Any = json.loads(clone_raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as e:
+    except _JSON_PARSE_ERRORS as e:
         write_debug_log(
             f"pixai v1 translations: could not parse {clone_path.name}: "
             f"{type(e).__name__}: {e}; falling back to English for {locale}"
@@ -473,7 +483,7 @@ def _load_validated_pixai_v1_locale(
     actual_split_sha = ""
     try:
         actual_split_sha = _json_fingerprint(clone.get("tags_split"))
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, RecursionError) as e:
         # json.loads accepts lone surrogates, but UTF-8 encoding them for the digest
         # raises. Isolate the failure to this language instead of aborting the map.
         write_debug_log(
@@ -606,7 +616,7 @@ def load_pixai_v1_translation_map(
 
     try:
         base = json.loads(base_raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as e:
+    except _JSON_PARSE_ERRORS as e:
         write_debug_log(
             f"pixai v1 translations: could not parse {base_path}: {type(e).__name__}: {e}"
         )

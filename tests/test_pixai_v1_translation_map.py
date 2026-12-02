@@ -131,6 +131,10 @@ def _resync_manifest(root: Path) -> None:
     _write_json(manifest_path, manifest)
 
 
+# json の再帰上限を確実に超える深さ（Python 既定の再帰上限は 1000）。
+_DEEP_JSON = '{"a":' * 3000 + "1" + "}" * 3000
+
+
 def _capture_logs(monkeypatch) -> list[str]:
     logs: list[str] = []
     monkeypatch.setattr(tag_utils, "write_debug_log", lambda message, *a, **k: logs.append(str(message)))
@@ -364,6 +368,59 @@ def test_non_integer_meta_tag_count_is_logged_and_keeps_the_map(monkeypatch, tmp
 
     assert mapping["1girl"][0] == "1人の女の子"
     assert any("is not an integer" in line for line in logs)
+
+
+# ---------------------------------------------------------------------------
+# 深いネストの RecursionError を各境界で隔離する
+# ---------------------------------------------------------------------------
+
+
+def test_recursion_error_while_reading_meta_is_logged(monkeypatch, tmp_path):
+    """RecursionError は ValueError ではないので、明示的に拾わないと伝播する。"""
+    meta_path = tmp_path / "meta.json"
+    meta_path.write_text(_DEEP_JSON, encoding="utf-8")
+    logs = _capture_logs(monkeypatch)
+
+    assert tag_utils._read_json_object(meta_path, "i18n meta") is None
+    assert any("could not read i18n meta" in line for line in logs)
+
+
+def test_recursion_error_while_parsing_a_clone_only_disables_that_language(tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+    (root / "config.fr.json").write_text(_DEEP_JSON, encoding="utf-8")
+    _resync_manifest(root)
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    _assert_jp_ok_fr_falls_back(mapping)
+
+
+def test_recursion_error_while_parsing_the_base_disables_the_whole_map(tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS})
+    (root / "config.json").write_text(_DEEP_JSON, encoding="utf-8")
+    _resync_manifest(root)  # base の照合は通るので、パース境界だけが残る
+
+    assert tag_utils.load_pixai_v1_translation_map(root) == {}
+
+
+def test_recursion_error_from_the_fingerprint_only_disables_that_language(monkeypatch, tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+
+    # 全言語の tags_split は同じ値なので、2 回目（ORDER の 2 番目＝fr）だけ落とす。
+    original = tag_utils._json_fingerprint
+    calls = {"count": 0}
+
+    def too_deep(value):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise RecursionError("maximum recursion depth exceeded")
+        return original(value)
+
+    monkeypatch.setattr(tag_utils, "_json_fingerprint", too_deep)
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    _assert_jp_ok_fr_falls_back(mapping)
 
 
 # ---------------------------------------------------------------------------
