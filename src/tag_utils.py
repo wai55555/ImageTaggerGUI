@@ -389,7 +389,8 @@ def _load_validated_pixai_v1_locale(
     (c) the clone's `tags_split` fingerprint matches meta, (d) meta's language
     matches the filename. The delivery manifest's per-file SHA-256 is checked last
     so a clone whose rows were reordered (same count/split) cannot silently pair
-    every index with the wrong base tag.
+    every index with the wrong base tag; a clone the manifest does not describe is
+    unverifiable and falls back as well.
     """
     if not isinstance(locale_entry, dict):
         write_debug_log(
@@ -490,28 +491,36 @@ def _load_validated_pixai_v1_locale(
     # Manifest validation last: a reordered clone keeps the same tag count and
     # tags_split fingerprint, so only the whole-file hash can catch the misalignment.
     manifest_entry = manifest_files.get(clone_path.name)
-    if manifest_entry is not None:
-        expected_file_bytes = manifest_entry.get("bytes")
-        expected_file_sha = manifest_entry.get("sha256")
-        if (
-            not isinstance(expected_file_bytes, int)
-            or isinstance(expected_file_bytes, bool)
-            or not isinstance(expected_file_sha, str)
-            or not expected_file_sha
-        ):
-            write_debug_log(
-                f"pixai v1 translations: manifest entry for {clone_path.name} is invalid; "
-                f"falling back to English for {locale}"
-            )
-            return None
-        actual_file_sha = _bytes_sha256(clone_raw)
-        if len(clone_raw) != expected_file_bytes or actual_file_sha != expected_file_sha:
-            write_debug_log(
-                f"pixai v1 translations: {clone_path.name} does not match the delivery "
-                f"manifest (bytes {len(clone_raw)} vs {expected_file_bytes}, sha256 "
-                f"{actual_file_sha} vs {expected_file_sha}); falling back to English for {locale}"
-            )
-            return None
+    if manifest_entry is None:
+        # Without an entry the whole-file hash cannot be checked, and that hash is the
+        # only check that catches a clone whose rows were reordered. Treat a delivery
+        # that does not describe this file as unverified instead of trusting it.
+        write_debug_log(
+            f"pixai v1 translations: the delivery manifest has no entry for "
+            f"{clone_path.name}; falling back to English for {locale}"
+        )
+        return None
+    expected_file_bytes = manifest_entry.get("bytes")
+    expected_file_sha = manifest_entry.get("sha256")
+    if (
+        not isinstance(expected_file_bytes, int)
+        or isinstance(expected_file_bytes, bool)
+        or not isinstance(expected_file_sha, str)
+        or not expected_file_sha
+    ):
+        write_debug_log(
+            f"pixai v1 translations: manifest entry for {clone_path.name} is invalid; "
+            f"falling back to English for {locale}"
+        )
+        return None
+    actual_file_sha = _bytes_sha256(clone_raw)
+    if len(clone_raw) != expected_file_bytes or actual_file_sha != expected_file_sha:
+        write_debug_log(
+            f"pixai v1 translations: {clone_path.name} does not match the delivery "
+            f"manifest (bytes {len(clone_raw)} vs {expected_file_bytes}, sha256 "
+            f"{actual_file_sha} vs {expected_file_sha}); falling back to English for {locale}"
+        )
+        return None
 
     return tags
 

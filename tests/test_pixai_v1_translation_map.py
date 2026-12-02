@@ -112,6 +112,25 @@ def _build_delivery(
     return root
 
 
+def _resync_manifest(root: Path) -> None:
+    """manifest の base / files を現在のディスク内容に合わせ直す（改変後の再計算用）。"""
+    manifest_path = root / "config.i18n.delivery-manifest.json"
+    manifest = _read_json(manifest_path)
+    base_raw = (root / "config.json").read_bytes()
+    manifest["base"]["bytes"] = len(base_raw)
+    manifest["base"]["sha256"] = hashlib.sha256(base_raw).hexdigest()
+    files = []
+    for entry in manifest["files"]:
+        raw = (root / entry["name"]).read_bytes()
+        files.append({
+            "name": entry["name"],
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        })
+    manifest["files"] = files
+    _write_json(manifest_path, manifest)
+
+
 def _capture_logs(monkeypatch) -> list[str]:
     logs: list[str] = []
     monkeypatch.setattr(tag_utils, "write_debug_log", lambda message, *a, **k: logs.append(str(message)))
@@ -306,6 +325,29 @@ def test_padded_clone_cell_is_stored_stripped(tmp_path):
     assert mapping["long hair"][0] == "長い髪"
     # 空白だけのセルは翻訳ではなく英語フォールバックのまま。
     assert mapping["solo"][0] == "solo"
+
+
+# ---------------------------------------------------------------------------
+# manifest にエントリが無い clone は採用しない
+# ---------------------------------------------------------------------------
+
+
+def test_clone_without_a_manifest_entry_falls_back_and_logs(monkeypatch, tmp_path):
+    """件数・tags_split が同じまま行を入れ替えた clone を、エントリ欠落でも採用しない。"""
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+    _mutate_json(root / "config.fr.json", lambda data: data.update({
+        "tags": [data["tags"][1], data["tags"][0], data["tags"][2]],
+    }))
+    _resync_manifest(root)  # ハッシュ自体は現物に合うので (a)〜(c) は通ってしまう
+    _mutate_json(root / "config.i18n.delivery-manifest.json", lambda data: data.update({
+        "files": [entry for entry in data["files"] if entry["name"] != "config.fr.json"],
+    }))
+    logs = _capture_logs(monkeypatch)
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    _assert_jp_ok_fr_falls_back(mapping)
+    assert any("has no entry for config.fr.json" in line for line in logs)
 
 
 # ---------------------------------------------------------------------------
