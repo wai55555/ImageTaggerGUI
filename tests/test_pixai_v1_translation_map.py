@@ -538,6 +538,7 @@ def _stamp_window(monkeypatch, tmp_path):
     window = SimpleNamespace(
         _path_stamp=main_window.MainWindow._path_stamp,
         _tag_map_stamp=None,
+        _tag_map_retry_stamp=None,
         tag_translation_map={},
         _tag_display_language="English",
         display_current_tag_page=lambda: None,
@@ -612,25 +613,29 @@ def test_model_switch_retries_while_the_map_is_empty(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 空振りのロードでスタンプを消費しない（一過性の失敗を再試行する）
+# 空振りのロードは 1 回だけ再試行し、その後はファイル変化を待つ
 # ---------------------------------------------------------------------------
 
 
-def test_empty_load_does_not_consume_the_stamp_and_is_retried(monkeypatch, tmp_path):
+def test_empty_load_retries_once_and_then_waits_for_a_file_change(monkeypatch, tmp_path):
     window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
     window._tag_map_stamp = window._shared_tag_csv_stamp()
 
     # 一過性の失敗（例: DL 書き込み中のファイルロック）で空マップが返る。
     window._load_shared_tag_translation_map = lambda: load_calls.append(1) or {}
     v1_dir.mkdir(parents=True)
-    (v1_dir / "config.json").write_text("{}", encoding="utf-8")
+    target = v1_dir / "config.json"
+    target.write_text("{}", encoding="utf-8")
 
+    # 1 回目はスタンプを消費しないので、同じスタンプでもう一度だけ試す。
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
-    # スタンプを消費していないので、ファイルが変わらなくても次回は再試行する。
+    # 2 回目も空なら恒久的に壊れた delivery とみなし、以降は読まない（コスト抑制）。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
     assert len(load_calls) == 2
 
-    # 復旧すればそのまま採用され、以降はスタンプ一致で止まる。
+    # ファイルが変われば再試行し、復旧すればそのまま採用される。
+    os.utime(target, (target.stat().st_atime, target.stat().st_mtime + 60))
     window._load_shared_tag_translation_map = lambda: {"1girl": ["1人の女の子"] + ["1girl"] * 7}
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is True
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False

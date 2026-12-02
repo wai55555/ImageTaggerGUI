@@ -384,6 +384,8 @@ class MainWindow(QMainWindow):
         self.tag_translation_map: dict[str, list[str]] = {}
         # REQ-4.7 / R31-1: 翻訳 CSV の「正本」が現れたかを判定するためのスタンプ。
         self._tag_map_stamp: tuple[tuple[bool, float], ...] | None = None
+        # 空マップが返ったスタンプ（同じ状態で無制限に再試行しないための記録）。
+        self._tag_map_retry_stamp: tuple[tuple[bool, float], ...] | None = None
         # キャプション編集欄が最後にロード／保存した内容（REQ-4.3 の dirty 判定）。
         self._caption_loaded_text: str = ""
         self._tag_display_language: str = "English"
@@ -532,13 +534,21 @@ class MainWindow(QMainWindow):
         self._tag_map_stamp = stamp
         new_map = self._load_shared_tag_translation_map()
         if not new_map:
-            # An empty map is not "applied". Put the stamp back so the next call
-            # retries: a transient failure (e.g. a download still holding the file)
-            # must not be remembered as "already checked" until the files change
-            # again. With genuinely absent files the load returns early and cheaply,
-            # so this cannot turn into an expensive retry loop.
-            self._tag_map_stamp = previous_stamp
+            # An empty map is not "applied": keep the current map and do not consume the
+            # stamp, so a transient failure (e.g. a download still holding the file) is
+            # retried by the next call.
+            if self._tag_map_retry_stamp == stamp:
+                # The same state already produced an empty map twice, so the delivery is
+                # broken rather than momentarily unreadable. Remember it as checked and
+                # stop re-reading the whole delivery after every batch; a file change
+                # (or a model switch, which reloads while the map is empty) retries.
+                self._tag_map_stamp = stamp
+                self._tag_map_retry_stamp = None
+            else:
+                self._tag_map_stamp = previous_stamp
+                self._tag_map_retry_stamp = stamp
             return False
+        self._tag_map_retry_stamp = None
         self.tag_translation_map = new_map
         self.display_current_tag_page()
         self._display_image_tag_page()
