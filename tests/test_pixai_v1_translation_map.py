@@ -746,6 +746,45 @@ def test_abandoned_state_is_retried_after_the_cooldown(monkeypatch, tmp_path):
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
 
 
+def test_failed_cooldown_retry_is_reabandoned_and_costs_one_read_per_window(monkeypatch, tmp_path):
+    """クールタイム後の再試行も空振りする場合、期間あたり全量読込は 1 回で止まる。"""
+    window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(main_window, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    window._load_shared_tag_translation_map = lambda: load_calls.append(1) or {}
+    refresh = main_window.MainWindow._refresh_shared_tag_translation_map
+    v1_dir.mkdir(parents=True)
+    (v1_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    # 2 回空で打ち切り（T0 = 1000）。
+    assert refresh(window) is False
+    assert refresh(window) is False
+    assert len(load_calls) == 2
+
+    # クールタイム中の再読込は走らない。
+    clock["now"] = 1000.0 + 59.0
+    assert refresh(window) is False
+    assert len(load_calls) == 2
+
+    # 経過後の 1 回だけ読み、空なら直ちに再打ち切りされる。
+    clock["now"] = 1000.0 + 61.0
+    assert refresh(window) is False
+    assert len(load_calls) == 3
+
+    # 直後のリフレッシュも、新しいクールタイム中は読まない（連続 2 回にしない）。
+    clock["now"] = 1000.0 + 61.0 + 1.0
+    assert refresh(window) is False
+    clock["now"] = 1000.0 + 61.0 + 59.0
+    assert refresh(window) is False
+    assert len(load_calls) == 3
+
+    # 次の期間も 1 回だけ。
+    clock["now"] = 1000.0 + 61.0 + 61.0
+    assert refresh(window) is False
+    assert len(load_calls) == 4
+
+
 # ---------------------------------------------------------------------------
 # v0.9 の言語別 CSV の置き換えもスタンプで検知する
 # ---------------------------------------------------------------------------
