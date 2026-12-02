@@ -1893,7 +1893,9 @@ class MainWindow(QMainWindow):
 
     def _current_model_entry(self) -> ModelEntry:
         """Returns the ModelEntry for the currently selected model_id (spec.md 8.4節).
-        Falls back to the PixAI pseudo-entry (always first) for an unknown/stale model_id."""
+        Falls back to the PixAI v0.9 pseudo-entry for an unknown/stale model_id; that
+        entry is the abnormal-case receptacle, not the first entry in the picker
+        (pixai-tagger-v1.0 now sorts first)."""
         entry = get_model_entry(self.settings.model.model_id)
         if entry is not None:
             return entry
