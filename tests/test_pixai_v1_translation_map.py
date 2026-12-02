@@ -540,6 +540,7 @@ def _stamp_window(monkeypatch, tmp_path):
         _tag_map_stamp=None,
         _tag_map_retry_stamp=None,
         _tag_map_abandoned_stamp=None,
+        _tag_map_abandoned_at=None,
         tag_translation_map={},
         _tag_display_language="English",
         display_current_tag_page=lambda: None,
@@ -554,6 +555,7 @@ def _stamp_window(monkeypatch, tmp_path):
     window._tag_map_needs_reload = (
         lambda stamp: main_window.MainWindow._tag_map_needs_reload(window, stamp)
     )
+    window._tag_map_retry_due = lambda: main_window.MainWindow._tag_map_retry_due(window)
     return window, v1_dir, load_calls
 
 
@@ -711,6 +713,37 @@ def test_reload_budget_is_shared_between_the_refresh_and_model_switch(monkeypatc
     controller._reload_translation_map()
 
     assert len(load_calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# 打ち切り後もクールダウン経過なら 1 回だけ再試行する（mtime が変わらない復旧）
+# ---------------------------------------------------------------------------
+
+
+def test_abandoned_state_is_retried_after_the_cooldown(monkeypatch, tmp_path):
+    window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    window._load_shared_tag_translation_map = lambda: load_calls.append(1) or {}
+    logs: list[str] = []
+    monkeypatch.setattr(main_window, "write_debug_log", lambda message, *a, **k: logs.append(str(message)))
+    v1_dir.mkdir(parents=True)
+    (v1_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    # 2 回空 → 打ち切り。mtime が変わらない間は読まない。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    assert len(load_calls) == 2
+    # 打ち切りは診断できるよう log に残す。
+    assert any("pausing reload attempts" in line for line in logs)
+
+    # クールダウン経過後は、ファイルが変わらなくても 1 回だけ再試行する。
+    monkeypatch.setattr(main_window, "_TAG_MAP_RETRY_COOLDOWN_SECONDS", 0.0)
+    window._load_shared_tag_translation_map = lambda: {"1girl": ["1人の女の子"] + ["1girl"] * 7}
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is True
+    assert window.tag_translation_map["1girl"][0] == "1人の女の子"
+    # 成功したら通常のスタンプ一致で止まる。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
 
 
 # ---------------------------------------------------------------------------

@@ -119,6 +119,12 @@ _WIN_CHINESE_SUBLANG_TO_CODE = {
     0x01: "zh_TW", 0x02: "zh_CN", 0x03: "zh_TW", 0x04: "zh_CN", 0x05: "zh_TW",
 }
 
+# 翻訳マップの再試行を打ち切ったあと、もう一度だけ試すまでの間隔（秒）。
+# スタンプは「有無＋mtime」しか見ないので、mtime を変えずに読めるように戻った
+# ケース（ロック解除など）を拾うための二重の保険。短くしすぎると壊れた配信物で
+# 全量読込が頻発する。
+_TAG_MAP_RETRY_COOLDOWN_SECONDS = 60.0
+
 
 def _os_language_raw() -> str:
     """OS の UI 言語を、正規化前の生のタグ（`ja-JP` / `zh_TW` 等）で返す。"""
@@ -388,6 +394,8 @@ class MainWindow(QMainWindow):
         self._tag_map_retry_stamp: tuple[tuple[bool, float], ...] | None = None
         # 空振りが続いて再試行を打ち切ったスタンプ。
         self._tag_map_abandoned_stamp: tuple[tuple[bool, float], ...] | None = None
+        # 打ち切った時刻（monotonic）。クールダウン経過後に 1 回だけ再試行する。
+        self._tag_map_abandoned_at: float | None = None
         # キャプション編集欄が最後にロード／保存した内容（REQ-4.3 の dirty 判定）。
         self._caption_loaded_text: str = ""
         self._tag_display_language: str = "English"
@@ -558,31 +566,51 @@ class MainWindow(QMainWindow):
         if new_map:
             self._tag_map_retry_stamp = None
             self._tag_map_abandoned_stamp = None
+            self._tag_map_abandoned_at = None
             return new_map
         if self._tag_map_retry_stamp == stamp:
             # The same state already produced an empty map twice, so the delivery is
             # broken rather than momentarily unreadable. Stop re-reading the whole
-            # delivery after every batch; a file change still retries.
+            # delivery after every batch; a file change (or the retry cooldown below)
+            # still retries.
             self._tag_map_stamp = stamp
             self._tag_map_retry_stamp = None
             self._tag_map_abandoned_stamp = stamp
+            self._tag_map_abandoned_at = time.monotonic()
+            write_debug_log(
+                "tag translations: the shared map is still empty after two reads of the "
+                "same files; pausing reload attempts until a file changes or the "
+                f"{_TAG_MAP_RETRY_COOLDOWN_SECONDS:.0f}s retry cooldown expires"
+            )
         else:
             self._tag_map_stamp = previous_stamp
             self._tag_map_retry_stamp = stamp
         return None
 
+    def _tag_map_retry_due(self) -> bool:
+        """True when an abandoned file state may be retried (slow retry).
+
+        The stamp only covers existence + mtime, so a file that becomes readable again
+        without touching mtime (a released lock, a restored copy that kept timestamps)
+        would otherwise never be re-read. Retrying on a cooldown keeps the cost bounded
+        per state instead of re-reading a broken delivery after every batch.
+        """
+        if self._tag_map_abandoned_at is None:
+            return False
+        return time.monotonic() - self._tag_map_abandoned_at >= _TAG_MAP_RETRY_COOLDOWN_SECONDS
+
     def _tag_map_needs_reload(self, stamp: tuple[tuple[bool, float], ...]) -> bool:
         """True when the shared map has to be (re)read for `stamp`.
 
         One predicate for every reload entry point: a file state that was never applied
-        or no longer matches, a lost map, and a state that had to be retried. An
-        abandoned state (empty read twice) is not re-read on every call, which is what
+        or no longer matches, a lost map, and a state whose retry budget is spent. An
+        abandoned state is only retried once the cooldown has elapsed, which is what
         keeps a broken delivery from being re-parsed after each batch.
         """
         if self._tag_map_stamp != stamp:
             return True
         if self._tag_map_abandoned_stamp == stamp:
-            return False
+            return self._tag_map_retry_due()
         return not self.tag_translation_map
 
     def _refresh_shared_tag_translation_map(self, *, force: bool = False) -> bool:
