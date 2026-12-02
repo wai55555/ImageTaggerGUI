@@ -553,7 +553,7 @@ def _stamp_window(monkeypatch, tmp_path):
         lambda stamp: main_window.MainWindow._load_shared_tag_translation_map_with_retry(window, stamp)
     )
     window._tag_map_needs_reload = (
-        lambda stamp: main_window.MainWindow._tag_map_needs_reload(window, stamp)
+        lambda stamp, **kwargs: main_window.MainWindow._tag_map_needs_reload(window, stamp, **kwargs)
     )
     window._tag_map_retry_due = lambda: main_window.MainWindow._tag_map_retry_due(window)
     return window, v1_dir, load_calls
@@ -783,6 +783,41 @@ def test_failed_cooldown_retry_is_reabandoned_and_costs_one_read_per_window(monk
     clock["now"] = 1000.0 + 61.0 + 61.0
     assert refresh(window) is False
     assert len(load_calls) == 4
+
+
+def test_forced_reload_waits_for_the_cooldown_while_abandoned(monkeypatch, tmp_path):
+    """強制再読込（DL 完了）でも、打ち切り済みの状態ではクールタイムを守る。"""
+    window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(main_window, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    window._load_shared_tag_translation_map = lambda: load_calls.append(1) or {}
+    refresh = main_window.MainWindow._refresh_shared_tag_translation_map
+    v1_dir.mkdir(parents=True)
+    (v1_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    # 2 回空で打ち切り（T0 = 1000）。
+    assert refresh(window) is False
+    assert refresh(window) is False
+    assert len(load_calls) == 2
+    abandoned_at = window._tag_map_abandoned_at
+
+    # クールタイム中の強制再読込は見送り、期限も延ばさない。
+    clock["now"] = 1000.0 + 30.0
+    assert refresh(window, force=True) is False
+    assert len(load_calls) == 2
+    assert window._tag_map_abandoned_at == abandoned_at
+
+    # 元の期限が来たら 1 回だけ読む（見送った強制再読込で延びていない）。
+    clock["now"] = 1000.0 + 61.0
+    assert refresh(window) is False
+    assert len(load_calls) == 3
+
+    # 復旧すれば強制再読込でも採用される（force 本来の役目）。
+    clock["now"] = 1000.0 + 122.0
+    window._load_shared_tag_translation_map = lambda: {"1girl": ["1人の女の子"] + ["1girl"] * 7}
+    assert refresh(window, force=True) is True
+    assert window.tag_translation_map["1girl"][0] == "1人の女の子"
 
 
 # ---------------------------------------------------------------------------

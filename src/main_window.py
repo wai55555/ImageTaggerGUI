@@ -603,18 +603,27 @@ class MainWindow(QMainWindow):
             return False
         return time.monotonic() - self._tag_map_abandoned_at >= _TAG_MAP_RETRY_COOLDOWN_SECONDS
 
-    def _tag_map_needs_reload(self, stamp: tuple[tuple[bool, float], ...]) -> bool:
+    def _tag_map_needs_reload(
+        self, stamp: tuple[tuple[bool, float], ...], *, force: bool = False
+    ) -> bool:
         """True when the shared map has to be (re)read for `stamp`.
 
         One predicate for every reload entry point: a file state that was never applied
         or no longer matches, a lost map, and a state whose retry budget is spent. An
         abandoned state is only retried once the cooldown has elapsed, which is what
         keeps a broken delivery from being re-parsed after each batch.
+
+        `force` re-reads an up-to-date state (the post-download path), but it does not
+        override the cooldown: an abandoned state already came back empty for these
+        very files, so another read could not produce anything new and would extend the
+        quiet period by pushing the deadline forward.
         """
         if self._tag_map_stamp != stamp:
             return True
         if self._tag_map_abandoned_stamp == stamp:
             return self._tag_map_retry_due()
+        if force:
+            return True
         return not self.tag_translation_map
 
     def _refresh_shared_tag_translation_map(self, *, force: bool = False) -> bool:
@@ -626,7 +635,7 @@ class MainWindow(QMainWindow):
         読み直しの判断は正本ファイルのスタンプ（有無＋mtime）で行う（NFR-4）。
         """
         stamp = self._shared_tag_csv_stamp()
-        if not force and not self._tag_map_needs_reload(stamp):
+        if not self._tag_map_needs_reload(stamp, force=force):
             return False
         new_map = self._load_shared_tag_translation_map_with_retry(stamp)
         if new_map is None:
@@ -1844,9 +1853,11 @@ class MainWindow(QMainWindow):
             self._check_model_status_and_update_ui() # On success, check status to show "TAG" button
             
             # Reload the tag translation map now that the files are available. force=True
-            # because the stamp may already match what was captured before the download;
-            # if the read comes back empty, the previous map and stamp are kept so the
-            # next refresh retries instead of leaving the UI with no translations.
+            # because the stamp may already match what was captured before the download.
+            # Failure handling is the shared one: the current map is kept, and either the
+            # next refresh retries or - if this state was already abandoned after two
+            # empty reads - the retry waits for the cooldown, which a forced read does
+            # not restart.
             self._refresh_shared_tag_translation_map(force=True)
         else:
             self.update_log(self.locale_manager.get_string("MainWindow", "Model_Download_Failed"), "red")
