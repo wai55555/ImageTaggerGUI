@@ -528,9 +528,16 @@ class MainWindow(QMainWindow):
         stamp = self._shared_tag_csv_stamp()
         if not force and self._tag_map_stamp == stamp:
             return False
+        previous_stamp = self._tag_map_stamp
         self._tag_map_stamp = stamp
         new_map = self._load_shared_tag_translation_map()
         if not new_map:
+            # An empty map is not "applied". Put the stamp back so the next call
+            # retries: a transient failure (e.g. a download still holding the file)
+            # must not be remembered as "already checked" until the files change
+            # again. With genuinely absent files the load returns early and cheaply,
+            # so this cannot turn into an expensive retry loop.
+            self._tag_map_stamp = previous_stamp
             return False
         self.tag_translation_map = new_map
         self.display_current_tag_page()

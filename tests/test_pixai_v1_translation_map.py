@@ -612,6 +612,31 @@ def test_model_switch_retries_while_the_map_is_empty(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 空振りのロードでスタンプを消費しない（一過性の失敗を再試行する）
+# ---------------------------------------------------------------------------
+
+
+def test_empty_load_does_not_consume_the_stamp_and_is_retried(monkeypatch, tmp_path):
+    window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+
+    # 一過性の失敗（例: DL 書き込み中のファイルロック）で空マップが返る。
+    window._load_shared_tag_translation_map = lambda: load_calls.append(1) or {}
+    v1_dir.mkdir(parents=True)
+    (v1_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    # スタンプを消費していないので、ファイルが変わらなくても次回は再試行する。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    assert len(load_calls) == 2
+
+    # 復旧すればそのまま採用され、以降はスタンプ一致で止まる。
+    window._load_shared_tag_translation_map = lambda: {"1girl": ["1人の女の子"] + ["1girl"] * 7}
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is True
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+
+
+# ---------------------------------------------------------------------------
 # REQ-12: default model and fallback
 # ---------------------------------------------------------------------------
 
