@@ -43,7 +43,7 @@ def _write_json(path: Path, data) -> None:
 
 
 def _read_json(path: Path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def _mutate_json(path: Path, mutate) -> None:
@@ -112,8 +112,16 @@ def _build_delivery(
     return root
 
 
+def _rewrite_with_bom(path: Path) -> None:
+    """BOM 付き UTF-8 で書き直す（配信物には無いが、手元のテキストエディタでは作りうる）。"""
+    path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+
+
 def _resync_manifest(root: Path) -> None:
-    """manifest の base / files を現在のディスク内容に合わせ直す（改変後の再計算用）。"""
+    """manifest の base / files を現在のディスク内容に合わせ直す（改変・BOM 付与後の再計算用）。
+
+    manifest 自体は BOM 無しで書き戻す。manifest の BOM は別テストで固定する。
+    """
     manifest_path = root / "config.i18n.delivery-manifest.json"
     manifest = _read_json(manifest_path)
     base_raw = (root / "config.json").read_bytes()
@@ -421,6 +429,32 @@ def test_recursion_error_from_the_fingerprint_only_disables_that_language(monkey
     mapping = tag_utils.load_pixai_v1_translation_map(root)
 
     _assert_jp_ok_fr_falls_back(mapping)
+
+
+# ---------------------------------------------------------------------------
+# JSON 読み取りは BOM を許容する（utf-8-sig）
+# ---------------------------------------------------------------------------
+
+
+def test_bom_prefixed_delivery_files_are_read(tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+    for name in ("config.json", "config.fr.json", "config.i18n.meta.json"):
+        _rewrite_with_bom(root / name)
+    _resync_manifest(root)  # manifest のハッシュは BOM 込みの実バイトに合わせる
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    assert mapping["1girl"][0] == "1人の女の子"
+    assert mapping["1girl"][1] == "1fille"
+
+
+def test_bom_prefixed_manifest_is_read(tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS})
+    _rewrite_with_bom(root / "config.i18n.delivery-manifest.json")
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    assert mapping["1girl"][0] == "1人の女の子"
 
 
 # ---------------------------------------------------------------------------

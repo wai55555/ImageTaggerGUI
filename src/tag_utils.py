@@ -341,7 +341,9 @@ _JSON_PARSE_ERRORS = (ValueError, UnicodeDecodeError, RecursionError)
 def _read_json_object(path: Path, label: str) -> dict[str, Any] | None:
     """Read a JSON object, logging (not raising) on missing/broken/non-object files."""
     try:
-        with path.open("r", encoding="utf-8") as handle:
+        # utf-8-sig tolerates a BOM (read_tags() already does); a plain utf-8 read would
+        # choke on the first byte and disable every language for a cosmetic difference.
+        with path.open("r", encoding="utf-8-sig") as handle:
             data: Any = json.load(handle)
     except _JSON_READ_ERRORS as e:
         # json.JSONDecodeError and UnicodeDecodeError are both ValueErrors, so a
@@ -448,7 +450,7 @@ def _load_validated_pixai_v1_locale(
         return None
 
     try:
-        clone: Any = json.loads(clone_raw.decode("utf-8"))
+        clone: Any = json.loads(clone_raw.decode("utf-8-sig"))
     except _JSON_PARSE_ERRORS as e:
         write_debug_log(
             f"pixai v1 translations: could not parse {clone_path.name}: "
@@ -615,7 +617,7 @@ def load_pixai_v1_translation_map(
         return {}
 
     try:
-        base = json.loads(base_raw.decode("utf-8"))
+        base = json.loads(base_raw.decode("utf-8-sig"))
     except _JSON_PARSE_ERRORS as e:
         write_debug_log(
             f"pixai v1 translations: could not parse {base_path}: {type(e).__name__}: {e}"
