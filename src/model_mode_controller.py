@@ -61,18 +61,13 @@ class ModelModeController:
         # An empty current map still reloads: that is the state a failed/never-completed
         # load leaves behind, and it must stay retryable.
         stamp = mw._shared_tag_csv_stamp()
-        if mw.tag_translation_map and mw._tag_map_stamp == stamp:
+        # Same reload predicate as the periodic refresh, so one file state shares a
+        # single retry budget no matter which entry point is called first.
+        if not mw._tag_map_needs_reload(stamp):
             return
-        previous_stamp = mw._tag_map_stamp
-        # Capture before loading, like _refresh_shared_tag_translation_map(), so a
-        # clone that changes during the load is picked up by the next refresh.
-        mw._tag_map_stamp = stamp
-        new_map = mw._load_shared_tag_translation_map()
-        if not new_map:
-            # Same semantics as _refresh_shared_tag_translation_map(): an empty read
-            # neither replaces the working translations nor counts as "checked", so the
-            # next refresh (or model switch) retries instead of keeping a stale map.
-            mw._tag_map_stamp = previous_stamp
+        new_map = mw._load_shared_tag_translation_map_with_retry(stamp)
+        if new_map is None:
+            # An empty read must not replace the working translations.
             return
         mw.tag_translation_map = new_map
         mw.display_current_tag_page()

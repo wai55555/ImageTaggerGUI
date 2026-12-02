@@ -539,6 +539,7 @@ def _stamp_window(monkeypatch, tmp_path):
         _path_stamp=main_window.MainWindow._path_stamp,
         _tag_map_stamp=None,
         _tag_map_retry_stamp=None,
+        _tag_map_abandoned_stamp=None,
         tag_translation_map={},
         _tag_display_language="English",
         display_current_tag_page=lambda: None,
@@ -547,14 +548,21 @@ def _stamp_window(monkeypatch, tmp_path):
         _load_shared_tag_translation_map=fake_load,
     )
     window._shared_tag_csv_stamp = lambda: main_window.MainWindow._shared_tag_csv_stamp(window)
+    window._load_shared_tag_translation_map_with_retry = (
+        lambda stamp: main_window.MainWindow._load_shared_tag_translation_map_with_retry(window, stamp)
+    )
+    window._tag_map_needs_reload = (
+        lambda stamp: main_window.MainWindow._tag_map_needs_reload(window, stamp)
+    )
     return window, v1_dir, load_calls
 
 
 def test_v1_file_appearance_and_update_change_the_reload_stamp(monkeypatch, tmp_path):
     window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
 
-    # 何も無い状態のスタンプを保存し、変化が無ければ再読込しない。
-    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    # 正本を一度読み込んでおく（以降は変化が無ければ読み直さない）。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is True
+    assert len(load_calls) == 1
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
 
     # v1.0 ディレクトリに3ファイルが現れる → 同一セッションでも再読込する。
@@ -564,11 +572,10 @@ def test_v1_file_appearance_and_update_change_the_reload_stamp(monkeypatch, tmp_
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is True
 
     # mtime の更新だけでも再読込する（ダウンロード完了時の置き換えを拾う）。
-    window._tag_map_stamp = window._shared_tag_csv_stamp()
     target = v1_dir / "config.json"
     os.utime(target, (target.stat().st_atime, target.stat().st_mtime + 60))
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is True
-    assert len(load_calls) == 2
+    assert len(load_calls) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -677,6 +684,32 @@ def test_model_switch_keeps_the_map_and_the_stamp_when_the_load_fails(monkeypatc
     assert window._tag_map_stamp == stamp_before
     # スタンプがずれたままなので、次の _refresh が同じ状態でもう一度試す。
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    assert len(load_calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# 再試行の予算は refresh / モデル切替で共有する
+# ---------------------------------------------------------------------------
+
+
+def test_reload_budget_is_shared_between_the_refresh_and_model_switch(monkeypatch, tmp_path):
+    """同じ壊れたスタンプを 2 つの入口から交互に叩いても、全量読込は 2 回で止まる。"""
+    window, v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    window._load_shared_tag_translation_map = lambda: load_calls.append(1) or {}
+    controller = model_mode_controller.ModelModeController(window)
+
+    v1_dir.mkdir(parents=True)
+    (v1_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    # 1 回目: 定期再読込の空振り（スタンプは消費しない）。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    # 2 回目: モデル切替の空振り。ここで予算を使い切る。
+    controller._reload_translation_map()
+    # 3 回目: スタンプが消費済みなので、どちらの入口でも読み直さない。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    controller._reload_translation_map()
+
     assert len(load_calls) == 2
 
 

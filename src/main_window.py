@@ -386,6 +386,8 @@ class MainWindow(QMainWindow):
         self._tag_map_stamp: tuple[tuple[bool, float], ...] | None = None
         # 空マップが返ったスタンプ（同じ状態で無制限に再試行しないための記録）。
         self._tag_map_retry_stamp: tuple[tuple[bool, float], ...] | None = None
+        # 空振りが続いて再試行を打ち切ったスタンプ。
+        self._tag_map_abandoned_stamp: tuple[tuple[bool, float], ...] | None = None
         # キャプション編集欄が最後にロード／保存した内容（REQ-4.3 の dirty 判定）。
         self._caption_loaded_text: str = ""
         self._tag_display_language: str = "English"
@@ -534,6 +536,55 @@ class MainWindow(QMainWindow):
             )
         return tuple(self._path_stamp(path) for path in paths)
 
+    def _load_shared_tag_translation_map_with_retry(
+        self, stamp: tuple[tuple[bool, float], ...]
+    ) -> dict[str, list[str]] | None:
+        """Load the shared map for `stamp`, sharing one retry budget per file state.
+
+        Both reload entry points use this (the periodic refresh and the model switch),
+        so a delivery that keeps coming back empty is re-read at most twice per file
+        state no matter which entry point tries first.
+
+        Returns None when the read produced nothing: the caller must then keep the
+        current map. `_tag_map_stamp` is left unchanged in that case so the next call
+        retries; after the second empty result the stamp is recorded as abandoned
+        instead, which stops the reload from running after every batch.
+        """
+        previous_stamp = self._tag_map_stamp
+        # Capture before loading, so a clone that changes during the load is picked up
+        # by the next refresh.
+        self._tag_map_stamp = stamp
+        new_map = self._load_shared_tag_translation_map()
+        if new_map:
+            self._tag_map_retry_stamp = None
+            self._tag_map_abandoned_stamp = None
+            return new_map
+        if self._tag_map_retry_stamp == stamp:
+            # The same state already produced an empty map twice, so the delivery is
+            # broken rather than momentarily unreadable. Stop re-reading the whole
+            # delivery after every batch; a file change still retries.
+            self._tag_map_stamp = stamp
+            self._tag_map_retry_stamp = None
+            self._tag_map_abandoned_stamp = stamp
+        else:
+            self._tag_map_stamp = previous_stamp
+            self._tag_map_retry_stamp = stamp
+        return None
+
+    def _tag_map_needs_reload(self, stamp: tuple[tuple[bool, float], ...]) -> bool:
+        """True when the shared map has to be (re)read for `stamp`.
+
+        One predicate for every reload entry point: a file state that was never applied
+        or no longer matches, a lost map, and a state that had to be retried. An
+        abandoned state (empty read twice) is not re-read on every call, which is what
+        keeps a broken delivery from being re-parsed after each batch.
+        """
+        if self._tag_map_stamp != stamp:
+            return True
+        if self._tag_map_abandoned_stamp == stamp:
+            return False
+        return not self.tag_translation_map
+
     def _refresh_shared_tag_translation_map(self, *, force: bool = False) -> bool:
         """REQ-4.7 / R31-1: 翻訳の正本が現れた／更新されたときだけ読み直す。
 
@@ -543,27 +594,11 @@ class MainWindow(QMainWindow):
         読み直しの判断は正本ファイルのスタンプ（有無＋mtime）で行う（NFR-4）。
         """
         stamp = self._shared_tag_csv_stamp()
-        if not force and self._tag_map_stamp == stamp:
+        if not force and not self._tag_map_needs_reload(stamp):
             return False
-        previous_stamp = self._tag_map_stamp
-        self._tag_map_stamp = stamp
-        new_map = self._load_shared_tag_translation_map()
-        if not new_map:
-            # An empty map is not "applied": keep the current map and do not consume the
-            # stamp, so a transient failure (e.g. a download still holding the file) is
-            # retried by the next call.
-            if self._tag_map_retry_stamp == stamp:
-                # The same state already produced an empty map twice, so the delivery is
-                # broken rather than momentarily unreadable. Remember it as checked and
-                # stop re-reading the whole delivery after every batch; a file change
-                # (or a model switch, which reloads while the map is empty) retries.
-                self._tag_map_stamp = stamp
-                self._tag_map_retry_stamp = None
-            else:
-                self._tag_map_stamp = previous_stamp
-                self._tag_map_retry_stamp = stamp
+        new_map = self._load_shared_tag_translation_map_with_retry(stamp)
+        if new_map is None:
             return False
-        self._tag_map_retry_stamp = None
         self.tag_translation_map = new_map
         self.display_current_tag_page()
         self._display_image_tag_page()
