@@ -622,13 +622,19 @@ def load_pixai_v1_translation_map(
         return {}
 
     top_level_count = meta.get("tag_count")
-    if isinstance(top_level_count, int) and not isinstance(top_level_count, bool):
-        if len(base_tags) != top_level_count:
-            write_debug_log(
-                f"pixai v1 translations: {base_path} has {len(base_tags)} tags but meta says "
-                f"{top_level_count}; disabling the whole v1.0 map"
-            )
-            return {}
+    if not isinstance(top_level_count, int) or isinstance(top_level_count, bool):
+        # The per-language counts below still guard index alignment; only this global
+        # cross-check is lost, so log it instead of failing silently.
+        write_debug_log(
+            f"pixai v1 translations: meta tag_count {top_level_count!r} is not an integer; "
+            f"skipping the base tag_count check"
+        )
+    elif len(base_tags) != top_level_count:
+        write_debug_log(
+            f"pixai v1 translations: {base_path} has {len(base_tags)} tags but meta says "
+            f"{top_level_count}; disabling the whole v1.0 map"
+        )
+        return {}
 
     locale_entries = meta.get("locales")
     if not isinstance(locale_entries, dict):

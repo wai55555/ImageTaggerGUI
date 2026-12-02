@@ -351,6 +351,22 @@ def test_clone_without_a_manifest_entry_falls_back_and_logs(monkeypatch, tmp_pat
 
 
 # ---------------------------------------------------------------------------
+# meta の tag_count が int でない場合は理由を残す
+# ---------------------------------------------------------------------------
+
+
+def test_non_integer_meta_tag_count_is_logged_and_keeps_the_map(monkeypatch, tmp_path):
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS})
+    _mutate_json(root / "config.i18n.meta.json", lambda data: data.update({"tag_count": "3"}))
+    logs = _capture_logs(monkeypatch)
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    assert mapping["1girl"][0] == "1人の女の子"
+    assert any("is not an integer" in line for line in logs)
+
+
+# ---------------------------------------------------------------------------
 # REQ-9.9: merge into the shared map
 # ---------------------------------------------------------------------------
 
