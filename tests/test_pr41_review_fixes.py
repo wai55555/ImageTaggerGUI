@@ -5,7 +5,30 @@
 """
 from __future__ import annotations
 
+import inspect
+
 import pytest
+
+
+def test_downloader_worker_defaults_to_the_current_model():
+    """引数無し構築でもアプリと同じ既定モデルを使う。"""
+    pytest.importorskip("PySide6")
+    import workers
+
+    default = inspect.signature(workers.DownloaderWorker.__init__).parameters["model_id"].default
+
+    assert default == "pixai-tagger-v1.0"
+
+
+def test_downloader_worker_default_matches_the_application_default():
+    """worker の既定とアプリ設定の既定が食い違うと、引数無し経路だけ古いモデルを掴む。"""
+    pytest.importorskip("PySide6")
+    import app_settings
+    import workers
+
+    default = inspect.signature(workers.DownloaderWorker.__init__).parameters["model_id"].default
+
+    assert default == app_settings.Model().model_id
 
 
 def test_current_model_entry_docstring_describes_the_v09_fallback():
