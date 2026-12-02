@@ -362,19 +362,34 @@ def _find_pixai_v1_canonical_dir(model_dir: Path, fallback_dirs: Sequence[Path |
     return None
 
 
+def _manifest_file_entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Map manifest `files` entries by file name (validation-only, D-2)."""
+    entries = manifest.get("files")
+    if not isinstance(entries, list):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            result[entry["name"]] = entry
+    return result
+
+
 def _load_validated_pixai_v1_locale(
     canonical_dir: Path,
     locale: str,
     locale_entry: Any,
     meta: dict[str, Any],
     base_tag_count: int,
+    manifest_files: dict[str, dict[str, Any]],
 ) -> list[str] | None:
     """Return one locale's `tags` array, or None when that language must fall back.
 
     REQ-3.2 validates each language independently so a broken clone only disables
     itself: (a) readable JSON, (b) `tags` is a string list of the expected count,
     (c) the clone's `tags_split` fingerprint matches meta, (d) meta's language
-    matches the filename.
+    matches the filename. The delivery manifest's per-file SHA-256 is checked last
+    so a clone whose rows were reordered (same count/split) cannot silently pair
+    every index with the wrong base tag.
     """
     if not isinstance(locale_entry, dict):
         write_debug_log(
@@ -412,8 +427,28 @@ def _load_validated_pixai_v1_locale(
         )
         return None
 
-    clone = _read_json_object(clone_path, f"{locale} clone")
-    if clone is None:
+    try:
+        clone_raw = clone_path.read_bytes()
+    except OSError as e:
+        write_debug_log(
+            f"pixai v1 translations: could not read {clone_path.name}: "
+            f"{type(e).__name__}: {e}; falling back to English for {locale}"
+        )
+        return None
+
+    try:
+        clone: Any = json.loads(clone_raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        write_debug_log(
+            f"pixai v1 translations: could not parse {clone_path.name}: "
+            f"{type(e).__name__}: {e}; falling back to English for {locale}"
+        )
+        return None
+    if not isinstance(clone, dict):
+        write_debug_log(
+            f"pixai v1 translations: {clone_path.name} is not a JSON object; "
+            f"falling back to English for {locale}"
+        )
         return None
 
     tags = clone.get("tags")
@@ -451,6 +486,32 @@ def _load_validated_pixai_v1_locale(
             f"does not match meta {expected_split_sha}; falling back to English for {locale}"
         )
         return None
+
+    # Manifest validation last: a reordered clone keeps the same tag count and
+    # tags_split fingerprint, so only the whole-file hash can catch the misalignment.
+    manifest_entry = manifest_files.get(clone_path.name)
+    if manifest_entry is not None:
+        expected_file_bytes = manifest_entry.get("bytes")
+        expected_file_sha = manifest_entry.get("sha256")
+        if (
+            not isinstance(expected_file_bytes, int)
+            or isinstance(expected_file_bytes, bool)
+            or not isinstance(expected_file_sha, str)
+            or not expected_file_sha
+        ):
+            write_debug_log(
+                f"pixai v1 translations: manifest entry for {clone_path.name} is invalid; "
+                f"falling back to English for {locale}"
+            )
+            return None
+        actual_file_sha = _bytes_sha256(clone_raw)
+        if len(clone_raw) != expected_file_bytes or actual_file_sha != expected_file_sha:
+            write_debug_log(
+                f"pixai v1 translations: {clone_path.name} does not match the delivery "
+                f"manifest (bytes {len(clone_raw)} vs {expected_file_bytes}, sha256 "
+                f"{actual_file_sha} vs {expected_file_sha}); falling back to English for {locale}"
+            )
+            return None
 
     return tags
 
@@ -565,11 +626,17 @@ def load_pixai_v1_translation_map(
         write_debug_log("pixai v1 translations: meta has no `locales` object; v1.0 map is empty")
         return {}
 
+    manifest_files = _manifest_file_entries(manifest)
     locale_tags: list[list[str] | None] = []
     for locale in _TRANSLATION_LANGUAGE_SUFFIXES:
         locale_tags.append(
             _load_validated_pixai_v1_locale(
-                canonical_dir, locale, locale_entries.get(locale), meta, len(base_tags)
+                canonical_dir,
+                locale,
+                locale_entries.get(locale),
+                meta,
+                len(base_tags),
+                manifest_files,
             )
         )
 

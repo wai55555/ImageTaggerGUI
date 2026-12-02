@@ -91,6 +91,14 @@ def _build_delivery(
     if base_file_bytes is not None:
         base_path.write_bytes(base_file_bytes)
     base_data = base_path.read_bytes()
+    files = []
+    for name in [f"config.{locale}.json" for locale in translations] + ["config.i18n.meta.json"]:
+        raw = (root / name).read_bytes()
+        files.append({
+            "name": name,
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        })
     manifest = {
         "schema": "pixai-tagger-i18n-delivery/1",
         "base": {
@@ -98,6 +106,7 @@ def _build_delivery(
             "bytes": len(base_data),
             "sha256": hashlib.sha256(base_data).hexdigest(),
         },
+        "files": files,
     }
     _write_json(root / "config.i18n.delivery-manifest.json", manifest)
     return root
@@ -262,6 +271,20 @@ def test_empty_clone_cell_falls_back_to_english(tmp_path):
     mapping = tag_utils.load_pixai_v1_translation_map(root)
 
     assert mapping["long hair"][0] == "long hair"
+
+
+def test_reordered_clone_fails_the_manifest_hash_and_only_disables_itself(monkeypatch, tmp_path):
+    """件数と tags_split が同じまま行だけ入れ替えた clone を採用しない。"""
+    root = _build_delivery(tmp_path / "v1", BASE_TAGS, {"jp": JP_TAGS, "fr": FR_TAGS})
+    _mutate_json(root / "config.fr.json", lambda data: data.update({
+        "tags": [data["tags"][1], data["tags"][0], data["tags"][2]],
+    }))
+    logs = _capture_logs(monkeypatch)
+
+    mapping = tag_utils.load_pixai_v1_translation_map(root)
+
+    _assert_jp_ok_fr_falls_back(mapping)
+    assert any("does not match the delivery manifest" in line for line in logs)
 
 
 # ---------------------------------------------------------------------------

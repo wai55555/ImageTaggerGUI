@@ -1,6 +1,6 @@
 {
   "schema": "pixai-tagger-i18n-delivery/1",
-  "generated_at": "2026-12-01T23:44:01+00:00",
+  "generated_at": "2026-12-02T00:21:26+00:00",
   "base": {
     "name": "config.json",
     "bytes": 693918,
@@ -11,49 +11,49 @@
     {
       "name": "config.de.json",
       "bytes": 725579,
-      "sha256": "40a8ab29cf0652606fce967bfa88a063c471ffc882778a68b3f24c25617ab7b2",
+      "sha256": "d05899c838c1a1ed4a01baa701eecbb6bdead34163b2421d3126bbafb36e81e3",
       "lines": 30972
     },
     {
       "name": "config.es.json",
       "bytes": 739563,
-      "sha256": "d7b393864b43c01cc084bcd9418e71cf2213d8bcde06a44cc24895743c553721",
+      "sha256": "df8ab7e0021ea78acf56cfffa5d1fa394e9ff45e020f56923c2d9c54eb03f0f3",
       "lines": 30972
     },
     {
       "name": "config.fr.json",
-      "bytes": 741406,
-      "sha256": "98d9874b4ce32b4883b706924ee8cb955dd03250d366a0e40007ddebc031c2d0",
+      "bytes": 741411,
+      "sha256": "8fb9d0b569476bcd06dd009b24c39fc6bdf1e296480c0919281a485693b9d6f0",
       "lines": 30972
     },
     {
       "name": "config.jp.json",
-      "bytes": 877040,
-      "sha256": "f9017435ded5dbce7123f786d9309c38d28dff0d2864a21db1fe83562e9b5543",
+      "bytes": 877070,
+      "sha256": "78232b1690225ce2cbdb06dd593c05377b90c7f4f9d6546427861a5632de42b3",
       "lines": 30972
     },
     {
       "name": "config.ko.json",
-      "bytes": 787063,
-      "sha256": "91955ce89457a375d6e6158cd98c02b04b94455f589701de2ca5bd102cc8b559",
+      "bytes": 787074,
+      "sha256": "32fb7ddc4badeb0472b8dd78c45630cfe6b796dfc379c1a7d49c33566fa23a23",
       "lines": 30972
     },
     {
       "name": "config.ru.json",
-      "bytes": 1038293,
-      "sha256": "fcfca1293d103993252eeeec9b3110286a99fd319e3dcc397482ff8716a366b5",
+      "bytes": 1038352,
+      "sha256": "7986c5efb31825fed7901b188c0479c8387faded4aab86a945f769df03993db3",
       "lines": 30972
     },
     {
       "name": "config.zh_CN.json",
       "bytes": 698012,
-      "sha256": "f97e9a440721b94b638d64a3476dbaab850a8de02d057f4fe057372dc2e4de55",
+      "sha256": "11e4c5af827493d5eb0d806befd37c5167c1bc977474cd5937b4c05e9c915f32",
       "lines": 30972
     },
     {
       "name": "config.zh_TW.json",
-      "bytes": 697564,
-      "sha256": "faf858c9d21704cec9f4899366cb58d73b95bd0aded0984d222abf4ce3cb6ab4",
+      "bytes": 697560,
+      "sha256": "da915a07805ed14bb372954345de953112c633e0abf7f738702a9956f6d9079a",
       "lines": 30972
     },
     {
