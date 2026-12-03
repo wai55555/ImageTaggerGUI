@@ -45,8 +45,8 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
   longer re-read on every model switch or tagging batch.
 - The v0.9 language CSVs keep their behaviour: a row count that does not match the English
   CSV drops only that language, while a CSV that cannot be read at all drops the v0.9
-  translations as a whole, so every tag is shown in English. Replacing one of those CSVs
-  while the app is running is now picked up.
+  translations as a whole; tags with no v1.0 translation then fall back to English.
+  Replacing one of those CSVs while the app is running is now picked up.
 
 - PixAI Tagger v1.0 のタグを、アプリの表示言語（日本語・フランス語・ドイツ語・スペイン語・
   ロシア語・簡体字中国語・繁体字中国語・韓国語）で読めるようにしました。
@@ -62,8 +62,9 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
   ファイルでも表示が壊れず、モデル切替やタグ付け完了のたびに翻訳データ全体を読み直す
   こともなくなりました。
 - v0.9 の言語別 CSV の挙動は従来のままです。英語 CSV と行数が合わない場合はその言語
-  だけ英語表示になりますが、CSV 自体が読めない場合は v0.9 の翻訳全体が英語表示に
-  なります（全タグが英語）。起動中に CSV を差し替えた場合は反映されるようになりました。
+  だけ英語表示になりますが、CSV 自体が読めない場合は v0.9 の翻訳全体が落ち、v1.0 にも
+  訳がないタグだけ英語表示になります。起動中に CSV を差し替えた場合は反映されるように
+  なりました。
 
 ---
 
