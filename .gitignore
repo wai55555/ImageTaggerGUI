@@ -27,6 +27,18 @@ requirements-tools.txt
 models/*/*
 !models/*/model_config.json
 !models/pixai-tagger-v0.9/selected_tags_*.csv
+# PixAI Tagger v1.0 translation delivery: explicit list by design (spec REQ-1.1/REQ-1.4).
+# `config.json` (the downloaded inference config) must stay ignored, so no config*.json glob.
+!models/pixai-tagger-v1.0/config.de.json
+!models/pixai-tagger-v1.0/config.es.json
+!models/pixai-tagger-v1.0/config.fr.json
+!models/pixai-tagger-v1.0/config.jp.json
+!models/pixai-tagger-v1.0/config.ko.json
+!models/pixai-tagger-v1.0/config.ru.json
+!models/pixai-tagger-v1.0/config.zh_CN.json
+!models/pixai-tagger-v1.0/config.zh_TW.json
+!models/pixai-tagger-v1.0/config.i18n.meta.json
+!models/pixai-tagger-v1.0/config.i18n.delivery-manifest.json
 # selected_tags_en.csv is redundant with selected_tags.csv (already English) - keep excluded.
 models/pixai-tagger-v0.9/selected_tags_en.csv
 .aider*

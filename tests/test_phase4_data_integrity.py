@@ -367,6 +367,10 @@ def test_tag_map_is_reloaded_when_the_primary_csv_appears(monkeypatch, tmp_path)
     try:
         model_dir = tmp_path / "models"
         monkeypatch.setattr(main_window.constants, "MODEL_PATH", model_dir / "model.onnx")
+        # v1.0 の実データが models/ に存在しても、このテストは CSV の再読込だけを見る。
+        # 探索先を空のテンポラリへ向けて隔離する（v1.0 マップが非空だと初回から True になる）。
+        monkeypatch.setattr(main_window.constants, "MODELS_DIR", tmp_path / "models_root")
+        monkeypatch.setattr(main_window.constants, "MODELS_RESOURCE_DIR", tmp_path / "resource_root")
 
         loaded: list[int] = []
 

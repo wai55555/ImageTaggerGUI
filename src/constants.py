@@ -185,6 +185,10 @@ except Exception:
 # model_registry.py, so discover_models()'s directory scan skips it and there is no
 # duplicate model_combo entry.
 MODEL_DIR_NAME = "pixai-tagger-v0.9"
+# PixAI Tagger v1.0 lives in its own directory: its translations are clone JSON files
+# and its inference config.json is downloaded by model_config.json's network.files.
+# Kept separate from MODEL_DIR_NAME so v0.9's legacy path semantics stay unambiguous.
+PIXAI_V1_DIR_NAME = "pixai-tagger-v1.0"
 _NEW_PIXAI_DIR = MODELS_DIR / MODEL_DIR_NAME
 _LEGACY_PIXAI_DIR = BASE_DIR / "pixai-tagger-v0.9-onnx"
 if not (_NEW_PIXAI_DIR / "model.onnx").is_file() and (_LEGACY_PIXAI_DIR / "model.onnx").is_file():

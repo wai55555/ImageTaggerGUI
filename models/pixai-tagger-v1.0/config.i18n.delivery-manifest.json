@@ -1,0 +1,74 @@
+{
+  "schema": "pixai-tagger-i18n-delivery/1",
+  "generated_at": "2026-12-02T00:34:20+00:00",
+  "base": {
+    "name": "config.json",
+    "bytes": 693918,
+    "sha256": "f8a19b38661c37dc5fd519f2137be70f6f897972021b4ebc17b7d35a0e27b9dd",
+    "lines": 30972
+  },
+  "files": [
+    {
+      "name": "config.de.json",
+      "bytes": 725579,
+      "sha256": "d05899c838c1a1ed4a01baa701eecbb6bdead34163b2421d3126bbafb36e81e3",
+      "lines": 30972
+    },
+    {
+      "name": "config.es.json",
+      "bytes": 739563,
+      "sha256": "df8ab7e0021ea78acf56cfffa5d1fa394e9ff45e020f56923c2d9c54eb03f0f3",
+      "lines": 30972
+    },
+    {
+      "name": "config.fr.json",
+      "bytes": 741420,
+      "sha256": "ce85e7b65cb1a14b4a9aa92335d7187f8844b23112eddeaae378186723a4e73a",
+      "lines": 30972
+    },
+    {
+      "name": "config.jp.json",
+      "bytes": 877070,
+      "sha256": "78232b1690225ce2cbdb06dd593c05377b90c7f4f9d6546427861a5632de42b3",
+      "lines": 30972
+    },
+    {
+      "name": "config.ko.json",
+      "bytes": 787074,
+      "sha256": "32fb7ddc4badeb0472b8dd78c45630cfe6b796dfc379c1a7d49c33566fa23a23",
+      "lines": 30972
+    },
+    {
+      "name": "config.ru.json",
+      "bytes": 1038352,
+      "sha256": "7986c5efb31825fed7901b188c0479c8387faded4aab86a945f769df03993db3",
+      "lines": 30972
+    },
+    {
+      "name": "config.zh_CN.json",
+      "bytes": 698012,
+      "sha256": "11e4c5af827493d5eb0d806befd37c5167c1bc977474cd5937b4c05e9c915f32",
+      "lines": 30972
+    },
+    {
+      "name": "config.zh_TW.json",
+      "bytes": 697560,
+      "sha256": "da915a07805ed14bb372954345de953112c633e0abf7f738702a9956f6d9079a",
+      "lines": 30972
+    },
+    {
+      "name": "config.i18n.meta.json",
+      "bytes": 3466,
+      "sha256": "c98b37efcd97951f1485d71351af8a009308f97b2b8124b9c1e1ddbca02e8db6",
+      "lines": 97
+    }
+  ],
+  "excluded": [
+    ".progress/",
+    ".backup-sidecars/",
+    ".backup-prefix/",
+    ".fix-suffix/",
+    "config.i18n.manifest.*.json",
+    "config.i18n.delivery-manifest.json"
+  ]
+}

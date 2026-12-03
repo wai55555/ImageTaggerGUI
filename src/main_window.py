@@ -69,11 +69,16 @@ from locale_manager import (
     normalize_language_code,
 )
 from model_mode_controller import ModelModeController
-from model_registry import ModelEntry, config_mapping, discover_models, get_model_entry
+from model_registry import (
+    ModelEntry,
+    config_mapping,
+    get_model_entry,
+    pixai_fallback_entry,
+)
 from settings_binding import SettingsBinding
 from startup_prompts import StartupPrompts
 from tag_panel import TagPanel
-from tag_utils import load_tag_translation_map
+from tag_utils import load_pixai_v1_translation_map, load_tag_translation_map
 from tagging_core import ExistingFileMode, OverwriteDecision
 from text_io import atomic_write_text
 from ui_main_window import Ui_MainWindow
@@ -113,6 +118,12 @@ _WIN_PRIMARY_LANGID_TO_CODE = {
 _WIN_CHINESE_SUBLANG_TO_CODE = {
     0x01: "zh_TW", 0x02: "zh_CN", 0x03: "zh_TW", 0x04: "zh_CN", 0x05: "zh_TW",
 }
+
+# 翻訳マップの再試行を打ち切ったあと、もう一度だけ試すまでの間隔（秒）。
+# スタンプは「有無＋mtime」しか見ないので、mtime を変えずに読めるように戻った
+# ケース（ロック解除など）を拾うための二重の保険。短くしすぎると壊れた配信物で
+# 全量読込が頻発する。
+_TAG_MAP_RETRY_COOLDOWN_SECONDS = 60.0
 
 
 def _os_language_raw() -> str:
@@ -378,7 +389,13 @@ class MainWindow(QMainWindow):
         
         self.tag_translation_map: dict[str, list[str]] = {}
         # REQ-4.7 / R31-1: 翻訳 CSV の「正本」が現れたかを判定するためのスタンプ。
-        self._tag_map_stamp: tuple[bool, float] | None = None
+        self._tag_map_stamp: tuple[tuple[bool, float], ...] | None = None
+        # 空マップが返ったスタンプ（同じ状態で無制限に再試行しないための記録）。
+        self._tag_map_retry_stamp: tuple[tuple[bool, float], ...] | None = None
+        # 空振りが続いて再試行を打ち切ったスタンプ。
+        self._tag_map_abandoned_stamp: tuple[tuple[bool, float], ...] | None = None
+        # 打ち切った時刻（monotonic）。クールダウン経過後に 1 回だけ再試行する。
+        self._tag_map_abandoned_at: float | None = None
         # キャプション編集欄が最後にロード／保存した内容（REQ-4.3 の dirty 判定）。
         self._caption_loaded_text: str = ""
         self._tag_display_language: str = "English"
@@ -415,6 +432,10 @@ class MainWindow(QMainWindow):
         """Performs the initial loading of images and tags after the main window is shown."""
         self._report_storage_location()
         self._report_vlm_config_problems()
+        # REQ-8: capture the stamp BEFORE loading. If a clone changes while the map is
+        # being read, the post-load state must not be recorded as "already applied" -
+        # the next refresh has to see the difference and reload.
+        self._tag_map_stamp = self._shared_tag_csv_stamp()
         self.tag_translation_map = self._load_shared_tag_translation_map()
         # REQ-8D.1 / R16-1: config 由来の存在しないフォルダを作り直さない。
         self.reload_image_list(create_missing=False)
@@ -436,18 +457,174 @@ class MainWindow(QMainWindow):
         self._maybe_prompt_update_check()
 
     def _load_shared_tag_translation_map(self) -> dict[str, list[str]]:
-        """Load PixAI's shared translations; tags without a match stay in English."""
-        return load_tag_translation_map(constants.MODEL_PATH.parent,
-                                        constants.MODELS_DIR / constants.MODEL_DIR_NAME,
-                                        constants.MODELS_RESOURCE_DIR / constants.MODEL_DIR_NAME)
+        """Load PixAI's shared translations; tags without a match stay in English.
 
-    def _shared_tag_csv_stamp(self) -> tuple[bool, float]:
-        """正本（最優先ディレクトリ）の selected_tags.csv の有無と mtime。"""
-        path = constants.MODEL_PATH.parent / "selected_tags.csv"
+        REQ-6: the v0.9 CSV map stays the base (it also covers every non-PixAI model),
+        then the v1.0 clone map overrides only slots that actually translated the tag.
+        A v1.0 slot that fell back to English must not erase a v0.9 translation.
+        """
+        mapping = load_tag_translation_map(constants.MODEL_PATH.parent,
+                                           constants.MODELS_DIR / constants.MODEL_DIR_NAME,
+                                           constants.MODELS_RESOURCE_DIR / constants.MODEL_DIR_NAME)
+        v1_mapping = load_pixai_v1_translation_map(
+            constants.MODELS_DIR / constants.PIXAI_V1_DIR_NAME,
+            constants.MODELS_RESOURCE_DIR / constants.PIXAI_V1_DIR_NAME,
+        )
+        for tag, translations in v1_mapping.items():
+            existing = mapping.get(tag)
+            if existing is None:
+                mapping[tag] = list(translations)
+                continue
+            for slot, value in enumerate(translations):
+                # `tag` is the normalized English key, so a value equal to it is the
+                # English fallback slot, not a translation (REQ-6). Compare without
+                # case/underscore/spacing so "Krita (medium)" (a clone cell left in
+                # English) does not overwrite a real v0.9 translation.
+                if self._is_v1_english_fallback(value, tag):
+                    continue
+                if slot < len(existing):
+                    existing[slot] = value
+                else:
+                    existing.append(value)
+        return mapping
+
+    @staticmethod
+    def _is_v1_english_fallback(value: str, english_tag: str) -> bool:
+        """True when a v1.0 cell is just the English tag in another spelling."""
+        def normalize(text: str) -> str:
+            # Collapse every whitespace run (full-width included) as well as `_`, so
+            # "Krita  (medium)" / "Krita_(medium)" both count as the English tag.
+            return tag_utils.normalize_tag_whitespace(text.replace("_", " ")).casefold()
+
+        return normalize(value) == normalize(english_tag)
+
+    @staticmethod
+    def _path_stamp(path: Path) -> tuple[bool, float]:
+        """Existence + mtime, used by the composite translation-map stamp (REQ-8)."""
         try:
             return (True, path.stat().st_mtime) if path.is_file() else (False, 0.0)
         except OSError:
             return (False, 0.0)
+
+    def _shared_tag_csv_stamp(self) -> tuple[tuple[bool, float], ...]:
+        """Stamp every file whose appearance/update must trigger a map reload.
+
+        REQ-8: the v0.9 CSV is no longer enough. After a v1.0 model download completes
+        in the same session, config.json / meta / manifest appear under the v1.0
+        directory and the map has to be rebuilt without restarting the app.
+        """
+        # load_tag_translation_map() searches these directories in order for
+        # `selected_tags.csv` AND the per-language `selected_tags_<lang>.csv`. Every file
+        # it may read belongs in the stamp: a language CSV that is not covered here can
+        # be replaced without the reload check noticing.
+        v09_dirs = (
+            constants.MODEL_PATH.parent,
+            constants.MODELS_DIR / constants.MODEL_DIR_NAME,
+            constants.MODELS_RESOURCE_DIR / constants.MODEL_DIR_NAME,
+        )
+        paths: list[Path] = []
+        for directory in dict.fromkeys(v09_dirs):  # 重複除去（順序は保つ）
+            paths.append(directory / "selected_tags.csv")
+            paths.extend(
+                directory / f"selected_tags_{locale}.csv"
+                for locale in tag_utils._TRANSLATION_LANGUAGE_SUFFIXES
+            )
+        for root in (constants.MODELS_DIR, constants.MODELS_RESOURCE_DIR):
+            v1_dir = root / constants.PIXAI_V1_DIR_NAME
+            paths.extend((
+                v1_dir / "config.json",
+                v1_dir / "config.i18n.meta.json",
+                v1_dir / "config.i18n.delivery-manifest.json",
+            ))
+            # A repaired/replaced clone must also be picked up, not only the download
+            # completion files (the clones are read by the same loader).
+            paths.extend(
+                v1_dir / f"config.{locale}.json"
+                for locale in tag_utils._TRANSLATION_LANGUAGE_SUFFIXES
+            )
+        return tuple(self._path_stamp(path) for path in paths)
+
+    def _load_shared_tag_translation_map_with_retry(
+        self, stamp: tuple[tuple[bool, float], ...]
+    ) -> dict[str, list[str]] | None:
+        """Load the shared map for `stamp`, sharing one retry budget per file state.
+
+        Both reload entry points use this (the periodic refresh and the model switch),
+        so a delivery that keeps coming back empty is read at most twice in a row per
+        file state no matter which entry point tries first. After that the state is
+        abandoned and only retried once per cooldown window.
+
+        Returns None when the read produced nothing: the caller must then keep the
+        current map. `_tag_map_stamp` is left unchanged in that case so the next call
+        retries; after the second empty result the stamp is recorded as abandoned
+        instead, which stops the reload from running after every batch. A read that was
+        itself the cooldown retry goes straight back to abandoned, so one window costs
+        exactly one read.
+        """
+        was_abandoned = self._tag_map_abandoned_stamp == stamp
+        previous_stamp = self._tag_map_stamp
+        # Capture before loading, so a clone that changes during the load is picked up
+        # by the next refresh.
+        self._tag_map_stamp = stamp
+        new_map = self._load_shared_tag_translation_map()
+        if new_map:
+            self._tag_map_retry_stamp = None
+            self._tag_map_abandoned_stamp = None
+            self._tag_map_abandoned_at = None
+            return new_map
+        if was_abandoned or self._tag_map_retry_stamp == stamp:
+            # Either the same state already produced an empty map twice, or this read
+            # was the one retry the cooldown allowed. Both mean the delivery is broken
+            # rather than momentarily unreadable: stop re-reading the whole delivery
+            # after every batch and restart the quiet period.
+            self._tag_map_stamp = stamp
+            self._tag_map_retry_stamp = None
+            self._tag_map_abandoned_stamp = stamp
+            self._tag_map_abandoned_at = time.monotonic()
+            write_debug_log(
+                "tag translations: the shared map is still empty after retrying the "
+                "same files; pausing reload attempts until a file changes or the "
+                f"{_TAG_MAP_RETRY_COOLDOWN_SECONDS:.0f}s retry cooldown expires"
+            )
+        else:
+            self._tag_map_stamp = previous_stamp
+            self._tag_map_retry_stamp = stamp
+        return None
+
+    def _tag_map_retry_due(self) -> bool:
+        """True when an abandoned file state may be retried (slow retry).
+
+        The stamp only covers existence + mtime, so a file that becomes readable again
+        without touching mtime (a released lock, a restored copy that kept timestamps)
+        would otherwise never be re-read. Retrying on a cooldown keeps the cost bounded
+        per state instead of re-reading a broken delivery after every batch.
+        """
+        if self._tag_map_abandoned_at is None:
+            return False
+        return time.monotonic() - self._tag_map_abandoned_at >= _TAG_MAP_RETRY_COOLDOWN_SECONDS
+
+    def _tag_map_needs_reload(
+        self, stamp: tuple[tuple[bool, float], ...], *, force: bool = False
+    ) -> bool:
+        """True when the shared map has to be (re)read for `stamp`.
+
+        One predicate for every reload entry point: a file state that was never applied
+        or no longer matches, a lost map, and a state whose retry budget is spent. An
+        abandoned state is only retried once the cooldown has elapsed, which is what
+        keeps a broken delivery from being re-parsed after each batch.
+
+        `force` re-reads an up-to-date state (the post-download path), but it does not
+        override the cooldown: an abandoned state already came back empty for these
+        very files, so another read could not produce anything new and would extend the
+        quiet period by pushing the deadline forward.
+        """
+        if self._tag_map_stamp != stamp:
+            return True
+        if self._tag_map_abandoned_stamp == stamp:
+            return self._tag_map_retry_due()
+        if force:
+            return True
+        return not self.tag_translation_map
 
     def _refresh_shared_tag_translation_map(self, *, force: bool = False) -> bool:
         """REQ-4.7 / R31-1: 翻訳の正本が現れた／更新されたときだけ読み直す。
@@ -458,11 +635,10 @@ class MainWindow(QMainWindow):
         読み直しの判断は正本ファイルのスタンプ（有無＋mtime）で行う（NFR-4）。
         """
         stamp = self._shared_tag_csv_stamp()
-        if not force and self._tag_map_stamp == stamp:
+        if not self._tag_map_needs_reload(stamp, force=force):
             return False
-        self._tag_map_stamp = stamp
-        new_map = self._load_shared_tag_translation_map()
-        if not new_map:
+        new_map = self._load_shared_tag_translation_map_with_retry(stamp)
+        if new_map is None:
             return False
         self.tag_translation_map = new_map
         self.display_current_tag_page()
@@ -1676,13 +1852,13 @@ class MainWindow(QMainWindow):
             self.settings.model.verified_models = load_settings(config).model.verified_models
             self._check_model_status_and_update_ui() # On success, check status to show "TAG" button
             
-            # Reload tag translation map as files are now available
-            self.tag_translation_map = self._load_shared_tag_translation_map()
-            
-            # Update UI with new translation map
-            self.display_current_tag_page()
-            self._display_image_tag_page()
-            self.grid_view_widget.set_tag_display_language(self._tag_display_language, self.tag_translation_map)
+            # Reload the tag translation map now that the files are available. force=True
+            # because the stamp may already match what was captured before the download.
+            # Failure handling is the shared one: the current map is kept, and either the
+            # next refresh retries or - if this state was already abandoned after two
+            # empty reads - the retry waits for the cooldown, which a forced read does
+            # not restart.
+            self._refresh_shared_tag_translation_map(force=True)
         else:
             self.update_log(self.locale_manager.get_string("MainWindow", "Model_Download_Failed"), "red")
             self._check_model_status_and_update_ui(force_download=True) # On failure/stop, force "Download" button
@@ -1823,13 +1999,17 @@ class MainWindow(QMainWindow):
 
     def _current_model_entry(self) -> ModelEntry:
         """Returns the ModelEntry for the currently selected model_id (spec.md 8.4節).
-        Falls back to the PixAI pseudo-entry (always first) for an unknown/stale model_id."""
+        Falls back to the PixAI v0.9 pseudo-entry for an unknown/stale model_id; that
+        entry is the abnormal-case receptacle, not the first entry in the picker
+        (pixai-tagger-v1.0 now sorts first)."""
         entry = get_model_entry(self.settings.model.model_id)
         if entry is not None:
             return entry
         # Stale / hidden-manual-download model_id: normalize the setting to the fallback
         # so the downloader and every other consumer agree on which model is active.
-        fallback = discover_models()[0]
+        # REQ-12.3: this fallback is the PixAI v0.9 pseudo-entry (the abnormal-case
+        # receptacle), NOT simply the first picker entry - v1.0 now sorts first.
+        fallback = pixai_fallback_entry()
         if self.settings.model.model_id != fallback.model_id:
             write_debug_log(f"Unknown model_id '{self.settings.model.model_id}'; falling back to '{fallback.model_id}'.")
             self.settings.model.model_id = fallback.model_id

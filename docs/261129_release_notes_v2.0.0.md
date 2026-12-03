@@ -8,7 +8,7 @@
 ## Release title
 
 ```
-v2.0.0 — Reliability & data-safety overhaul / 堅牢性とデータ保護の全面改修
+v2.0.0 — PixAI Tagger v1.0 tag translations & reliability overhaul / PixAI Tagger v1.0 のタグ翻訳と堅牢性の全面改修
 ```
 
 ---
@@ -17,13 +17,54 @@ v2.0.0 — Reliability & data-safety overhaul / 堅牢性とデータ保護の�
 
 ## What's Changed / 主な変更
 
-v2.0.0 is an internal-quality release: the review loops' 129 UI/state/undo/data-safety findings and
-the remaining review-loop phases are merged. No new features or UI layout changes. Tag output,
-config keys and file layouts are unchanged, except for the corrections listed below.
+v2.0.0 is the release that adds PixAI Tagger v1.0 tag translations (the main feature),
+together with the review loops' 129 UI/state/undo/data-safety findings and the remaining
+review-loop phases. UI layout is unchanged. Tag output and config keys are unchanged,
+except for the corrections listed below.
 
-v2.0.0 は内部品質のリリースです。レビューループで確定した UI・状態管理・Undo・データ保護の
-指摘 129 件と、レビューループ側の残フェーズを取り込みました。新機能や UI レイアウトの変更は
-ありません。タグ出力・設定キー・ファイル配置は従来どおりで、以下に挙げる修正のみ挙動が変わります。
+v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビューループで確定した UI・
+状態管理・Undo・データ保護の指摘 129 件、レビューループ側の残フェーズを取り込んだ
+リリースです。UI レイアウトは変更していません。タグ出力・設定キーは従来どおりで、
+以下に挙げる修正のみ挙動が変わります。
+
+---
+
+### PixAI Tagger v1.0 tag translations / PixAI Tagger v1.0 のタグ翻訳
+- PixAI Tagger v1.0's tags can now be read in the app's display languages (Japanese, French,
+  German, Spanish, Russian, Simplified Chinese, Traditional Chinese and Korean).
+- When v1.0 has no translation for a tag in a language, the app keeps an existing v0.9
+  translation for that tag when one exists, and shows the English tag otherwise.
+- The translation map is shared by all models: overlapping tags may therefore show a v1.0
+  translation even when a v0.9 model is selected. Other v0.9 translations are unchanged.
+- PixAI Tagger v1.0 is now the default model for new installs and for configurations that
+  do not store a `model_id`. A saved `model_id` is not migrated. Pre-multi-model configs
+  that only have `[Model] verified` keep their implicit v0.9 model.
+- v1.0 translation files are validated before use: each language file is checked against
+  the delivery manifest, and a damaged one falls back to English for that language only.
+  A BOM or a deeply nested file no longer breaks the display, and the delivery is no
+  longer re-read on every model switch or tagging batch.
+- The v0.9 language CSVs keep their behaviour: a row count that does not match the English
+  CSV drops only that language, while a CSV that cannot be read at all drops the v0.9
+  translations as a whole; tags with no v1.0 translation then fall back to English.
+  Replacing one of those CSVs while the app is running is now picked up.
+
+- PixAI Tagger v1.0 のタグを、アプリの表示言語（日本語・フランス語・ドイツ語・スペイン語・
+  ロシア語・簡体字中国語・繁体字中国語・韓国語）で読めるようにしました。
+- v1.0 にその言語の翻訳が無いタグは、v0.9 の翻訳があればそれを残し、無ければ英語のタグを
+  表示します。
+- 翻訳マップは全モデル共有のため、v0.9 モデルを選んでいても重複するタグは v1.0 の翻訳で
+  表示されることがあります。それ以外の v0.9 の翻訳表示は従来どおりです。
+- 新規インストール時と、`model_id` が保存されていない設定では PixAI Tagger v1.0 が
+  既定になります。保存済みの `model_id` は移行しません。マルチモデル以前の
+  `[Model] verified` だけを持つ設定は、暗黙の v0.9 を維持します。
+- v1.0 の翻訳ファイルは使用前に検証します。各言語ファイルは配信マニフェストと照合し、
+  壊れている場合はその言語だけ英語表示にフォールバックします。BOM 付きや深いネストの
+  ファイルでも表示が壊れず、モデル切替やタグ付け完了のたびに翻訳データ全体を読み直す
+  こともなくなりました。
+- v0.9 の言語別 CSV の挙動は従来のままです。英語 CSV と行数が合わない場合はその言語
+  だけ英語表示になりますが、CSV 自体が読めない場合は v0.9 の翻訳全体が落ち、v1.0 にも
+  訳がないタグだけ英語表示になります。起動中に CSV を差し替えた場合は反映されるように
+  なりました。
 
 ---
 
@@ -112,14 +153,18 @@ v2.0.0 は内部品質のリリースです。レビューループで確定し�
 ---
 
 ## Notes / 注意
-- No new features or UI layout changes. Tag output, `config.ini` keys and file layouts are
-  unchanged except where this note lists a correction.
+- UI layout is unchanged. Tag output and `config.ini` keys are unchanged except where this
+  note lists a correction. Existing `config.ini` files are not migrated to the new default
+  model; they use v1.0 only when no `model_id` is stored, except legacy verified-only
+  configs which keep v0.9.
 - `%LOCALAPPDATA%\ImageTaggerGUI` is used only when the install folder is not writable; nothing is
   migrated automatically. / 書き込み不可の環境でのみ使われ、自動移行はしません。
 - CI now runs lint/type/tests on every push to `dev`/`main` and on pull requests.
 
-- 新機能・UI レイアウト変更はありません。本注意で挙げた修正を除き、タグ出力・`config.ini` の
-  キー・ファイル配置は従来どおりです。
+- UI レイアウトは変更していません。本注意で挙げた修正を除き、タグ出力・`config.ini` の
+  キーは従来どおりです。既存の `config.ini` を新しい既定モデルへ移行することはせず、
+  `model_id` が保存されていない場合だけ v1.0 を使います（旧 `[Model] verified` のみの
+  設定は v0.9 を維持）。
 - CI は `dev`/`main` への push と Pull Request で lint・型・テストを実行します。
 
 **Full changelog**: https://github.com/wai55555/ImageTaggerGUI/compare/v1.9.0...v2.0.0

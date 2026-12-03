@@ -200,7 +200,7 @@ class DownloaderWorker(QObject):
     progress_update = Signal(int, float, float) # percentage, downloaded_mb, total_mb
     download_finished = Signal(bool) # success/failure
 
-    def __init__(self, get_string: GetString | None = None, model_id: str = "pixai-tagger-v0.9"):
+    def __init__(self, get_string: GetString | None = None, model_id: str = "pixai-tagger-v1.0"):
         super().__init__()
         self.get_string: GetString = get_string if get_string else default_get_string_fallback
         self.model_id = model_id
