@@ -153,6 +153,8 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
 ---
 
 ## Notes / 注意
+- The release zip now includes `readme.md` and the localized `readme/` files next to the
+  executable.
 - UI layout is unchanged. Tag output and `config.ini` keys are unchanged except where this
   note lists a correction. Existing `config.ini` files are not migrated to the new default
   model; they use v1.0 only when no `model_id` is stored, except legacy verified-only
@@ -165,6 +167,7 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
   キーは従来どおりです。既存の `config.ini` を新しい既定モデルへ移行することはせず、
   `model_id` が保存されていない場合だけ v1.0 を使います（旧 `[Model] verified` のみの
   設定は v0.9 を維持）。
+- リリースzipには `readme.md` と各言語の `readme/` を実行ファイルと同じ階層に同梱します。
 - CI は `dev`/`main` への push と Pull Request で lint・型・テストを実行します。
 
 **Full changelog**: https://github.com/wai55555/ImageTaggerGUI/compare/v1.9.0...v2.0.0

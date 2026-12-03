@@ -4,6 +4,7 @@ import ast
 import glob
 import os
 import re
+import shutil
 
 _project_root = os.path.abspath(SPECPATH)
 _source_dir = os.path.join(_project_root, 'src')
@@ -161,3 +162,14 @@ coll = COLLECT(
     upx_exclude=[],
     name=_app_name(),
 )
+
+# PyInstaller places datas under _internal/. Ship the documentation where users
+# expect it: next to the executable in the release zip.
+_dist_root = os.path.join(DISTPATH, _app_name())
+_readme = os.path.join(_project_root, 'readme.md')
+if not os.path.isfile(_readme):
+    raise SystemExit('ImageTaggerGUI.spec: readme.md is missing from the project root')
+shutil.copy2(_readme, os.path.join(_dist_root, 'readme.md'))
+_localized_readme = os.path.join(_project_root, 'readme')
+if os.path.isdir(_localized_readme):
+    shutil.copytree(_localized_readme, os.path.join(_dist_root, 'readme'), dirs_exist_ok=True)
