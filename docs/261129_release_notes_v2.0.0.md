@@ -39,11 +39,14 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
 - PixAI Tagger v1.0 is now the default model for new installs and for configurations that
   do not store a `model_id`. A saved `model_id` is not migrated. Pre-multi-model configs
   that only have `[Model] verified` keep their implicit v0.9 model.
-- Translation files are validated before use: each language file is checked against the
-  delivery manifest, and a BOM, a deeply nested file or a replaced v0.9 language CSV no
-  longer breaks or freezes the translation display. A damaged language file falls back to
-  English for that language only, and the delivery is no longer re-read on every model
-  switch or tagging batch.
+- v1.0 translation files are validated before use: each language file is checked against
+  the delivery manifest, and a damaged one falls back to English for that language only.
+  A BOM or a deeply nested file no longer breaks the display, and the delivery is no
+  longer re-read on every model switch or tagging batch.
+- The v0.9 language CSVs keep their behaviour: a row count that does not match the English
+  CSV drops only that language, while a CSV that cannot be read at all drops the v0.9
+  translations as a whole, so every tag is shown in English. Replacing one of those CSVs
+  while the app is running is now picked up.
 
 - PixAI Tagger v1.0 のタグを、アプリの表示言語（日本語・フランス語・ドイツ語・スペイン語・
   ロシア語・簡体字中国語・繁体字中国語・韓国語）で読めるようにしました。
@@ -54,10 +57,13 @@ v2.0.0 は、PixAI Tagger v1.0 のタグ翻訳（主機能）と、レビュー�
 - 新規インストール時と、`model_id` が保存されていない設定では PixAI Tagger v1.0 が
   既定になります。保存済みの `model_id` は移行しません。マルチモデル以前の
   `[Model] verified` だけを持つ設定は、暗黙の v0.9 を維持します。
-- 翻訳ファイルは使用前に検証します。各言語ファイルは配信マニフェストと照合し、
-  BOM 付き・深いネスト・v0.9 言語別 CSV の差し替えでも翻訳表示が壊れたり止まったり
-  しません。壊れた言語ファイルはその言語だけ英語表示にフォールバックし、モデル切替や
-  タグ付け完了のたびに翻訳データ全体を読み直すこともなくなりました。
+- v1.0 の翻訳ファイルは使用前に検証します。各言語ファイルは配信マニフェストと照合し、
+  壊れている場合はその言語だけ英語表示にフォールバックします。BOM 付きや深いネストの
+  ファイルでも表示が壊れず、モデル切替やタグ付け完了のたびに翻訳データ全体を読み直す
+  こともなくなりました。
+- v0.9 の言語別 CSV の挙動は従来のままです。英語 CSV と行数が合わない場合はその言語
+  だけ英語表示になりますが、CSV 自体が読めない場合は v0.9 の翻訳全体が英語表示に
+  なります（全タグが英語）。起動中に CSV を差し替えた場合は反映されるようになりました。
 
 ---
 
