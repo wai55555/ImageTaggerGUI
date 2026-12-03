@@ -56,9 +56,12 @@ _model_datas += [
 # the build into depending on the developer's local download state (the v0.9 trap).
 # config.i18n.delivery-manifest.json is bundled for runtime validation only (D-2).
 _pixai_v1_dir = os.path.join(_project_root, 'models', 'pixai-tagger-v1.0')
-_pixai_v1_files = (
-    'config.de.json', 'config.es.json', 'config.fr.json', 'config.jp.json',
-    'config.ko.json', 'config.ru.json', 'config.zh_CN.json', 'config.zh_TW.json',
+# Keep the locale list in sync with the loader's single source of truth. A language
+# added to tag_utils._TRANSLATION_LANGUAGE_SUFFIXES must not be silently omitted from
+# the frozen build's clone set.
+_pixai_v1_files = tuple(
+    f'config.{suffix}.json' for suffix in _translation_suffixes()
+) + (
     'config.i18n.meta.json', 'config.i18n.delivery-manifest.json',
 )
 # A release must ship the complete delivery: silently dropping a missing file would

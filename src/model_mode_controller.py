@@ -53,26 +53,9 @@ class ModelModeController:
 
     def _reload_translation_map(self) -> None:
         """Refresh tag labels from the shared PixAI translations for the active model."""
-        mw = self.mw
-        # REQ-8: only rebuild when a source file appeared/was updated. on_model_changed()
-        # also runs for display-only switches (the VLM toggle passes seed_defaults=False)
-        # and on startup right after initial_load() already built the map, so reloading
-        # unconditionally re-read the whole delivery on the UI thread for nothing.
-        # An empty current map still reloads: that is the state a failed/never-completed
-        # load leaves behind, and it must stay retryable.
-        stamp = mw._shared_tag_csv_stamp()
-        # Same reload predicate as the periodic refresh, so one file state shares a
-        # single retry budget no matter which entry point is called first.
-        if not mw._tag_map_needs_reload(stamp):
-            return
-        new_map = mw._load_shared_tag_translation_map_with_retry(stamp)
-        if new_map is None:
-            # An empty read must not replace the working translations.
-            return
-        mw.tag_translation_map = new_map
-        mw.display_current_tag_page()
-        mw._display_image_tag_page()
-        mw.grid_view_widget.set_tag_display_language(mw._tag_display_language, mw.tag_translation_map)
+        # One implementation for every reload entry point: the stamp check, the shared
+        # retry budget and the UI/grid refresh all live in MainWindow.
+        self.mw._refresh_shared_tag_translation_map()
 
     # Fallback per-category defaults when a model_config.json doesn't spell them out.
     # character の既定は app_settings.DEFAULT_CHARACTER_THRESHOLD が単一の正本

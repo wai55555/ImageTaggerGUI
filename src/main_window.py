@@ -622,6 +622,11 @@ class MainWindow(QMainWindow):
             return True
         if self._tag_map_abandoned_stamp == stamp:
             return self._tag_map_retry_due()
+        if self._tag_map_retry_stamp == stamp:
+            # A forced load that came back empty with an already-applied stamp left the
+            # current (non-empty) map in place. Without this, the periodic refresh would
+            # treat the map as up to date and never retry the transient failure.
+            return True
         if force:
             return True
         return not self.tag_translation_map

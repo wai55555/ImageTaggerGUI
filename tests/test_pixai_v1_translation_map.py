@@ -556,6 +556,9 @@ def _stamp_window(monkeypatch, tmp_path):
         lambda stamp, **kwargs: main_window.MainWindow._tag_map_needs_reload(window, stamp, **kwargs)
     )
     window._tag_map_retry_due = lambda: main_window.MainWindow._tag_map_retry_due(window)
+    window._refresh_shared_tag_translation_map = (
+        lambda **kwargs: main_window.MainWindow._refresh_shared_tag_translation_map(window, **kwargs)
+    )
     return window, v1_dir, load_calls
 
 
@@ -666,6 +669,23 @@ def test_forced_refresh_keeps_the_current_map_when_the_load_fails(monkeypatch, t
     assert main_window.MainWindow._refresh_shared_tag_translation_map(window, force=True) is False
     assert window.tag_translation_map == working
     assert len(load_calls) == 1
+
+
+def test_forced_failure_is_retried_once_by_the_next_periodic_refresh(monkeypatch, tmp_path):
+    """強制読込の初回失敗を、非空マップがあっても次の定期 refresh が拾う。"""
+    window, _v1_dir, load_calls = _stamp_window(monkeypatch, tmp_path)
+    working = {"1girl": ["1人の女の子"] + ["1girl"] * 7}
+    window.tag_translation_map = dict(working)
+    window._tag_map_stamp = window._shared_tag_csv_stamp()
+    window._load_shared_tag_translation_map = lambda: load_calls.append(1) or {}
+
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window, force=True) is False
+    # 同じスタンプでも、強制読込が残した再試行記録を通常 refresh が消費する。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    assert len(load_calls) == 2
+    # 2 回目の空振りで打ち切り、以降は同じ状態を読み直さない。
+    assert main_window.MainWindow._refresh_shared_tag_translation_map(window) is False
+    assert len(load_calls) == 2
 
 
 def test_model_switch_keeps_the_map_and_the_stamp_when_the_load_fails(monkeypatch, tmp_path):
