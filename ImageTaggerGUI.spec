@@ -51,6 +51,35 @@ _model_datas += [
     if os.path.isfile(os.path.join(_pixai_dir, f'selected_tags_{suffix}.csv'))
 ]
 
+# PixAI Tagger v1.0 translation delivery (spec REQ-1.4): an EXPLICIT list, matching the
+# v0.9 CSVs. A `config*.json` glob would also sweep up the downloaded config.json and drag
+# the build into depending on the developer's local download state (the v0.9 trap).
+# config.i18n.delivery-manifest.json is bundled for runtime validation only (D-2).
+_pixai_v1_dir = os.path.join(_project_root, 'models', 'pixai-tagger-v1.0')
+# Keep the locale list in sync with the loader's single source of truth. A language
+# added to tag_utils._TRANSLATION_LANGUAGE_SUFFIXES must not be silently omitted from
+# the frozen build's clone set.
+_pixai_v1_files = tuple(
+    f'config.{suffix}.json' for suffix in _translation_suffixes()
+) + (
+    'config.i18n.meta.json', 'config.i18n.delivery-manifest.json',
+)
+# A release must ship the complete delivery: silently dropping a missing file would
+# produce a build that falls back to English for part of the feature. Fail here instead.
+_missing_pixai_v1 = [
+    name for name in _pixai_v1_files
+    if not os.path.isfile(os.path.join(_pixai_v1_dir, name))
+]
+if _missing_pixai_v1:
+    raise SystemExit(
+        'ImageTaggerGUI.spec: missing PixAI Tagger v1.0 translation file(s): '
+        + ', '.join(_missing_pixai_v1)
+    )
+_model_datas += [
+    (os.path.join(_pixai_v1_dir, name), os.path.relpath(_pixai_v1_dir, _project_root))
+    for name in _pixai_v1_files
+]
+
 
 # The runtime GPU-component manifest, if a release build has generated it
 # (tools/gen_gpu_components.py). Lands at _internal/gpu_components.json, which

@@ -1,0 +1,97 @@
+{
+  "schema": "pixai-tagger-i18n-meta/1",
+  "locales": {
+    "de": {
+      "language": "de",
+      "source_sha256": "a92f7cc9dd13a8e059bc9b237abc80b9b533723ed36b03890d4151d6b44a93f5",
+      "tags_split_sha256": "e1818551629c41b59da80769b4ccc31a44f3b1d47194e21e1f07d8cb59200ce1",
+      "tag_count": 30877,
+      "policy": "pixai-v1/review-repair",
+      "prompt_version": 2,
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ]
+    },
+    "es": {
+      "language": "es",
+      "source_sha256": "a92f7cc9dd13a8e059bc9b237abc80b9b533723ed36b03890d4151d6b44a93f5",
+      "tags_split_sha256": "e1818551629c41b59da80769b4ccc31a44f3b1d47194e21e1f07d8cb59200ce1",
+      "tag_count": 30877,
+      "policy": "pixai-v1/review-repair",
+      "prompt_version": 2,
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ]
+    },
+    "fr": {
+      "language": "fr",
+      "source_sha256": "a92f7cc9dd13a8e059bc9b237abc80b9b533723ed36b03890d4151d6b44a93f5",
+      "tags_split_sha256": "e1818551629c41b59da80769b4ccc31a44f3b1d47194e21e1f07d8cb59200ce1",
+      "tag_count": 30877,
+      "policy": "pixai-v1/review-repair",
+      "prompt_version": 2,
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ]
+    },
+    "jp": {
+      "language": "jp",
+      "source_sha256": "a92f7cc9dd13a8e059bc9b237abc80b9b533723ed36b03890d4151d6b44a93f5",
+      "tags_split_sha256": "e1818551629c41b59da80769b4ccc31a44f3b1d47194e21e1f07d8cb59200ce1",
+      "tag_count": 30877,
+      "policy": "pixai-v1/review-repair",
+      "prompt_version": 2,
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ]
+    },
+    "ko": {
+      "language": "ko",
+      "source_sha256": "a92f7cc9dd13a8e059bc9b237abc80b9b533723ed36b03890d4151d6b44a93f5",
+      "tags_split_sha256": "e1818551629c41b59da80769b4ccc31a44f3b1d47194e21e1f07d8cb59200ce1",
+      "tag_count": 30877,
+      "policy": "pixai-v1/review-repair",
+      "prompt_version": 2,
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ]
+    },
+    "ru": {
+      "language": "ru",
+      "source_sha256": "a92f7cc9dd13a8e059bc9b237abc80b9b533723ed36b03890d4151d6b44a93f5",
+      "tags_split_sha256": "e1818551629c41b59da80769b4ccc31a44f3b1d47194e21e1f07d8cb59200ce1",
+      "tag_count": 30877,
+      "policy": "pixai-v1/review-repair",
+      "prompt_version": 2,
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ]
+    },
+    "zh_CN": {
+      "language": "zh_CN",
+      "source_sha256": "a92f7cc9dd13a8e059bc9b237abc80b9b533723ed36b03890d4151d6b44a93f5",
+      "tags_split_sha256": "e1818551629c41b59da80769b4ccc31a44f3b1d47194e21e1f07d8cb59200ce1",
+      "tag_count": 30877,
+      "policy": "pixai-v1/review-repair",
+      "prompt_version": 2,
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ]
+    },
+    "zh_TW": {
+      "language": "zh_TW",
+      "source_sha256": "a92f7cc9dd13a8e059bc9b237abc80b9b533723ed36b03890d4151d6b44a93f5",
+      "tags_split_sha256": "e1818551629c41b59da80769b4ccc31a44f3b1d47194e21e1f07d8cb59200ce1",
+      "tag_count": 30877,
+      "policy": "pixai-v1/review-repair",
+      "prompt_version": 2,
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ]
+    }
+  },
+  "source_file": "config.json",
+  "source_sha256": "a92f7cc9dd13a8e059bc9b237abc80b9b533723ed36b03890d4151d6b44a93f5",
+  "tags_split_sha256": "e1818551629c41b59da80769b4ccc31a44f3b1d47194e21e1f07d8cb59200ce1",
+  "tag_count": 30877
+}

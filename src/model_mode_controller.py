@@ -53,11 +53,9 @@ class ModelModeController:
 
     def _reload_translation_map(self) -> None:
         """Refresh tag labels from the shared PixAI translations for the active model."""
-        mw = self.mw
-        mw.tag_translation_map = mw._load_shared_tag_translation_map()
-        mw.display_current_tag_page()
-        mw._display_image_tag_page()
-        mw.grid_view_widget.set_tag_display_language(mw._tag_display_language, mw.tag_translation_map)
+        # One implementation for every reload entry point: the stamp check, the shared
+        # retry budget and the UI/grid refresh all live in MainWindow.
+        self.mw._refresh_shared_tag_translation_map()
 
     # Fallback per-category defaults when a model_config.json doesn't spell them out.
     # character の既定は app_settings.DEFAULT_CHARACTER_THRESHOLD が単一の正本
