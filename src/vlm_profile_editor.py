@@ -58,11 +58,15 @@ _SECRET_REF = {
 
 class ProfileEditorDialog(QDialog):
     def __init__(self, get_string: GetString, profile_dict: dict | None,
-                 *, read_only: bool = False, parent: QWidget | None = None):
+                 *, read_only: bool = False, draft: bool = False,
+                 parent: QWidget | None = None):
         super().__init__(parent)
         self._t = get_string
         self._src = dict(profile_dict or {})
         self._read_only = read_only
+        # REQ-20: 未登録 ID からの下書き。複数プロバイダーを束ねた場合は、保存時に
+        # 束ね誤りの可能性（切替設定オンのとき誤ったモデルを呼びうる）を伝える。
+        self._draft = draft
         self._result: dict | None = None
         self._ml_thread: QThread | None = None
         self._ml_worker: VlmModelListWorker | None = None
@@ -273,6 +277,11 @@ class ProfileEditorDialog(QDialog):
         if not bindings:
             QMessageBox.warning(self, self.windowTitle(), self._t("Vlm", "ProfileEdit_Need_Route"))
             return
+        if self._draft and len(bindings) > 1:
+            providers = ", ".join(sorted(bindings))
+            QMessageBox.warning(
+                self, self.windowTitle(),
+                self._t("Vlm", "ProfileEdit_Draft_Bundled_Warning", providers=providers))
         pid = self._src.get("profile_id") or vlm_config.new_profile_id(name)
         # REQ-5.1 / R4-9: 読み込んだ dict への差分適用。表示していないキー
         # （family / base_model / aliases 等）と、行の無いプロバイダの binding を残す。

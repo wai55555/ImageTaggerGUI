@@ -18,7 +18,8 @@ from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMessageBox, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
+    QInputDialog, QMessageBox, QPushButton, QRadioButton, QScrollArea, QSizePolicy,
+    QSpinBox, QVBoxLayout, QWidget,
 )
 
 import vlm_catalog_update
@@ -181,6 +182,10 @@ class VlmSettingsDialog(QDialog):
         # タブ選択(おすすめ/すべて表示)はconfig.iniへ永続化しない。ダイアログを
         # 開くたびに常に「おすすめ」から始める(260922_vlm_fallback_ui_candidate_c_plan.md 3節)。
         self._routes_view_mode: str = "recommended"
+        # REQ-19/REQ-20: 「モデル一覧を取得」で見つけた未登録 ID と、束ね候補に使う
+        # プロバイダー別 VLM ID 一覧（ダイアログを開いている間だけ保持）。
+        self._new_model_ids: list[tuple[str, str]] = []
+        self._recent_catalogs: dict[str, list[str]] = {}
         self.setWindowTitle(get_string("Vlm", "Settings_Title"))
         self.setMinimumWidth(_DIALOG_MIN_WIDTH)
         self._build()
@@ -231,11 +236,16 @@ class VlmSettingsDialog(QDialog):
         self.profile_dup_btn = QPushButton(self._t("Vlm", "Profile_Duplicate"))
         self.profile_edit_btn = QPushButton(self._t("Vlm", "Profile_Edit"))
         self.profile_del_btn = QPushButton(self._t("Vlm", "Profile_Delete"))
+        self.profile_draft_btn = QPushButton(self._t("Vlm", "Profile_Draft_From_Model"))
+        self.profile_draft_btn.setToolTip(self._t("Vlm", "Profile_Draft_From_Model_Tooltip"))
+        self.profile_draft_btn.setEnabled(False)
+        self.profile_draft_btn.clicked.connect(self._draft_profile)
         self.profile_new_btn.clicked.connect(self._new_profile)
         self.profile_dup_btn.clicked.connect(self._dup_profile)
         self.profile_edit_btn.clicked.connect(self._edit_profile)
         self.profile_del_btn.clicked.connect(self._del_profile)
-        for b in (self.profile_new_btn, self.profile_dup_btn, self.profile_edit_btn, self.profile_del_btn):
+        for b in (self.profile_new_btn, self.profile_dup_btn, self.profile_edit_btn,
+                  self.profile_del_btn, self.profile_draft_btn):
             prow.addWidget(b)
         pf.addRow(self._t("Vlm", "Settings_Caption_Profile"), prow)
         self.profile_canon_label = QLabel()
@@ -715,9 +725,11 @@ class VlmSettingsDialog(QDialog):
             payload["origin"] = p.origin
         return payload
 
-    def _open_profile_editor(self, src: dict | None, *, read_only: bool = False) -> None:
+    def _open_profile_editor(self, src: dict | None, *, read_only: bool = False,
+                             is_draft: bool = False) -> None:
         from vlm_profile_editor import ProfileEditorDialog
-        dlg = ProfileEditorDialog(self._t, src, read_only=read_only, parent=self)
+        dlg = ProfileEditorDialog(self._t, src, read_only=read_only, draft=is_draft,
+                                  parent=self)
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.result_profile() is None:
             return
         result = dlg.result_profile()
@@ -735,10 +747,30 @@ class VlmSettingsDialog(QDialog):
     def _new_profile(self) -> None:
         self._open_profile_editor(None)
 
+    def _draft_profile(self) -> None:
+        """REQ-19/REQ-20: 未登録 ID を選び、エディタで下書きを開く（自動登録しない）。"""
+        if not self._new_model_ids:
+            QMessageBox.information(self, self._t("Vlm", "Profile_Draft_From_Model"),
+                                    self._t("Vlm", "Profile_Draft_None"))
+            return
+        labels = [f"{provider}: {model_id}" for provider, model_id in self._new_model_ids]
+        choice, accepted = QInputDialog.getItem(
+            self, self._t("Vlm", "Profile_Draft_From_Model"),
+            self._t("Vlm", "Profile_Draft_Pick_Label"), labels, 0, False)
+        if not accepted or not choice:
+            return
+        provider, _, model_id = choice.partition(": ")
+        draft = vlm_config.draft_profile_from_model_id(
+            model_id, provider, self._recent_catalogs)
+        self._open_profile_editor(draft, is_draft=True)
+
     def _dup_profile(self) -> None:
         src = self._profile_dict_for(self.profile_combo.currentData() or "")
         if src:
             src.pop("profile_id", None)   # 新規 ID を振らせる
+            # 複製は新しい利用者プロファイルであり、カタログ外複写の由来印は継がない
+            # （継ぐと、選択するまで選択肢に出ない「カタログ外」扱いになる）。
+            src.pop("origin", None)
             src["display_name"] = f'{src.get("display_name", "")} (copy)'
         self._open_profile_editor(src)
 
@@ -863,6 +895,16 @@ class VlmSettingsDialog(QDialog):
         vlm_ids = [entry.model_id for entry in vlm_entries]
         new_ids = vlm_models.new_vlm_model_ids(provider_id, vlm_ids)
         vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
+        # REQ-19/REQ-20: 通知だけでなく、選んで下書きを作れるように候補を控える。
+        self._recent_catalogs[provider_id] = list(vlm_ids)
+        known = {(pid, mid) for pid, mid in self._new_model_ids}
+        for model_id in new_ids:
+            if (provider_id, model_id) not in known:
+                self._new_model_ids.append((provider_id, model_id))
+        self.profile_draft_btn.setEnabled(bool(self._new_model_ids))
+        self.profile_draft_btn.setToolTip(self._t(
+            "Vlm", "Profile_Draft_From_Model_Tooltip") + "\n" + "\n".join(
+                f"{p}: {m}" for p, m in self._new_model_ids[:5]))
         r["model_ids"] = vlm_ids
         combo = r["model_edit"]
         combo.blockSignals(True)

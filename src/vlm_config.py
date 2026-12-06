@@ -18,7 +18,8 @@ from utils import write_debug_log
 from vlm_connections import VlmConnection, default_builtin_connections, normalize_model_id
 from vlm_models import (
     CATALOG_COPY_ORIGIN, ModelBinding, VlmModelProfile, VlmModelRegistry,
-    default_registry, is_vlm_model_id, register_discovered_vlm_ids,
+    _numeric_tokens, _sig_tokens, default_registry, is_vlm_model_id,
+    register_discovered_vlm_ids,
 )
 from vlm_profiles import GenerationProfile
 from vlm_router import RouterPolicy, parse_execution_mode
@@ -507,6 +508,82 @@ def reconcile_catalog_selection(vlm_settings) -> bool:
 def new_profile_id(display_name: str = "") -> str:
     base = "".join(c if c.isalnum() else "-" for c in display_name.lower()).strip("-")
     return f"user-{base[:24] or 'profile'}-{uuid.uuid4().hex[:6]}"
+
+
+# --- 未登録 ID からの下書き（REQ-19/REQ-20/REQ-21/REQ-22） --------------------------
+# 出荷カタログへの収録を待たずに新モデルへ追随する経路。下書きは利用者が
+# プロファイルエディタで保存して初めて利用者プロファイルになる（自動登録しない）。
+
+
+def strip_provider_prefix(model_id: str) -> str:
+    """プロバイダー接頭辞と修飾子を外した「素の ID」候補を返す（REQ-20）。
+
+    例: ``google/gemma-4-31b-it`` → ``gemma-4-31b-it``、
+    ``@cf/google/gemma-4-26b-a4b-it`` → ``gemma-4-26b-a4b-it``、
+    ``openai/gpt-5.6-sol:free`` → ``gpt-5.6-sol``。
+    """
+    raw = str(model_id or "").strip()
+    if not raw:
+        return ""
+    # 修飾子（:free / :batch 等）はモデル名ではない。
+    raw = raw.split(":", 1)[0].strip()
+    while raw.lower().startswith("@cf/"):
+        raw = raw[len("@cf/"):]
+    if "/" in raw:
+        raw = raw.rsplit("/", 1)[1]
+    return raw.strip()
+
+
+def _strict_same_model(canonical: str, candidate: str) -> bool:
+    """下書き専用の厳格照合（既存 match_model_id は流用しない。REQ-20）。
+
+    サイズを表す数値トークンの完全一致を要求し、かつ有意トークン集合も一致する
+    場合だけ同一とみなす。迷うもの（部分一致・別サイズ・日付付き表記の揺れ）は
+    束ねない。束ねの誤りは切替設定オンのとき誤ったモデルを呼びうるため。
+    """
+    a = _sig_tokens(canonical)
+    b = _sig_tokens(candidate)
+    if not a or not b:
+        return False
+    if _numeric_tokens(a) != _numeric_tokens(b):
+        return False
+    return a == b
+
+
+def draft_profile_from_model_id(model_id: str, provider_id: str,
+                                catalogs: dict[str, list[str]] | None = None
+                                ) -> dict:
+    """利用者が選んだ ID からプロファイル下書き（利用者プロファイル形式）を作る。
+
+    `catalogs` は「プロバイダー ID → 取得済み VLM ID 一覧」。他プロバイダーに
+    厳格照合で一意に一致する ID があれば binding 候補として束ねる。曖昧（複数一致）
+    なら束ねない。保存はプロファイルエディタ側の利用者操作（REQ-21）。
+    """
+    selected = str(model_id or "").strip()
+    provider = str(provider_id or "").strip()
+    canonical = strip_provider_prefix(selected) or selected
+    bindings: dict[str, dict] = {}
+    if provider and selected:
+        bindings[provider] = {"model_id": selected, "vlm_capable": True}
+    for other_provider, ids in (catalogs or {}).items():
+        other = str(other_provider or "").strip()
+        if not other or other == provider:
+            continue
+        matches = []
+        for candidate in ids or ():
+            base = strip_provider_prefix(str(candidate))
+            if base and _strict_same_model(canonical, base):
+                matches.append(str(candidate))
+        # 迷うものは束ねない: 一意に決まったときだけ binding にする。
+        if len(matches) == 1:
+            bindings[other] = {"model_id": matches[0], "vlm_capable": True}
+    return {
+        "profile_id": new_profile_id(canonical),
+        "display_name": canonical,
+        "canonical_model_id": canonical,
+        "bindings": bindings,
+        "quantization": "unknown",
+    }
 
 
 # --- 実行時オブジェクトの組み立て -------------------------------------------------

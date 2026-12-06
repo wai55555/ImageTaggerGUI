@@ -601,3 +601,143 @@ def test_adopted_catalog_is_visible_to_the_next_resolution():
     assert after.canonical_model_id == "gemma-4-26b-a4b-it-next"
     # 実行中のスナップショット（先に解決したオブジェクト）は変わらない。
     assert before.canonical_model_id == "gemma-4-26b-a4b-it"
+
+
+def test_failed_fetch_keeps_the_adopted_cache_or_the_bundled_catalog():
+    # キャッシュがある場合: 不採用の取得結果で現行キャッシュを置き換えない。
+    adopted, _ = M.catalog_from_mapping(_catalog_dict(_profile("kept"), version="2027.5.1"),
+                                        app_version=constants.APP_VERSION)
+    M.set_remote_catalog_layer(adopted)
+    settings = A.load_settings(A.get_default_config())
+    result = U.fetch_and_adopt(
+        settings, http_get=lambda *a, **k: _Response(200, b"{broken"))
+    assert result.status == U.STATUS_INVALID
+    assert M.remote_catalog_layer().catalog_version == "2027.5.1"
+
+    # キャッシュが無い場合: 同梱カタログで従来どおり動く。
+    M.set_remote_catalog_layer(None)
+    result = U.fetch_and_adopt(
+        settings, http_get=lambda *a, **k: _Response(500))
+    assert result.status == U.STATUS_NETWORK_ERROR
+    assert M.default_registry().all_profiles()
+    assert CFG.resolve_model_profile(settings).profile_id == "gemma-4-26b-a4b-it"
+
+
+def test_worker_keeps_the_catalog_snapshot_it_started_with():
+    """REQ-8: 採用は次の生成実行のスナップショットから（実行中の rt は変わらない）。"""
+    from PySide6.QtCore import QCoreApplication
+    QCoreApplication.instance() or QCoreApplication([])
+    import vlm_secrets
+    from vlm_worker import VlmCaptionWorker
+
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.model_profile_id = "gemma-4-26b-a4b-it"
+    rt = VlmCaptionWorker(settings, get_string=lambda *a, **k: a[-1] if a else "")._build_runtime()
+    candidates_before = list(rt["candidates"].connection_ids)
+
+    remote, _ = M.catalog_from_mapping(_catalog_dict(
+        _profile("gemma-4-26b-a4b-it", capable=False),
+    ), app_version=constants.APP_VERSION)
+    M.set_remote_catalog_layer(remote)
+    # 実行開始済みのスナップショットは影響を受けない。
+    assert rt["candidates"].connection_ids == candidates_before
+    # 次の実行では新しいカタログ（全 binding 未確認）で候補が無くなる。
+    rt2 = VlmCaptionWorker(settings, get_string=lambda *a, **k: a[-1] if a else "")._build_runtime()
+    assert rt2["candidates"].connection_ids == []
+
+
+def test_selected_profile_with_all_bindings_unconfirmed_shows_the_warning():
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from locale_manager import LocaleManager
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    remote, _ = M.catalog_from_mapping(_catalog_dict(
+        _profile("gemma-4-26b-a4b-it", capable=False),
+    ), app_version=constants.APP_VERSION)
+    M.set_remote_catalog_layer(remote)
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.model_profile_id = "gemma-4-26b-a4b-it"
+    get_string = LocaleManager("en", Path(__file__).resolve().parents[1] / "lang").get_string
+    dlg = VlmSettingsDialog(settings, get_string)
+    try:
+        assert dlg.profile_route_warning.isVisibleTo(dlg) is True
+        assert "No usable route" in dlg.profile_route_warning.text()
+        # 経路の状態欄にも未確認が出る。
+        assert "not confirmed" in dlg._route_rows["builtin-gemini"]["status"].toolTip()
+    finally:
+        dlg.close()
+
+
+def test_worker_without_any_catalog_profile_tells_the_user_to_open_settings():
+    from PySide6.QtCore import QCoreApplication
+    QCoreApplication.instance() or QCoreApplication([])
+    from vlm_worker import VlmCaptionWorker
+
+    settings = A.load_settings(A.get_default_config())
+    original = M.bundled_catalog
+    M.set_remote_catalog_layer(None)
+    M.bundled_catalog = lambda: M.VlmCatalog(catalog_version="0.0.0")
+    try:
+        worker = VlmCaptionWorker(settings, get_string=lambda *a, **k: a[-1] if a else "")
+        messages = []
+        worker.log_message.connect(lambda m, c: messages.append(m))
+        assert worker._build_runtime() is None
+        assert messages == ["Error_No_Catalog_Profile"]
+    finally:
+        M.bundled_catalog = original
+
+
+def test_user_profile_file_keeps_version_1_and_the_copy_marker():
+    """REQ-13/REQ-16: 利用者プロファイルの形式（version 1）は変えない。"""
+    profile = CFG.resolve_model_profile(A.Vlm(model_profile_id="gemma-4-31b-it"))
+    users = [CFG.profile_to_user_dict(profile, origin=M.CATALOG_COPY_ORIGIN)]
+    assert CFG.save_user_profiles(users) is True
+    raw = json.loads(CFG.VLM_PROFILES_PATH.read_text(encoding="utf-8"))
+    assert raw["version"] == 1
+    saved = raw["profiles"][0]
+    assert saved["origin"] == M.CATALOG_COPY_ORIGIN
+    assert saved["bindings"]["gemini"]["vlm_capable"] is True
+    # 再読み込みしても由来印と能力ビットが保持される。
+    loaded = CFG.user_profile_objects()[0]
+    assert loaded.origin == M.CATALOG_COPY_ORIGIN
+    assert loaded.bindings["gemini"].vlm_capable is True
+
+
+def test_catalog_copy_is_hidden_from_new_choices_and_labelled_when_selected():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from locale_manager import LocaleManager
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    copy = {
+        "profile_id": "user-copy", "display_name": "My copy",
+        "canonical_model_id": "gemma-4-31b-it",
+        "origin": M.CATALOG_COPY_ORIGIN,
+        "bindings": {"gemini": {"model_id": "gemma-4-31b-it", "vlm_capable": True}},
+    }
+    CFG.save_user_profiles([copy])
+    get_string = LocaleManager("en", Path(__file__).resolve().parents[1] / "lang").get_string
+    settings = A.load_settings(A.get_default_config())
+
+    # 未選択なら新規の選択肢に出さない。
+    settings.vlm.model_profile_id = "gemma-4-26b-a4b-it"
+    dlg = VlmSettingsDialog(settings, get_string)
+    try:
+        ids = [dlg.profile_combo.itemData(i) for i in range(dlg.profile_combo.count())]
+        assert "user-copy" not in ids
+    finally:
+        dlg.close()
+
+    # 選択中なら表示し、「カタログ外」とグレーで示す。
+    settings.vlm.model_profile_id = "user-copy"
+    dlg = VlmSettingsDialog(settings, get_string)
+    try:
+        ids = [dlg.profile_combo.itemData(i) for i in range(dlg.profile_combo.count())]
+        assert "user-copy" in ids
+        idx = ids.index("user-copy")
+        assert "(not in the current catalog)" in dlg.profile_combo.itemText(idx)
+        assert dlg.profile_combo.model().item(idx).foreground().color().name() == "#808080"
+    finally:
+        dlg.close()

@@ -150,8 +150,15 @@ class VlmCaptionWorker(QObject):
         policy = vlm_config.build_router_policy(vlm)
         model_profile = vlm_config.resolve_model_profile(vlm)
         if model_profile is None:
-            self.log_message.emit(self.get_string("Vlm", "Error_Model_Profile_Unknown",
-                                                  profile=vlm.model_profile_id), "red")
+            # REQ-18: 「選べるプロファイルが1つも無い」と「選択中の ID が見つからない」
+            # は利用者の次の行動が違う（前者は設定画面でカタログ／接続を用意する）。
+            if not str(getattr(vlm, "model_profile_id", "") or "").strip():
+                self.log_message.emit(
+                    self.get_string("Vlm", "Error_No_Catalog_Profile"), "red")
+            else:
+                self.log_message.emit(self.get_string(
+                    "Vlm", "Error_Model_Profile_Unknown",
+                    profile=vlm.model_profile_id), "red")
             return None
         # 内蔵接続の model_id は選択プロファイルの binding（＋ override）から埋める。
         connections = vlm_config.build_connection_map(vlm, model_profile)
