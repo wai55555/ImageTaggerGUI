@@ -1576,6 +1576,17 @@ class VlmSettingsDialog(QDialog):
             except (RuntimeError, TypeError, AttributeError):
                 pass
             catalog_thread.quit()
+            # A blocking HTTP request cannot be interrupted from here. Stop checking
+            # means the worker will not write after it returns; detach it so closing
+            # the dialog does not wait for the network timeout.
+            try:
+                catalog_thread.setParent(None)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+            import worker_host
+            worker_host.detach_running_thread(catalog_thread, catalog_worker)
+            self._catalog_thread = None
+            self._catalog_worker = None
         self.setEnabled(False)
         return True
 
