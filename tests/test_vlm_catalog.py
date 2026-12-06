@@ -741,3 +741,37 @@ def test_catalog_copy_is_hidden_from_new_choices_and_labelled_when_selected():
         assert dlg.profile_combo.model().item(idx).foreground().color().name() == "#808080"
     finally:
         dlg.close()
+
+
+def test_deleting_a_catalog_copy_does_not_recreate_it_next_startup(monkeypatch):
+    """REQ-16: 複写を利用者が削除したら、REQ-18 の既定解決に戻る（再複写しない）。"""
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    QApplication.instance() or QApplication([])
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    copy = {
+        "profile_id": "user-copy", "display_name": "My copy",
+        "canonical_model_id": "gemma-4-31b-it",
+        "origin": M.CATALOG_COPY_ORIGIN,
+        "bindings": {"gemini": {"model_id": "gemma-4-31b-it", "vlm_capable": True}},
+    }
+    CFG.save_user_profiles([copy])
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.model_profile_id = "user-copy"
+    settings.vlm.selected_profile_snapshot = CFG.snapshot_profile(
+        CFG._profile_from_dict(copy))
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a, **k: QMessageBox.StandardButton.Yes)
+    dlg = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        idx = dlg.profile_combo.findData("user-copy")
+        dlg.profile_combo.setCurrentIndex(idx)
+        dlg._del_profile()
+        assert settings.vlm.selected_profile_snapshot == ""
+        assert settings.vlm.model_profile_id != "user-copy"
+    finally:
+        dlg.close()
+    assert not any(d["profile_id"] == "user-copy" for d in CFG.load_user_profiles())
+    # 次回起動相当の整合処理でも複写し直さない。
+    CFG.reconcile_catalog_selection(settings)
+    assert not any(d["profile_id"] == "user-copy" for d in CFG.load_user_profiles())

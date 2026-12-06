@@ -788,10 +788,18 @@ class VlmSettingsDialog(QDialog):
             return
         previous_users = vlm_config.load_user_profiles()
         users = [d for d in previous_users if d.get("profile_id") != pid]
+        previous_snapshot = self._vlm.selected_profile_snapshot
+        before_snapshot = self._vlm_before_dialog.selected_profile_snapshot
         if not vlm_config.save_user_profiles(users):
             QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
                                  self._t("Vlm", "Settings_Save_Failed"))
             return
+        # REQ-16: 複写を利用者が削除したら、控えも消す。控えが残っていると次の
+        # 起動時に「消えた選択中プロファイル」として複写し直してしまう。
+        if self._vlm.model_profile_id == pid:
+            self._vlm.selected_profile_snapshot = ""
+        if self._vlm_before_dialog.model_profile_id == pid:
+            self._vlm_before_dialog.selected_profile_snapshot = ""
         self._reload_profiles(vlm_config.all_profiles()[0].profile_id if vlm_config.all_profiles() else None)
         self._vlm.model_profile_id = self.profile_combo.currentData() or self._vlm.model_profile_id
         if self._vlm_before_dialog.model_profile_id == pid:
@@ -800,6 +808,8 @@ class VlmSettingsDialog(QDialog):
             if not self._persist_immediate_settings():
                 vlm_config.save_user_profiles(previous_users)
                 self._vlm.model_profile_id = pid
+                self._vlm.selected_profile_snapshot = previous_snapshot
+                self._vlm_before_dialog.selected_profile_snapshot = before_snapshot
                 self._reload_profiles(pid)
                 QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
                                      self._t("Vlm", "Settings_Save_Failed"))
