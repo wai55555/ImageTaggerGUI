@@ -242,6 +242,8 @@ class ProfileEditorDialog(QDialog):
         bindings: dict[str, dict] = {}
         src_bindings = self._src.get("bindings")
         src_bindings = src_bindings if isinstance(src_bindings, dict) else {}
+        is_catalog_copy = (self._src.get("origin")
+                           == vlm_models.CATALOG_COPY_ORIGIN)
         for prov, r in self._rows.items():
             if not r["inc"].isChecked():
                 continue
@@ -254,6 +256,7 @@ class ProfileEditorDialog(QDialog):
             original = src_bindings.get(prov)
             original = original if isinstance(original, dict) else {}
             original_mid = str(original.get("model_id", "")).strip()
+            original_capable = original.get("vlm_capable") is True
             # An unchanged persisted binding was catalog-validated when it was
             # created. Discovery is process-local, so requiring it again after a
             # restart would make an otherwise untouched profile impossible to save.
@@ -264,11 +267,15 @@ class ProfileEditorDialog(QDialog):
                         self._t("Vlm", "ProfileEdit_Model_Not_Vlm", provider=prov, model=mid))
                     return
                 # カタログで VLM と確認できた（= 証明できた）ときだけ永続化する。
-                capable = True
+                # ただしカタログ外複写の未確認 binding は、静的判定を通っただけでは
+                # 昇格させない（REQ-16）。
+                capable = not (is_catalog_copy and not original_capable)
             elif "vlm_capable" in original:
                 # REQ-5.2 / R24-2: 変更の無い行は、記録済みの証明だけを引き継ぐ。
                 # 明示的に False（未証明）の binding を保存のついでに昇格させない。
                 capable = bool(original.get("vlm_capable"))
+            elif is_catalog_copy:
+                capable = False
             else:
                 # フラグ導入前の既存 binding は作成時にカタログ検証済み（NFR-2 互換）。
                 capable = True

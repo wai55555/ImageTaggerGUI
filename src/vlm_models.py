@@ -980,11 +980,20 @@ def filter_vlm_model_ids(profile: VlmModelProfile | None, provider_id: str,
 def new_vlm_model_ids(provider_id: str, candidate_ids: list[str]) -> list[str]:
     """VLM対応が確認できた一覧のうち、出荷カタログに未登録のIDだけを返す。
 
-    出荷カタログ層の binding にも _KNOWN_VISION_MODEL_IDS にも無いIDを、
-    プロバイダーが新しく公開した可能性のあるモデルとして検出する（自動で
+    出荷カタログ層の binding（確認済み・未確認の両方）と _KNOWN_VISION_MODEL_IDS に
+    無いIDを、プロバイダーが新しく公開した可能性のあるモデルとして検出する（自動で
     プロファイルへ追加はしない。UI側で「新モデルを検出」の通知材料として使う）。
+    REQ-19: カタログに収録済みのIDは、vlm_capable が未確認でも「未登録」として
+    通知しない。
     """
     known = _known_vision_model_ids(provider_id)
+    # REQ-23 の許可リスト（_known_vision_model_ids）には未確認 binding を混ぜない。
+    # ここは「カタログに載っているか」だけを見る別の集合。
+    provider = (provider_id or "").strip().lower()
+    for profile in shipped_profiles():
+        binding = profile.binding_for(provider)
+        if binding is not None and binding.model_id:
+            known.add(binding.model_id.strip().lower())
     out: list[str] = []
     seen: set[str] = set()
     for candidate in candidate_ids:

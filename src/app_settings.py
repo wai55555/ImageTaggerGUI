@@ -283,6 +283,9 @@ class Vlm:
     catalog_last_success: str = ""
     catalog_etag: str = ""
     catalog_last_modified: str = ""
+    # 検証子（ETag / Last-Modified）が対応する採用中カタログの版。別の世代を
+    # 採用したときに古い検証子を送って 304 で固定化されるのを防ぐ。
+    catalog_etag_version: str = ""
     # 設定画面の「カタログ情報」欄に出す最終確認結果（成功・不採用理由など）。
     catalog_last_check: str = ""
     # REQ-16: 「明示的に選択中のプロファイル」の控え（JSON）。起動時とカタログ採用時に
@@ -384,6 +387,7 @@ def get_default_config() -> configparser.ConfigParser:
             'provider_fallback': 'False',
             'catalog_auto_update': 'True', 'catalog_url': '',
             'catalog_last_success': '', 'catalog_etag': '', 'catalog_last_modified': '',
+            'catalog_etag_version': '',
             'catalog_last_check': '', 'selected_profile_snapshot': '',
             # REQ-D5: 未設定の temperature / top_p は空文字（None と等価）
             'custom_system_prompt': '', 'temperature': '', 'top_p': '',
@@ -707,6 +711,7 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
         catalog_last_success=g('catalog_last_success', d.catalog_last_success).strip(),
         catalog_etag=g('catalog_etag', d.catalog_etag).strip(),
         catalog_last_modified=g('catalog_last_modified', d.catalog_last_modified).strip(),
+        catalog_etag_version=g('catalog_etag_version', d.catalog_etag_version).strip(),
         catalog_last_check=g('catalog_last_check', d.catalog_last_check),
         selected_profile_snapshot=g('selected_profile_snapshot',
                                      d.selected_profile_snapshot),

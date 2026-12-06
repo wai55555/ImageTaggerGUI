@@ -249,3 +249,27 @@ def test_draft_catalog_does_not_duplicate_the_same_model_from_two_spellings():
               if p["canonical_model_id"] == "claude-sonnet-4-99"]
     assert len(drafts) == 1
     assert set(drafts[0]["bindings"]) == {"anthropic", "openrouter"}
+
+
+def test_verify_without_lists_fetches_the_provider_lists(monkeypatch, tmp_path, capsys):
+    import build_vlm_catalog as tool
+
+    catalog = {
+        "profiles": [{
+            "profile_id": "p1",
+            "bindings": {"gemini": {"model_id": "gemini-4-vlm"}},
+        }],
+    }
+    catalog_path = tmp_path / "catalog.json"
+    catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+    called = []
+
+    def fake_fetch(providers):
+        called.append(tuple(providers))
+        return {"gemini": ["gemini-4-vlm"]}, {}
+
+    monkeypatch.setattr(tool, "fetch_provider_lists", fake_fetch)
+
+    assert tool.main(["verify", "--catalog", str(catalog_path),
+                      "--providers", "gemini"]) == 0
+    assert called == [("gemini",)]

@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -315,6 +316,7 @@ def test_304_updates_the_success_time_and_keeps_the_cache():
     M.set_remote_catalog_layer(M.VlmCatalog(catalog_version="2026.12.1"))
     settings = _settings(catalog_last_success="",
                          catalog_etag='"abc"',
+                         catalog_etag_version="2026.12.1",
                          catalog_last_modified="Wed, 01 Jan 2027 00:00:00 GMT")
     sent = {}
 
@@ -946,3 +948,304 @@ def test_opening_settings_does_not_pin_the_default_profile():
     finally:
         dlg.close()
     assert settings.vlm.model_profile_id == ""
+
+
+# --- REQ-7/REQ-9: validators belong to the adopted generation ----------------
+
+def test_previous_catalog_restore_discards_stale_validators_and_refetches():
+    U.CACHE_PATH.write_text("{broken", encoding="utf-8")
+    _write(U.PREVIOUS_PATH, _catalog_dict(_profile("from-previous"), version="2027.3.1"))
+    settings = _settings(
+        catalog_etag='"v3"',
+        catalog_etag_version="2027.3.1",
+        catalog_last_modified="Wed, 01 Jan 2027 00:00:00 GMT",
+        catalog_last_success="2027-01-01T00:00:00+00:00",
+    )
+
+    U.load_startup_catalog(settings)
+
+    assert M.remote_catalog_layer().catalog_version == "2027.3.1"
+    assert settings.catalog_etag == ""
+    assert settings.catalog_last_modified == ""
+    assert settings.catalog_etag_version == ""
+    assert settings.catalog_last_success == ""
+
+    sent = {}
+
+    def fake_get(url, *, headers, timeout):
+        sent.update(headers)
+        return _Response(200, _payload(version="2027.4.1"),
+                         {"ETag": '"v4"', "Last-Modified": "Thu, 02 Jan 2027 00:00:00 GMT"})
+
+    result = U.fetch_and_adopt(settings, http_get=fake_get)
+    assert result.status == U.STATUS_ADOPTED
+    assert "If-None-Match" not in sent
+    assert "If-Modified-Since" not in sent
+    assert M.remote_catalog_layer().catalog_version == "2027.4.1"
+
+
+# --- REQ-4: previous is part of the local baseline only while it is in use ----
+
+def test_previous_generation_is_ignored_when_the_current_cache_is_valid():
+    _write(U.CACHE_PATH, _catalog_dict(_profile("current"), version="2027.2.1"))
+    _write(U.PREVIOUS_PATH, _catalog_dict(_profile("previous"), version="2027.3.1"))
+    settings = _settings()
+
+    result = U.fetch_and_adopt(
+        settings, http_get=lambda *a, **k: _Response(200, _payload(version="2027.2.5")))
+
+    # current v2.1 is valid, so previous v3.1 must not make remote v2.5 look old.
+    assert result.status == U.STATUS_ADOPTED
+    assert M.remote_catalog_layer().catalog_version == "2027.2.5"
+
+
+# --- REQ-7: TTL applies even without a remote layer --------------------------
+
+def test_should_fetch_uses_ttl_when_only_the_bundled_catalog_exists():
+    now = datetime(2027, 1, 2, tzinfo=timezone.utc)
+    settings = _settings(catalog_last_success=(now - timedelta(hours=23)).isoformat())
+    M.set_remote_catalog_layer(None)
+    assert U.should_fetch(settings, now=now) is False
+    settings.catalog_last_success = (now - timedelta(hours=25)).isoformat()
+    assert U.should_fetch(settings, now=now) is True
+
+
+# --- REQ-6/REQ-7: total deadline and streaming size limit --------------------
+
+class _StreamingResponse:
+    def __init__(self, chunks):
+        self._chunks = chunks
+        self.status_code = 200
+        self.headers = {}
+
+    def iter_content(self, chunk_size=65536):
+        yield from self._chunks
+
+
+def test_streaming_body_stops_at_the_deadline():
+    deadline = time.monotonic() - 1
+    with pytest.raises(U._FetchAborted) as exc:
+        U._read_limited_body(_StreamingResponse([b"x"]), deadline=deadline)
+    assert exc.value.status == U.STATUS_NETWORK_ERROR
+
+
+def test_streaming_body_respects_the_size_limit():
+    too_large = _StreamingResponse([b"x" * (U.MAX_CATALOG_BYTES // 2 + 1),
+                                    b"y" * (U.MAX_CATALOG_BYTES // 2 + 1)])
+    settings = _settings()
+    result = U.fetch_and_adopt(settings, http_get=lambda *a, **k: too_large)
+    assert result.status == U.STATUS_INVALID
+    assert not U.CACHE_PATH.exists()
+
+
+def test_fetch_stops_without_writing_when_cancelled():
+    settings = _settings()
+    calls = []
+
+    def fake_get(url, *, headers, timeout):
+        calls.append(1)
+        return _Response(200, _payload(version="2027.9.1"))
+
+    result = U.fetch_and_adopt(settings, http_get=fake_get,
+                               should_stop=lambda: True)
+    assert result.status == U.STATUS_SKIPPED
+    assert calls == []
+    assert not U.CACHE_PATH.exists()
+
+
+# --- REQ-7: validators survive a settings round trip -------------------------
+
+def test_304_validators_survive_a_config_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.catalog_etag = '"abc"'
+    settings.vlm.catalog_etag_version = "2026.12.1"
+    settings.vlm.catalog_last_modified = "Wed, 01 Jan 2027 00:00:00 GMT"
+    assert A.save_config(settings) is True
+
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.catalog_etag == '"abc"'
+    assert reloaded.vlm.catalog_etag_version == "2026.12.1"
+    assert reloaded.vlm.catalog_last_modified.startswith("Wed,")
+
+    M.set_remote_catalog_layer(M.VlmCatalog(catalog_version="2026.12.1"))
+    sent = {}
+
+    def fake_get(url, *, headers, timeout):
+        sent.update(headers)
+        return _Response(304)
+
+    result = U.fetch_and_adopt(reloaded.vlm, http_get=fake_get)
+    assert result.status == U.STATUS_UNCHANGED
+    assert sent["If-None-Match"] == '"abc"'
+    assert sent["If-Modified-Since"].startswith("Wed,")
+
+
+# --- REQ-16: profile write serialization and saved selection -----------------
+
+def _snapshot_for(profile_id: str) -> str:
+    profile = M.VlmModelProfile(
+        profile_id=profile_id, display_name=profile_id,
+        canonical_model_id=profile_id, base_model=profile_id,
+        bindings={"gemini": M.ModelBinding("gemini", profile_id, True)},
+    )
+    return CFG.snapshot_profile(profile)
+
+
+def test_snapshot_resolves_an_explicit_selection_when_the_copy_cannot_be_saved(
+        monkeypatch):
+    settings = _settings(model_profile_id="gone-profile")
+    settings.selected_profile_snapshot = _snapshot_for("gone-profile")
+    monkeypatch.setattr(CFG, "save_user_profiles", lambda profiles: False)
+
+    assert CFG.ensure_catalog_copy(settings) is None
+    resolved = CFG.resolve_model_profile(settings)
+    assert resolved is not None and resolved.profile_id == "gone-profile"
+    assert resolved.profile_id != "gemma-4-26b-a4b-it"
+
+
+def test_adoption_reconciles_the_saved_selection_not_a_dialog_preview():
+    settings = _settings(model_profile_id="saved-profile")
+    settings.selected_profile_snapshot = _snapshot_for("saved-profile")
+    settings.model_profile_id = "preview-profile"  # dialog preview
+
+    # The catalog excludes saved-profile, so adoption must copy it from the snapshot.
+    payload = _payload(version="2027.8.1")
+    raw = json.loads(payload)
+    raw["profiles"] = [_profile("preview-profile")]
+    payload = json.dumps(raw).encode("utf-8")
+    result = U.fetch_and_adopt(
+        settings,
+        http_get=lambda *a, **k: _Response(200, payload),
+        selection_id="saved-profile",
+    )
+    assert result.status == U.STATUS_ADOPTED
+    ids = [d.get("profile_id") for d in CFG.load_user_profiles()]
+    assert "saved-profile" in ids
+    assert "preview-profile" not in ids
+
+
+def test_profile_transaction_serializes_read_modify_write():
+    import threading
+
+    CFG.save_user_profiles([])
+    entered = threading.Event()
+    release = threading.Event()
+    second_done = threading.Event()
+    errors = []
+
+    def writer_first():
+        try:
+            with CFG.user_profiles_transaction():
+                users = CFG.load_user_profiles()
+                users.append({"profile_id": "first", "bindings": {
+                    "gemini": {"model_id": "first", "vlm_capable": True}}})
+                entered.set()
+                release.wait(2)
+                assert CFG.save_user_profiles(users)
+        except Exception as exc:  # pragma: no cover - surfaced via errors
+            errors.append(exc)
+
+    def writer_second():
+        try:
+            with CFG.user_profiles_transaction():
+                users = CFG.load_user_profiles()
+                users.append({"profile_id": "second", "bindings": {
+                    "gemini": {"model_id": "second", "vlm_capable": True}}})
+                assert CFG.save_user_profiles(users)
+        except Exception as exc:  # pragma: no cover - surfaced via errors
+            errors.append(exc)
+        finally:
+            second_done.set()
+
+    first = threading.Thread(target=writer_first)
+    first.start()
+    assert entered.wait(2)
+    second = threading.Thread(target=writer_second)
+    second.start()
+    # The second writer must wait for the first transaction, not overwrite its view.
+    assert not second_done.wait(0.1)
+    release.set()
+    first.join(3)
+    second.join(3)
+
+    assert not errors
+    assert {d["profile_id"] for d in CFG.load_user_profiles()} == {"first", "second"}
+
+
+# --- REQ-16: dialog save semantics -------------------------------------------
+
+def test_saving_with_an_empty_selection_does_not_pin_the_displayed_default():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    settings = A.load_settings(A.get_default_config())
+    assert settings.vlm.model_profile_id == ""
+    dlg = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        dlg._on_save()
+    finally:
+        dlg.close()
+    assert settings.vlm.model_profile_id == ""
+
+
+def test_catalog_copy_keeps_a_changed_unconfirmed_binding_unconfirmed():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from vlm_profile_editor import ProfileEditorDialog
+
+    src = {"profile_id": "user-copy", "display_name": "Copy",
+           "canonical_model_id": "gemma-4-26b-a4b-it",
+           "origin": M.CATALOG_COPY_ORIGIN,
+           "bindings": {"gemini": {"model_id": "gemma-4-26b-a4b-it",
+                                    "vlm_capable": False}}}
+    dlg = ProfileEditorDialog(lambda sec, key, **kw: key, src)
+    try:
+        dlg._rows["gemini"]["mid"].setCurrentText("gemma-4-31b-it")
+        dlg._on_save()
+        result = dlg.result_profile()
+    finally:
+        dlg.close()
+    assert result is not None
+    assert result["bindings"]["gemini"]["vlm_capable"] is False
+
+
+# --- REQ-19: catalog-listed unconfirmed IDs are not "new" --------------------
+
+def test_unconfirmed_catalog_binding_is_not_reported_as_a_new_model():
+    remote, _ = M.catalog_from_mapping(_catalog_dict(
+        _profile("unconfirmed", model_id="gemini-unconfirmed-9.9", capable=False)),
+        app_version=constants.APP_VERSION)
+    M.set_remote_catalog_layer(remote)
+    assert M.new_vlm_model_ids("gemini", ["gemini-unconfirmed-9.9"]) == []
+    # REQ-23's validation allowlist still deliberately excludes it.
+    assert "gemini-unconfirmed-9.9" not in M._known_vision_model_ids("gemini")
+
+
+def test_startup_auto_fetch_wiring_respects_the_auto_update_switch(monkeypatch):
+    from types import SimpleNamespace
+    import main_window
+
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.catalog_auto_update = False
+    window = SimpleNamespace(_catalog_thread=None, settings=settings)
+
+    main_window.MainWindow._maybe_fetch_vlm_catalog(window)
+
+    assert window._catalog_thread is None
+
+
+def test_older_catalog_is_not_adopted_over_the_current_remote_layer():
+    current, _ = M.catalog_from_mapping(
+        _catalog_dict(_profile("current"), version="2027.5.1"),
+        app_version=constants.APP_VERSION)
+    M.set_remote_catalog_layer(current)
+    _write(U.CACHE_PATH, _catalog_dict(_profile("current"), version="2027.5.1"))
+
+    result = U.fetch_and_adopt(
+        _settings(), http_get=lambda *a, **k: _Response(
+            200, _payload(version="2027.4.1")))
+
+    assert result.status == U.STATUS_NOT_NEWER
+    assert M.remote_catalog_layer().catalog_version == "2027.5.1"

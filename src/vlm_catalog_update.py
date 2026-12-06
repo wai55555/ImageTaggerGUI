@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from vlm_models import (
     catalog_from_mapping,
     catalog_is_newer,
     read_catalog_file,
+    remote_catalog_layer,
     set_remote_catalog_layer,
 )
 
@@ -42,6 +44,9 @@ PREVIOUS_PATH = WRITABLE_BASE_DIR / "vlm_model_catalog.previous.json"
 
 _CONNECT_TIMEOUT_S = 8.0
 _READ_TIMEOUT_S = 20.0
+# 取得全体（接続＋本文読み取り）の締切。受信単位の timeout だけでは、少しずつ
+# 送り続ける相手に上限サイズまで付き合ってしまう。
+CATALOG_TOTAL_DEADLINE_S = 60.0
 # 応答本文の上限。配布物は 100KB 程度なので 4MiB で十分余裕があり、ミラーが
 # 巨大な本文を返しても検証前にメモリを使い切らない。
 MAX_CATALOG_BYTES = 4 * 1024 * 1024
@@ -57,6 +62,15 @@ STATUS_NOT_NEWER = "not_newer"          # 検証は通ったが catalog_version 
 STATUS_INVALID = "invalid"              # JSON 不正・スキーマ/版の不採用
 STATUS_NETWORK_ERROR = "network_error"
 STATUS_SKIPPED = "skipped"              # 自動更新オフ等で取得しなかった
+
+
+class _FetchAborted(Exception):
+    """本文読み取り中の停止/締切を、通常の不採用と区別して伝える。"""
+
+    def __init__(self, status: str, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -117,9 +131,6 @@ def should_fetch(vlm_settings, *, now: datetime | None = None) -> bool:
     """
     if not bool(getattr(vlm_settings, "catalog_auto_update", True)):
         return False
-    from vlm_models import remote_catalog_layer
-    if remote_catalog_layer() is None:
-        return True
     last = _parse_timestamp(getattr(vlm_settings, "catalog_last_success", ""))
     if last is None:
         return True
@@ -136,6 +147,7 @@ def load_startup_catalog(vlm_settings) -> bool:
     """
     bundled_version = bundled_catalog().catalog_version
     adopted: VlmCatalog | None = None
+    adopted_from_cache = False
     for path, label in ((CACHE_PATH, "cache"), (PREVIOUS_PATH, "previous")):
         catalog, reason = read_catalog_file(path, source=label,
                                             app_version=APP_VERSION)
@@ -152,24 +164,40 @@ def load_startup_catalog(vlm_settings) -> bool:
                 f"is not newer than the bundled one ({bundled_version}); ignored")
             continue
         adopted = catalog
+        adopted_from_cache = path == CACHE_PATH
         break
     set_remote_catalog_layer(adopted)
+    changed = False
+    # 検証子は「今採用しているキャッシュの版」にだけ有効。前回正常分や
+    # 同梱分で起動した場合は古い検証子を捨て、次回は条件なしで取得して
+    # 壊れた現行キャッシュを修復できるようにする。
+    validator_version = str(getattr(vlm_settings, "catalog_etag_version", "") or "")
+    if adopted is None or not adopted_from_cache or (
+            validator_version and validator_version != adopted.catalog_version):
+        for field in ("catalog_etag", "catalog_last_modified",
+                      "catalog_etag_version", "catalog_last_success"):
+            if getattr(vlm_settings, field, ""):
+                setattr(vlm_settings, field, "")
+                changed = True
     if adopted is not None:
         write_debug_log(
             f"vlm catalog: using the cached catalog {adopted.catalog_version} "
             f"({len(adopted.profiles)} profiles)")
     # REQ-16: 起動時にも複写の失効・作成と選択中プロファイルの控え更新を行う。
     import vlm_config
-    return vlm_config.reconcile_catalog_selection(vlm_settings)
+    return vlm_config.reconcile_catalog_selection(vlm_settings) or changed
 
 
 def _local_catalog_versions() -> list[str]:
-    """採用判定の「手元」版（REQ-4）。検証を通らないファイルは含めない。"""
+    """採用判定の「手元」版（REQ-4）。前回正常分は現行が使えないときだけ含める。"""
     versions = [bundled_catalog().catalog_version]
-    for path in (CACHE_PATH, PREVIOUS_PATH):
-        catalog, _reason = read_catalog_file(path, app_version=APP_VERSION)
-        if catalog is not None:
-            versions.append(catalog.catalog_version)
+    current, _reason = read_catalog_file(CACHE_PATH, app_version=APP_VERSION)
+    if current is not None:
+        versions.append(current.catalog_version)
+    else:
+        previous, _prev_reason = read_catalog_file(PREVIOUS_PATH, app_version=APP_VERSION)
+        if previous is not None:
+            versions.append(previous.catalog_version)
     return versions
 
 
@@ -180,21 +208,34 @@ def _requests_get(url: str, *, headers: dict, timeout: tuple[float, float]):
     return requests.get(url, headers=headers, timeout=timeout, stream=True)
 
 
-def _read_limited_body(response) -> bytes | None:
-    """応答本文を上限付きで読む。上限超過は None（不採用）。"""
+def _check_abort(*, deadline: float | None, should_stop) -> None:
+    """Raise when the caller asked to stop or the total deadline passed."""
+    if should_stop is not None and should_stop():
+        raise _FetchAborted(STATUS_SKIPPED, "catalog fetch cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _FetchAborted(STATUS_NETWORK_ERROR, "catalog fetch exceeded its total deadline")
+
+
+def _read_limited_body(response, *, deadline: float | None = None,
+                       should_stop=None) -> bytes | None:
+    """応答本文を上限・総量締切・停止要求付きで読む。上限超過は None。"""
     iterator = getattr(response, "iter_content", None)
     if callable(iterator):
         chunks: list[bytes] = []
         total = 0
         for chunk in iterator(chunk_size=65536):
+            _check_abort(deadline=deadline, should_stop=should_stop)
             if not chunk:
                 continue
             total += len(chunk)
             if total > MAX_CATALOG_BYTES:
                 return None
             chunks.append(chunk)
+        _check_abort(deadline=deadline, should_stop=should_stop)
         return b"".join(chunks)
+    _check_abort(deadline=deadline, should_stop=should_stop)
     payload = getattr(response, "content", b"") or b""
+    _check_abort(deadline=deadline, should_stop=should_stop)
     return payload if len(payload) <= MAX_CATALOG_BYTES else None
 
 
@@ -267,7 +308,9 @@ def _promote_cache(payload: bytes) -> bool:
 
 
 def fetch_and_adopt(vlm_settings, *, http_get=None,
-                    url: str | None = None) -> CatalogUpdateResult:
+                    url: str | None = None,
+                    should_stop=None,
+                    selection_id: str | None = None) -> CatalogUpdateResult:
     """カタログを取得し、検証を通った新しい版だけを採用する（REQ-4/REQ-7/REQ-9）。
 
     検証で不採用だった場合・通信失敗では最終取得成功時刻を更新しない。
@@ -280,13 +323,27 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
     if urlparse(url).scheme.lower() != "https":
         return CatalogUpdateResult(STATUS_NETWORK_ERROR,
                                    f"catalog URL must be https: {url}")
+    deadline = time.monotonic() + CATALOG_TOTAL_DEADLINE_S
+    try:
+        _check_abort(deadline=deadline, should_stop=should_stop)
+    except _FetchAborted as exc:
+        return CatalogUpdateResult(exc.status, exc.detail)
     headers = {"Accept": "application/json"}
+    adopted_now = remote_catalog_layer()
+    validator_version = str(
+        getattr(vlm_settings, "catalog_etag_version", "") or "")
+    # 検証子は、今の採用中カタログと同じ版に属しているときだけ送る。
+    # 前回正常分で復旧した直後などに古い ETag を送ると、304 で壊れた現行
+    # キャッシュのまま固定化されてしまう。
+    validators_match = (adopted_now is not None
+                        and validator_version == adopted_now.catalog_version)
     etag = str(getattr(vlm_settings, "catalog_etag", "") or "").strip()
     modified = str(getattr(vlm_settings, "catalog_last_modified", "") or "").strip()
-    if etag:
+    if validators_match and etag:
         headers["If-None-Match"] = etag
-    if modified:
+    if validators_match and modified:
         headers["If-Modified-Since"] = modified
+    sent_conditional = "If-None-Match" in headers or "If-Modified-Since" in headers
 
     try:
         response = getter(url, headers=headers,
@@ -303,8 +360,14 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
         return CatalogUpdateResult(STATUS_NETWORK_ERROR,
                                    f"catalog redirect is not https: {final_url}")
 
+    _check_abort(deadline=deadline, should_stop=should_stop)
     status_code = int(getattr(response, "status_code", 0) or 0)
     if status_code == 304:
+        if not sent_conditional:
+            # A proxy/fixture returning 304 without a validator cannot prove the
+            # cache is current; do not treat it as a successful check.
+            return CatalogUpdateResult(STATUS_NETWORK_ERROR,
+                                       "unexpected 304 without validators")
         vlm_settings.catalog_last_success = _now_iso()
         return CatalogUpdateResult(STATUS_UNCHANGED)
     if status_code != 200:
@@ -313,7 +376,11 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
         return CatalogUpdateResult(STATUS_NETWORK_ERROR, detail)
 
     try:
-        payload = _read_limited_body(response)
+        payload = _read_limited_body(response, deadline=deadline,
+                                      should_stop=should_stop)
+    except _FetchAborted as exc:
+        write_debug_log(f"vlm catalog: fetch aborted: {exc.detail}")
+        return CatalogUpdateResult(exc.status, exc.detail)
     except Exception as exc:  # noqa: BLE001 - 読めない応答は既存カタログで継続
         write_debug_log(f"vlm catalog: cannot read the response body: {exc}")
         return CatalogUpdateResult(STATUS_NETWORK_ERROR,
@@ -322,6 +389,7 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
         write_debug_log(
             f"vlm catalog: response exceeds {MAX_CATALOG_BYTES} bytes; ignored")
         return CatalogUpdateResult(STATUS_INVALID, "response body is too large")
+    _check_abort(deadline=deadline, should_stop=should_stop)
     try:
         raw = json.loads(payload.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
@@ -336,10 +404,18 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
     # 版の比較からキャッシュ昇格・実行時レイヤー更新までを同じロックで囲む。
     # 同時に走った古い取得が、新しい版を後から上書きするのを防ぐ。
     with _ADOPT_LOCK:
+        _check_abort(deadline=deadline, should_stop=should_stop)
         if not catalog_is_newer(catalog, _local_catalog_versions()):
             detail = (f"catalog_version {catalog.catalog_version} is not newer than "
                       f"the local catalog")
             write_debug_log(f"vlm catalog: response not adopted: {detail}")
+            # The response itself is a valid catalog for the adopted generation.
+            # Keep its validators so a later 304 can refresh last_success without
+            # re-downloading the body, but don't claim a newer adoption.
+            if adopted_now is not None and catalog.catalog_version == adopted_now.catalog_version:
+                vlm_settings.catalog_etag = _header(response, "ETag")
+                vlm_settings.catalog_last_modified = _header(response, "Last-Modified")
+                vlm_settings.catalog_etag_version = catalog.catalog_version
             return CatalogUpdateResult(STATUS_NOT_NEWER, detail,
                                        catalog.catalog_version, catalog.updated_at)
 
@@ -352,12 +428,13 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
         vlm_settings.catalog_last_success = _now_iso()
         vlm_settings.catalog_etag = _header(response, "ETag")
         vlm_settings.catalog_last_modified = _header(response, "Last-Modified")
+        vlm_settings.catalog_etag_version = catalog.catalog_version
     write_debug_log(
         f"vlm catalog: adopted {catalog.catalog_version} "
         f"({len(catalog.profiles)} profiles)")
     # REQ-16: 採用後の合成結果で複写の失効・作成と控え更新を行う。
     import vlm_config
-    vlm_config.reconcile_catalog_selection(vlm_settings)
+    vlm_config.reconcile_catalog_selection(vlm_settings, selection_id=selection_id)
     return CatalogUpdateResult(STATUS_ADOPTED, "", catalog.catalog_version,
                                catalog.updated_at, adopted=True)
 

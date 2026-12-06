@@ -8,9 +8,11 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 
 from constants import WRITABLE_BASE_DIR as BASE_DIR
@@ -253,7 +255,25 @@ def new_connection_id(prefix: str = "custom") -> str:
 # VLM 能力は一覧で確認した `vlm_capable` を保存し、再起動後にもプロセス内
 # カタログへ依存しない。カタログ外複写（REQ-16）だけは `origin` 印を持つ。
 
+# load → 変更 → save を跨いで保持する排他。ワーカー（カタログ採用時の複写）と
+# 設定画面（プロファイル編集・削除）が同時に read-modify-write すると、後から
+# 古い一覧で保存した側が相手の追加を消す。atomic write だけでは防げない。
+_PROFILES_LOCK = threading.RLock()
+
+
+@contextmanager
+def user_profiles_transaction():
+    """Hold the profile-file lock across a read-modify-write sequence."""
+    with _PROFILES_LOCK:
+        yield
+
+
 def load_user_profiles() -> list[dict]:
+    with _PROFILES_LOCK:
+        return _load_user_profiles_unlocked()
+
+
+def _load_user_profiles_unlocked() -> list[dict]:
     name = VLM_PROFILES_PATH.name
     if not VLM_PROFILES_PATH.is_file():
         _clear_problem(name)
@@ -279,6 +299,11 @@ def load_user_profiles() -> list[dict]:
 
 
 def save_user_profiles(profiles: list[dict]) -> bool:
+    with _PROFILES_LOCK:
+        return _save_user_profiles_unlocked(profiles)
+
+
+def _save_user_profiles_unlocked(profiles: list[dict]) -> bool:
     payload = {"version": VLM_PROFILES_VERSION, "profiles": profiles}
     # REQ-4.2: 壊れている原本は上書き前に退避する（退避できなければ保存しない）。
     if not _backup_unreadable(VLM_PROFILES_PATH, expected_version=VLM_PROFILES_VERSION,
@@ -432,30 +457,48 @@ def _parse_snapshot(raw: object) -> VlmModelProfile | None:
 
 def expire_catalog_copies() -> list[str]:
     """カタログへ再収録された複写を削除する（REQ-16）。削除した profile_id を返す。"""
-    shipped = {p.profile_id for p in default_registry().all_profiles()}
-    users = load_user_profiles()
-    kept = [d for d in users
-            if not (d.get("origin") == CATALOG_COPY_ORIGIN
-                    and d.get("profile_id") in shipped)]
-    if len(kept) == len(users):
-        return []
-    expired = [str(d.get("profile_id", "")) for d in users if d not in kept]
-    if not save_user_profiles(kept):
-        write_debug_log(
-            "vlm_config: could not expire catalog copies; they stay in the user layer")
-        return []
+    with user_profiles_transaction():
+        shipped = {p.profile_id for p in default_registry().all_profiles()}
+        users = load_user_profiles()
+        kept = [d for d in users
+                if not (d.get("origin") == CATALOG_COPY_ORIGIN
+                        and d.get("profile_id") in shipped)]
+        if len(kept) == len(users):
+            return []
+        expired = [str(d.get("profile_id", "")) for d in users if d not in kept]
+        if not save_user_profiles(kept):
+            write_debug_log(
+                "vlm_config: could not expire catalog copies; they stay in the user layer")
+            return []
     for profile_id in expired:
         write_debug_log(
             f"vlm_config: catalog copy {profile_id!r} expired (re-listed in the catalog)")
     return expired
 
 
-def ensure_catalog_copy(vlm_settings) -> str | None:
+def _selection_id(vlm_settings, selection_id: str | None) -> str:
+    """The explicit selection to reconcile. An empty override means "unselected"."""
+    if selection_id is not None:
+        return str(selection_id or "").strip()
+    return str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+
+
+def _profile_for_selection(wanted: str) -> VlmModelProfile | None:
+    """Resolve an explicit profile_id without falling back to the default."""
+    profiles = all_profiles()
+    profile = next((p for p in profiles if p.profile_id == wanted), None)
+    if profile is None and wanted:
+        profile = VlmModelRegistry(profiles).resolve_alias(wanted)
+    return profile
+
+
+def ensure_catalog_copy(vlm_settings, *, selection_id: str | None = None) -> str | None:
     """選択中プロファイルが合成結果から消えていれば、控えから複写する（REQ-16）。
 
-    複写した profile_id を返す。対象外・控え無しなら None。
+    複写した profile_id を返す。対象外・控え無し・保存失敗なら None。
+    `selection_id` はダイアログ内の一時選択ではなく、保存済みの選択を渡すために使う。
     """
-    wanted = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+    wanted = _selection_id(vlm_settings, selection_id)
     if not wanted:
         return None
     if any(p.profile_id == wanted for p in all_profiles()):
@@ -463,25 +506,27 @@ def ensure_catalog_copy(vlm_settings) -> str | None:
     snapshot = _parse_snapshot(getattr(vlm_settings, "selected_profile_snapshot", ""))
     if snapshot is None or snapshot.profile_id != wanted:
         return None
-    users = load_user_profiles()
-    if any(d.get("profile_id") == wanted for d in users):
-        return None
-    users.append(profile_to_user_dict(snapshot, origin=CATALOG_COPY_ORIGIN))
-    if not save_user_profiles(users):
-        write_debug_log(f"vlm_config: could not write catalog copy for {wanted!r}")
-        return None
+    with user_profiles_transaction():
+        users = load_user_profiles()
+        if any(d.get("profile_id") == wanted for d in users):
+            return None
+        users.append(profile_to_user_dict(snapshot, origin=CATALOG_COPY_ORIGIN))
+        if not save_user_profiles(users):
+            write_debug_log(f"vlm_config: could not write catalog copy for {wanted!r}")
+            return None
     write_debug_log(
         f"vlm_config: profile {wanted!r} disappeared from the catalog; copied it to "
         f"{VLM_PROFILES_PATH.name} to keep the selection")
     return wanted
 
 
-def update_selected_profile_snapshot(vlm_settings) -> bool:
+def update_selected_profile_snapshot(vlm_settings, *,
+                                     selection_id: str | None = None) -> bool:
     """明示的に選択中のプロファイルの控えを更新する。変更があれば True。"""
-    wanted = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+    wanted = _selection_id(vlm_settings, selection_id)
     if not wanted:
         return False
-    profile = resolve_model_profile(vlm_settings)
+    profile = _profile_for_selection(wanted)
     if profile is None or profile.profile_id != wanted:
         return False
     snapshot = snapshot_profile(profile)
@@ -491,7 +536,8 @@ def update_selected_profile_snapshot(vlm_settings) -> bool:
     return True
 
 
-def reconcile_catalog_selection(vlm_settings) -> bool:
+def reconcile_catalog_selection(vlm_settings, *,
+                                selection_id: str | None = None) -> bool:
     """カタログ合成後の選択状態を整合させる（起動時・採用時に呼ぶ）。
 
     1. カタログへ再収録された複写を失効させる
@@ -500,10 +546,12 @@ def reconcile_catalog_selection(vlm_settings) -> bool:
 
     合成処理自体（all_profiles）は読み取り専用のまま。設定の保存は呼び出し側が
     行う。設定ファイルへ書く必要が生じたら True を返す。
+    `selection_id` は保存済みの選択。ダイアログの一時選択をここへ持ち込まない。
     """
-    expire_catalog_copies()
-    ensure_catalog_copy(vlm_settings)
-    return update_selected_profile_snapshot(vlm_settings)
+    with user_profiles_transaction():
+        expire_catalog_copies()
+        ensure_catalog_copy(vlm_settings, selection_id=selection_id)
+        return update_selected_profile_snapshot(vlm_settings, selection_id=selection_id)
 
 
 def new_profile_id(display_name: str = "") -> str:
@@ -721,6 +769,13 @@ def resolve_model_profile(vlm_settings):
     profile = by_id.get(wanted) if wanted else None
     if profile is None and wanted:
         profile = VlmModelRegistry(profiles).resolve_alias(wanted)
+    if profile is None and wanted:
+        # REQ-16/REQ-18: the explicit selection may be missing from the user layer
+        # only because the catalog-copy save failed. Keep resolving the saved
+        # snapshot instead of silently generating with a different default model.
+        snapshot = _parse_snapshot(getattr(vlm_settings, "selected_profile_snapshot", ""))
+        if snapshot is not None and snapshot.profile_id == wanted:
+            profile = snapshot
     if profile is None:
         profile = default_model_profile(profiles)
     return profile

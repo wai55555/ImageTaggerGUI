@@ -833,11 +833,13 @@ class VlmCatalogUpdateWorker(QObject):
 
     finished = Signal(object)   # vlm_catalog_update.CatalogUpdateResult
 
-    def __init__(self, vlm_settings, url: str = ""):
+    def __init__(self, vlm_settings, url: str = "", selection_id: str | None = None):
         super().__init__()
         self._vlm = vlm_settings
         # 設定画面の「今すぐ確認」は保存前の URL 欄の値を渡せる（永続化しない）。
         self._url = url
+        # ダイアログ内の一時選択ではなく、保存済みの選択で整合処理を行う。
+        self._selection_id = selection_id
         self._stop_event = threading.Event()
 
     def stop(self):
@@ -850,7 +852,9 @@ class VlmCatalogUpdateWorker(QObject):
     def run(self):
         import vlm_catalog_update
         try:
-            result = vlm_catalog_update.fetch_and_adopt(self._vlm, url=self._url)
+            result = vlm_catalog_update.fetch_and_adopt(
+                self._vlm, url=self._url, should_stop=self.is_stopped,
+                selection_id=self._selection_id)
         except Exception as exc:  # noqa: BLE001 - last-resort guard
             write_debug_log(f"VlmCatalogUpdateWorker: unexpected {exc!r}")
             result = vlm_catalog_update.CatalogUpdateResult(

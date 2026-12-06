@@ -1208,7 +1208,8 @@ class MainWindow(QMainWindow):
         if not vlm_catalog_update.should_fetch(self.settings.vlm):
             return
         self._catalog_thread = QThread()
-        self._catalog_worker = VlmCatalogUpdateWorker(self.settings.vlm)
+        self._catalog_worker = VlmCatalogUpdateWorker(
+            self.settings.vlm, selection_id=self.settings.vlm.model_profile_id)
         self._catalog_worker.moveToThread(self._catalog_thread)
         self._catalog_thread.started.connect(self._catalog_worker.run)
         self._catalog_worker.finished.connect(self._on_vlm_catalog_finished)

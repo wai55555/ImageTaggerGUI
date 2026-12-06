@@ -179,6 +179,9 @@ class VlmSettingsDialog(QDialog):
         self._diag_worker: VlmDiagnosticsWorker | None = None
         self._diag_pending_profile_id: str | None = None
         self._pending_done: int | None = None
+        # 空の model_profile_id を表示上の既定プロファイルで埋めても、
+        # 利用者が選択を変えるまでは「明示選択」として保存しない。
+        self._profile_selection_changed = False
         # タブ選択(おすすめ/すべて表示)はconfig.iniへ永続化しない。ダイアログを
         # 開くたびに常に「おすすめ」から始める(260922_vlm_fallback_ui_candidate_c_plan.md 3節)。
         self._routes_view_mode: str = "recommended"
@@ -467,7 +470,8 @@ class VlmSettingsDialog(QDialog):
         self.catalog_status_label.setText(self._t("Vlm", "Settings_Catalog_Checking"))
         self._catalog_thread = QThread(self)
         self._catalog_worker = VlmCatalogUpdateWorker(
-            self._vlm, url=self.catalog_url_edit.text().strip())
+            self._vlm, url=self.catalog_url_edit.text().strip(),
+            selection_id=self._vlm_before_dialog.model_profile_id)
         self._catalog_worker.moveToThread(self._catalog_thread)
         self._catalog_thread.started.connect(self._catalog_worker.run)
         self._catalog_worker.finished.connect(self._on_catalog_checked)
@@ -635,6 +639,7 @@ class VlmSettingsDialog(QDialog):
         self.profile_del_btn.setEnabled(is_user)
         if not pid or pid == self._vlm.model_profile_id:
             return
+        self._profile_selection_changed = True
         self._vlm.model_profile_id = pid
         self._rebuild_routes()
 
@@ -739,9 +744,12 @@ class VlmSettingsDialog(QDialog):
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.result_profile() is None:
             return
         result = dlg.result_profile()
-        users = [d for d in vlm_config.load_user_profiles() if d.get("profile_id") != result["profile_id"]]
-        users.append(result)
-        if not vlm_config.save_user_profiles(users):
+        with vlm_config.user_profiles_transaction():
+            users = [d for d in vlm_config.load_user_profiles()
+                     if d.get("profile_id") != result["profile_id"]]
+            users.append(result)
+            saved = vlm_config.save_user_profiles(users)
+        if not saved:
             # 書き込みに失敗したのに未保存のプロファイルを選択・永続化しない。
             QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
                                  self._t("Vlm", "Settings_Save_Failed"))
@@ -792,18 +800,21 @@ class VlmSettingsDialog(QDialog):
         if QMessageBox.question(self, self._t("Vlm", "Settings_Profile"),
                                 self._t("Vlm", "Profile_Delete_Confirm")) != QMessageBox.StandardButton.Yes:
             return
-        previous_users = vlm_config.load_user_profiles()
-        users = [d for d in previous_users if d.get("profile_id") != pid]
         previous_snapshot = self._vlm.selected_profile_snapshot
         before_snapshot = self._vlm_before_dialog.selected_profile_snapshot
-        if not vlm_config.save_user_profiles(users):
+        with vlm_config.user_profiles_transaction():
+            previous_users = vlm_config.load_user_profiles()
+            users = [d for d in previous_users if d.get("profile_id") != pid]
+            deleted_ok = vlm_config.save_user_profiles(users)
+        if not deleted_ok:
             QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
                                  self._t("Vlm", "Settings_Save_Failed"))
             return
+        deleted_selected = self._vlm.model_profile_id == pid
         # REQ-16: 複写を利用者が削除したら、控えも選択 ID も消す。控えが残っていると
         # 次の起動時に複写し直し、ID が残っていると削除したプロファイルへ戻ろうとする。
         # どちらも REQ-18 の既定解決に任せる（表示は既定プロファイル）。
-        if self._vlm.model_profile_id == pid:
+        if deleted_selected:
             self._vlm.model_profile_id = ""
             self._vlm.selected_profile_snapshot = ""
         if self._vlm_before_dialog.model_profile_id == pid:
@@ -813,7 +824,8 @@ class VlmSettingsDialog(QDialog):
             # Profile deletion is immediate. Persist its fallback and move the
             # cancellation snapshot too, so Cancel cannot resurrect a deleted ID.
             if not self._persist_immediate_settings():
-                vlm_config.save_user_profiles(previous_users)
+                with vlm_config.user_profiles_transaction():
+                    vlm_config.save_user_profiles(previous_users)
                 self._vlm.model_profile_id = pid
                 self._vlm.selected_profile_snapshot = previous_snapshot
                 self._vlm_before_dialog.selected_profile_snapshot = before_snapshot
@@ -822,6 +834,10 @@ class VlmSettingsDialog(QDialog):
                                      self._t("Vlm", "Settings_Save_Failed"))
                 return
             self._vlm_before_dialog.model_profile_id = self._vlm.model_profile_id
+        # 削除で未選択に戻った状態を、表示上の既定プロファイルとして
+        # 明示選択に変えない。
+        if deleted_selected:
+            self._profile_selection_changed = False
         self._rebuild_routes()
 
     def _on_model_id_edited(self, cid: str) -> None:
@@ -1547,9 +1563,16 @@ class VlmSettingsDialog(QDialog):
                 pass
             ml_thread.quit()
         catalog_thread = getattr(self, "_catalog_thread", None)
+        catalog_worker = getattr(self, "_catalog_worker", None)
         if catalog_thread is not None and catalog_thread.isRunning():
             try:
-                self._catalog_worker.finished.disconnect()
+                if catalog_worker is not None:
+                    catalog_worker.finished.disconnect()
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+            try:
+                if catalog_worker is not None:
+                    catalog_worker.stop()
             except (RuntimeError, TypeError, AttributeError):
                 pass
             catalog_thread.quit()
@@ -1643,7 +1666,11 @@ class VlmSettingsDialog(QDialog):
         # REQ-5.3 / R7-10・R11-9: 検証が全て通るまで共有オブジェクトを変更しない。
         # 変更はすべてローカルの pending に溜め、保存成功時にだけ適用する。
         pending = {
-            "model_profile_id": self.profile_combo.currentData() or v.model_profile_id,
+            "model_profile_id": (
+                (self.profile_combo.currentData() or v.model_profile_id)
+                if (self._profile_selection_changed or v.model_profile_id)
+                else ""
+            ),
             "execution_mode": "custom_single" if custom_mode else "builtin_fallback",
             "selected_connection_id": (
                 (selected_custom_id or "") if custom_mode else v.selected_connection_id),
