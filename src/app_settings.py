@@ -245,6 +245,10 @@ class Vlm:
     # 出力の形式（標準文 / モデル学習用長文 / 短いタグ）は VLM プロンプトモードで選ぶ。
     enabled: bool = False
     model_profile_id: str = ""
+    # REQ-10: last explicit provider/model selection, kept separately so a live-only
+    # model can be resolved after a restart even when the catalog has no profile.
+    selected_provider_id: str = ""
+    selected_model_id: str = ""
     generation_profile_id: str = "default-caption-en"
     # builtin_fallback / custom_single
     execution_mode: str = "builtin_fallback"
@@ -355,7 +359,8 @@ def get_default_config() -> configparser.ConfigParser:
         'Caption': {'task': 'MORE_DETAILED_CAPTION', 'placement': 'OVERWRITE'},
         'Vlm': {
             'enabled': 'False',
-            'model_profile_id': '', 'generation_profile_id': 'default-caption-en',
+            'model_profile_id': '', 'selected_provider_id': '', 'selected_model_id': '',
+            'generation_profile_id': 'default-caption-en',
             'execution_mode': 'builtin_fallback', 'selected_connection_id': '',
             'connection_order': DEFAULT_VLM_CONNECTION_ORDER,
             'cloudflare_account_id': '',
@@ -667,6 +672,8 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
     return Vlm(
         enabled=gb('enabled', d.enabled),
         model_profile_id=g('model_profile_id', d.model_profile_id),
+        selected_provider_id=g('selected_provider_id', d.selected_provider_id).strip(),
+        selected_model_id=g('selected_model_id', d.selected_model_id).strip(),
         generation_profile_id=g('generation_profile_id', d.generation_profile_id),
         execution_mode=g('execution_mode', d.execution_mode).strip().lower() or d.execution_mode,
         selected_connection_id=g('selected_connection_id', d.selected_connection_id),

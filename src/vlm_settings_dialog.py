@@ -537,6 +537,15 @@ class VlmSettingsDialog(QDialog):
             r["enabled"].setChecked(provider in order)
             self._refresh_route_status(cid)
 
+    def _remember_selected_binding(self, profile) -> None:
+        if profile is not None and profile.bindings:
+            provider_id, binding = next(iter(profile.bindings.items()))
+            self._vlm.selected_provider_id = provider_id
+            self._vlm.selected_model_id = binding.model_id
+        else:
+            self._vlm.selected_provider_id = ""
+            self._vlm.selected_model_id = ""
+
     def _on_profile_changed(self) -> None:
         pid = self.profile_combo.currentData()
         is_user = vlm_config.is_user_profile(pid or "")
@@ -546,6 +555,9 @@ class VlmSettingsDialog(QDialog):
             return
         self._profile_selection_changed = True
         self._vlm.model_profile_id = pid
+        profile = next((p for p in vlm_config.available_profiles(self._vlm)
+                        if p.profile_id == pid), None)
+        self._remember_selected_binding(profile)
         self._rebuild_routes()
 
     @staticmethod
@@ -599,12 +611,12 @@ class VlmSettingsDialog(QDialog):
     def _reload_profiles(self, select_id: str | None = None) -> None:
         # 保存値が空（未選択）なら、表示だけ既定プロファイルに合わせる。共有設定は
         # 書き換えない（REQ-16/REQ-18: 既定解決を「明示選択」にしない）。
+        profiles = vlm_config.available_profiles(self._vlm)
         want = select_id or self._vlm.model_profile_id
         if not want:
-            default = vlm_config.default_model_profile()
+            default = vlm_config.default_model_profile(profiles)
             want = default.profile_id if default is not None else ""
         current = self._vlm.model_profile_id
-        profiles = vlm_config.available_profiles(self._vlm)
         resolved = vlm_config.resolve_model_profile(self._vlm)
         if resolved is not None and not any(
                 p.profile_id == resolved.profile_id for p in profiles):
@@ -617,6 +629,12 @@ class VlmSettingsDialog(QDialog):
             self.profile_combo.addItem(p.display_name, p.profile_id)
             self._style_profile_item(self.profile_combo.count() - 1, p)
         i = self.profile_combo.findData(want)
+        if i < 0:
+            resolved = vlm_config.resolve_model_profile(self._vlm)
+            if resolved is not None:
+                alt = self.profile_combo.findData(resolved.profile_id)
+                if alt >= 0:
+                    i = alt
         self.profile_combo.setCurrentIndex(i if i >= 0 else 0)
         self.profile_combo.blockSignals(False)
         pid = self.profile_combo.currentData() or ""
@@ -657,6 +675,8 @@ class VlmSettingsDialog(QDialog):
                                  self._t("Vlm", "Settings_Save_Failed"))
             return
         self._vlm.model_profile_id = result["profile_id"]
+        created = vlm_config._profile_from_dict(result)
+        self._remember_selected_binding(created)
         self._reload_profiles(result["profile_id"])
         self._rebuild_routes()
 
@@ -713,6 +733,8 @@ class VlmSettingsDialog(QDialog):
         # 削除したプロファイルが選択中なら、既定解決に任せる。
         if deleted_selected:
             self._vlm.model_profile_id = ""
+            self._vlm.selected_provider_id = ""
+            self._vlm.selected_model_id = ""
         self._reload_profiles()
         if self._vlm_before_dialog.model_profile_id == pid:
             # Profile deletion is immediate. Persist its fallback and move the
@@ -828,6 +850,16 @@ class VlmSettingsDialog(QDialog):
                    for entry in result]
         vlm_entries = filter_vlm_catalog(entries)
         vlm_ids = [entry.model_id for entry in vlm_entries]
+        if not vlm_ids:
+            # A syntactically valid but empty response is not evidence that every
+            # previously listed model disappeared. Keep the process cache and the
+            # current route untouched.
+            self._set_route_status(r, self._t(
+                "Vlm", "Settings_Route_FetchModels_NoMatch",
+                profile=(vlm_config.resolve_model_profile(self._vlm).display_name
+                         if vlm_config.resolve_model_profile(self._vlm) is not None
+                         else self._vlm.model_profile_id)))
+            return
         # The live list is the source of truth for selectable models; the bundled
         # catalog only supplies display/bundling metadata.
         vlm_models.set_live_models(provider_id, vlm_entries)
@@ -862,8 +894,10 @@ class VlmSettingsDialog(QDialog):
         best, score = vlm_models.match_model_id(profile, r["conn"].provider_id, vlm_ids) \
             if profile is not None else (None, 0.0)
         old_binding = old_profile.binding_for(provider_id) if old_profile is not None else None
+        profile_id = old_profile.profile_id if old_profile is not None else self._vlm.model_profile_id
+        saved_override = self._vlm.model_id_override_map().get(f"{profile_id}:{provider_id}", "")
         current_id = (old_binding.model_id.strip()
-                      if old_binding is not None and old_binding.model_id else "")
+                      if old_binding is not None and old_binding.model_id else saved_override.strip())
         okmsg = self._t("Vlm", "Settings_Route_FetchModels_Ok", n=len(vlm_ids))
         if current_id:
             # Fetching a list must not replace the route's existing provider ID
@@ -880,10 +914,11 @@ class VlmSettingsDialog(QDialog):
                     "Vlm", "Settings_Route_FetchModels_NoMatch",
                     profile=(profile.display_name if profile else self._vlm.model_profile_id))
         elif best is not None:
+            # Show the best match, but do not turn a list fetch into an implicit
+            # override. Only the user's explicit selection may change the route id.
             combo.blockSignals(True)
             combo.setCurrentText(best)
             combo.blockSignals(False)
-            self._on_model_id_edited(cid)
             key = "Settings_Route_FetchModels_Exact" if score >= 0.999 \
                 else "Settings_Route_FetchModels_Matched"
             status = f"{okmsg} — " + self._t("Vlm", key, id=best)
@@ -928,6 +963,10 @@ class VlmSettingsDialog(QDialog):
                 # Do not replace a stale or provider-specific spelling (for example
                 # OpenRouter's `:free`) just because the fetched list has an
                 # equivalent ID. Only an explicit user selection may change it.
+                continue
+            if (new_binding is not None
+                    and vlm_models._live_model_key(old_binding.model_id)
+                    == vlm_models._live_model_key(new_binding.model_id)):
                 continue
             row["model_edit"].blockSignals(True)
             row["model_edit"].setCurrentText(new_binding.model_id if new_binding else "")
@@ -1149,7 +1188,8 @@ class VlmSettingsDialog(QDialog):
     def _load(self) -> None:
         want = self._vlm.model_profile_id
         if not want:
-            default = vlm_config.default_model_profile()
+            default = vlm_config.default_model_profile(
+                vlm_config.available_profiles(self._vlm))
             want = default.profile_id if default is not None else ""
         idx = self.profile_combo.findData(want)
         self.profile_combo.blockSignals(True)
@@ -1607,12 +1647,19 @@ class VlmSettingsDialog(QDialog):
 
         # REQ-5.3 / R7-10・R11-9: 検証が全て通るまで共有オブジェクトを変更しない。
         # 変更はすべてローカルの pending に溜め、保存成功時にだけ適用する。
+        selected_id = self.profile_combo.currentData() or ""
+        if (v.model_profile_id and not self._profile_selection_changed
+                and self.profile_combo.findData(v.model_profile_id) < 0):
+            # The saved live-only selection is not resolvable in the current picker.
+            # Saving unrelated settings must not replace it with the displayed default.
+            selected_id = v.model_profile_id
         pending = {
             "model_profile_id": (
-                (self.profile_combo.currentData() or v.model_profile_id)
-                if (self._profile_selection_changed or v.model_profile_id)
+                selected_id if (self._profile_selection_changed or v.model_profile_id)
                 else ""
             ),
+            "selected_provider_id": v.selected_provider_id,
+            "selected_model_id": v.selected_model_id,
             "execution_mode": "custom_single" if custom_mode else "builtin_fallback",
             "selected_connection_id": (
                 (selected_custom_id or "") if custom_mode else v.selected_connection_id),
@@ -1625,6 +1672,16 @@ class VlmSettingsDialog(QDialog):
             "language": self.language_combo.currentData() or "en",
             "max_output_tokens": int(self.max_tokens.value()),
         }
+        pending_profile = next(
+            (p for p in vlm_config.available_profiles(v)
+             if p.profile_id == pending["model_profile_id"]), None)
+        if pending_profile is not None and pending_profile.bindings:
+            provider_id, binding = next(iter(pending_profile.bindings.items()))
+            pending["selected_provider_id"] = provider_id
+            pending["selected_model_id"] = binding.model_id
+        elif not pending["model_profile_id"]:
+            pending["selected_provider_id"] = ""
+            pending["selected_model_id"] = ""
         if enabled_providers:
             pending["connection_order"] = ",".join(enabled_providers)
         # API キーは「APIキー登録」ボタン経由で即時保存されるので、ここでは扱わない。

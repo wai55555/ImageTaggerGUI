@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -314,6 +315,7 @@ class LiveModel:
 
 _LIVE_MODELS: dict[str, tuple[LiveModel, ...]] = {}
 _LIVE_PROVIDERS_LOADED: set[str] = set()
+_LIVE_LOCK = threading.RLock()
 
 
 def set_live_models(provider_id: str, models) -> None:
@@ -334,43 +336,50 @@ def set_live_models(provider_id: str, models) -> None:
         seen.add(model_id)
         display_name = str(getattr(item, "display_name", "") or "").strip()
         normalized.append(LiveModel(model_id=model_id, display_name=display_name))
-    _LIVE_MODELS[provider] = tuple(normalized)
-    _LIVE_PROVIDERS_LOADED.add(provider)
+    with _LIVE_LOCK:
+        _LIVE_MODELS[provider] = tuple(normalized)
+        _LIVE_PROVIDERS_LOADED.add(provider)
 
 
 def clear_live_models(provider_id: str | None = None) -> None:
-    if provider_id is None:
-        _LIVE_MODELS.clear()
-        _LIVE_PROVIDERS_LOADED.clear()
-        return
-    provider = (provider_id or "").strip().lower()
-    _LIVE_MODELS.pop(provider, None)
-    _LIVE_PROVIDERS_LOADED.discard(provider)
+    with _LIVE_LOCK:
+        if provider_id is None:
+            _LIVE_MODELS.clear()
+            _LIVE_PROVIDERS_LOADED.clear()
+            return
+        provider = (provider_id or "").strip().lower()
+        _LIVE_MODELS.pop(provider, None)
+        _LIVE_PROVIDERS_LOADED.discard(provider)
 
 
 def live_models(provider_id: str) -> tuple[LiveModel, ...]:
-    return _LIVE_MODELS.get((provider_id or "").strip().lower(), ())
+    with _LIVE_LOCK:
+        return _LIVE_MODELS.get((provider_id or "").strip().lower(), ())
 
 
 def live_models_loaded(provider_id: str) -> bool:
-    return (provider_id or "").strip().lower() in _LIVE_PROVIDERS_LOADED
+    with _LIVE_LOCK:
+        return (provider_id or "").strip().lower() in _LIVE_PROVIDERS_LOADED
 
 
 def any_live_models_loaded() -> bool:
-    return bool(_LIVE_PROVIDERS_LOADED)
+    with _LIVE_LOCK:
+        return bool(_LIVE_PROVIDERS_LOADED)
 
 
 def live_loaded_providers() -> tuple[str, ...]:
-    return tuple(_LIVE_PROVIDERS_LOADED)
+    with _LIVE_LOCK:
+        return tuple(_LIVE_PROVIDERS_LOADED)
 
 
 def live_model_order() -> tuple[tuple[str, str], ...]:
     """(provider, model_id) in the order the lists were fetched."""
-    return tuple(
-        (provider, item.model_id)
-        for provider, items in _LIVE_MODELS.items()
-        for item in items
-    )
+    with _LIVE_LOCK:
+        return tuple(
+            (provider, item.model_id)
+            for provider, items in tuple(_LIVE_MODELS.items())
+            for item in tuple(items)
+        )
 
 
 def is_live_model(provider_id: str, model_id: str) -> bool:
@@ -380,18 +389,26 @@ def is_live_model(provider_id: str, model_id: str) -> bool:
     bundled catalog can bootstrap the first run.
     """
     provider = (provider_id or "").strip().lower()
-    if provider not in _LIVE_PROVIDERS_LOADED:
-        # Before any live data exists the bundled catalog bootstraps the picker.
-        # Once at least one provider list is loaded, an unfetched provider has no
-        # evidence and cannot supply a model.
-        return not _LIVE_PROVIDERS_LOADED
+    with _LIVE_LOCK:
+        if provider not in _LIVE_PROVIDERS_LOADED:
+            # Not fetching a provider is not evidence that a model is absent. Treat it
+            # as unknown so one provider's list cannot disable all other routes.
+            return True
+        target = _live_model_key(model_id)
+        return any(_live_model_key(item.model_id) == target
+                   for item in _LIVE_MODELS.get(provider, ()))
+
+
+def _live_model_key(model_id: object) -> str:
+    """Compare live/binding ids without the free-tier modifier."""
     low = str(model_id or "").strip().lower()
-    return any(item.model_id.strip().lower() == low for item in _LIVE_MODELS.get(provider, ()))
+    return low[:-len(":free")] if low.endswith(":free") else low
 
 
 def live_model_display_name(provider_id: str, model_id: str) -> str:
+    target = _live_model_key(model_id)
     for item in live_models(provider_id):
-        if item.model_id.strip().lower() == str(model_id or "").strip().lower():
+        if _live_model_key(item.model_id) == target:
             if item.display_name:
                 return item.display_name
             break

@@ -44,11 +44,6 @@ if str(SRC_DIR) not in sys.path:
 # ブートストラップである conftest で 1 度だけ既定値を入れる（テストごとの
 # 差し替えではないので、他テストへ漏れる種類のグローバル変更ではない）。
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-# 起動時のカタログ自動取得は本物の HTTPS と実キャッシュを触るため、テストでは
-# 明示的に止める（取得・採用のロジック自体は削除済み）。
-# fetch_and_adopt を直接呼んで検証する）。
-os.environ["IMAGETAGGER_DISABLE_CATALOG_AUTO_UPDATE"] = "1"
-
 import app_settings
 import constants
 import tagging_core

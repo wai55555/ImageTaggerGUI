@@ -470,6 +470,15 @@ def _live_profile_for(provider_id: str, live: vlm_models.LiveModel) -> VlmModelP
     )
 
 
+def _selected_live_profile(vlm_settings) -> VlmModelProfile | None:
+    """Build the saved provider/model selection when no catalog profile can."""
+    provider = str(getattr(vlm_settings, "selected_provider_id", "") or "").strip().lower()
+    model_id = str(getattr(vlm_settings, "selected_model_id", "") or "").strip()
+    if not provider or not model_id:
+        return None
+    return _live_profile_for(provider, vlm_models.LiveModel(model_id))
+
+
 def available_profiles(vlm_settings) -> list[VlmModelProfile]:
     """Profiles selectable from the live model lists.
 
@@ -479,10 +488,16 @@ def available_profiles(vlm_settings) -> list[VlmModelProfile]:
     """
     base = all_profiles()
     if not vlm_models.any_live_models_loaded():
+        saved = _selected_live_profile(vlm_settings)
+        if saved is not None and not any(p.profile_id == saved.profile_id for p in base):
+            return [*base, saved]
         return base
     raw_selected = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
     selected_profile = (VlmModelRegistry(base).resolve_alias(raw_selected)
                         if raw_selected else None)
+    saved_live = _selected_live_profile(vlm_settings)
+    if selected_profile is None and saved_live is not None:
+        selected_profile = saved_live
     selected = selected_profile.profile_id if selected_profile is not None else raw_selected
     out: list[VlmModelProfile] = []
     positions: dict[str, int] = {}
@@ -507,6 +522,8 @@ def available_profiles(vlm_settings) -> list[VlmModelProfile]:
     for provider_id in vlm_models.live_loaded_providers():
         for live in vlm_models.live_models(provider_id):
             add_or_merge(_live_profile_for(provider_id, live))
+    if saved_live is not None:
+        add_or_merge(saved_live)
     return out
 
 
@@ -743,8 +760,13 @@ def resolve_model_profile(vlm_settings):
     if profile is None and wanted:
         profile = VlmModelRegistry(profiles).resolve_alias(wanted)
     if profile is None and wanted:
-        # The user saved a model/profile that is not resolvable now. Do not silently
-        # substitute another model; the caller reports it as unavailable.
+        # A live-only selection may be unavailable until the provider list is
+        # fetched. Reconstruct it from the saved provider/model id so a restart
+        # does not lose the choice; if neither side resolves, stay unavailable
+        # instead of substituting another model.
+        saved_live = _selected_live_profile(vlm_settings)
+        if saved_live is not None:
+            return saved_live
         return None
     if profile is None:
         profile = default_model_profile(profiles)
