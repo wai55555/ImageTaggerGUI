@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QSpinBox, QVBoxLayout, QWidget,
 )
 
-import vlm_catalog_update
 import vlm_config
 import vlm_connections
 import vlm_models
@@ -349,8 +348,6 @@ class VlmSettingsDialog(QDialog):
         rv.addWidget(self.route_cost_note)
         root.addWidget(routes)
 
-        self._build_catalog_group(root)
-
         det = QGroupBox(self._t("Vlm", "Settings_Detail"))
         dfrm = QFormLayout(det)
         self.prompt_mode_combo = _combo(self._opts("Opt_PromptMode", _PROMPT_MODE_KEYS))
@@ -404,98 +401,6 @@ class VlmSettingsDialog(QDialog):
         root.addWidget(buttons)
 
         self.mode_custom.toggled.connect(lambda on: self.custom_select.setEnabled(on))
-
-    # --- モデルカタログ（REQ-7/REQ-10/REQ-11/REQ-12） -------------------------
-    def _build_catalog_group(self, root: QVBoxLayout) -> None:
-        catalog = QGroupBox(self._t("Vlm", "Settings_Catalog"))
-        cl = QFormLayout(catalog)
-        self.catalog_auto_check = QCheckBox(self._t("Vlm", "Settings_Catalog_AutoUpdate"))
-        self.catalog_auto_check.setToolTip(
-            self._t("Vlm", "Settings_Catalog_AutoUpdate_Tooltip"))
-        cl.addRow(self.catalog_auto_check)
-        self.catalog_url_edit = QLineEdit()
-        self.catalog_url_edit.setPlaceholderText(vlm_catalog_update.DEFAULT_CATALOG_URL)
-        self.catalog_url_edit.setToolTip(self._t("Vlm", "Settings_Catalog_Url_Tooltip"))
-        cl.addRow(self._t("Vlm", "Settings_Catalog_Url"), self.catalog_url_edit)
-        self.catalog_info_label = QLabel()
-        self.catalog_info_label.setWordWrap(True)
-        cl.addRow(self._t("Vlm", "Settings_Catalog_Info"), self.catalog_info_label)
-        check_row = QHBoxLayout()
-        self.catalog_check_btn = QPushButton(self._t("Vlm", "Settings_Catalog_CheckNow"))
-        self.catalog_check_btn.clicked.connect(self._check_catalog_now)
-        check_row.addWidget(self.catalog_check_btn)
-        self.catalog_status_label = QLabel()
-        self.catalog_status_label.setWordWrap(True)
-        self.catalog_status_label.setStyleSheet("color: gray;")
-        check_row.addWidget(self.catalog_status_label, 1)
-        cl.addRow("", check_row)
-        root.addWidget(catalog)
-
-    def _refresh_catalog_info(self) -> None:
-        info = vlm_catalog_update.catalog_info(self._vlm)
-        source_key = ("Settings_Catalog_Source_Remote" if info["source"] == "remote"
-                      else "Settings_Catalog_Source_Bundled")
-        updated = info["updated_at"] or "-"
-        self.catalog_info_label.setText(
-            self._t("Vlm", "Settings_Catalog_Version",
-                    version=info["version"], source=self._t("Vlm", source_key))
-            + " / " + self._t("Vlm", "Settings_Catalog_Updated", date=updated))
-        self.catalog_status_label.setText(
-            self._t("Vlm", "Settings_Catalog_LastCheck",
-                    result=self._catalog_check_text(info["last_check"])))
-
-    def _catalog_check_text(self, record: dict) -> str:
-        if not record:
-            return self._t("Vlm", "Catalog_Status_None")
-        status = str(record.get("status", ""))
-        key = {
-            vlm_catalog_update.STATUS_ADOPTED: "Catalog_Status_Adopted",
-            vlm_catalog_update.STATUS_UNCHANGED: "Catalog_Status_Unchanged",
-            vlm_catalog_update.STATUS_NOT_NEWER: "Catalog_Status_NotNewer",
-            vlm_catalog_update.STATUS_INVALID: "Catalog_Status_Invalid",
-            vlm_catalog_update.STATUS_NETWORK_ERROR: "Catalog_Status_NetworkError",
-            vlm_catalog_update.STATUS_SKIPPED: "Catalog_Status_Skipped",
-        }.get(status)
-        if key is None:
-            return status or self._t("Vlm", "Catalog_Status_None")
-        return self._t("Vlm", key, version=str(record.get("version", "")),
-                       detail=str(record.get("detail", "")))
-
-    def _check_catalog_now(self) -> None:
-        """手動確認（TTL を無視する強制更新。採用判定は迂回しない。REQ-7）。"""
-        if getattr(self, "_catalog_thread", None) is not None:
-            return
-        from workers import VlmCatalogUpdateWorker
-        self.catalog_check_btn.setEnabled(False)
-        self.catalog_status_label.setText(self._t("Vlm", "Settings_Catalog_Checking"))
-        self._catalog_thread = QThread(self)
-        self._catalog_worker = VlmCatalogUpdateWorker(
-            self._vlm, url=self.catalog_url_edit.text().strip(),
-            selection_id=self._vlm_before_dialog.model_profile_id)
-        self._catalog_worker.moveToThread(self._catalog_thread)
-        self._catalog_thread.started.connect(self._catalog_worker.run)
-        self._catalog_worker.finished.connect(self._on_catalog_checked)
-        self._catalog_worker.finished.connect(self._catalog_thread.quit)
-        self._catalog_thread.finished.connect(self._catalog_cleanup)
-        self._catalog_thread.start()
-
-    @Slot(object)
-    def _on_catalog_checked(self, result) -> None:
-        self._vlm.catalog_last_check = result.as_check_record()
-        # ETag / 最終取得成功時刻はカタログ本体ではなく設定側に記録する（REQ-7）。
-        self._persist_immediate_settings()
-        self._refresh_catalog_info()
-
-    def _catalog_cleanup(self) -> None:
-        if getattr(self, "_catalog_worker", None) is not None:
-            self._catalog_worker.deleteLater()
-            self._catalog_worker = None
-        if getattr(self, "_catalog_thread", None) is not None:
-            self._catalog_thread.deleteLater()
-            self._catalog_thread = None
-        if hasattr(self, "catalog_check_btn"):
-            self.catalog_check_btn.setEnabled(True)
-        self._finish_pending_done_if_ready()
 
     def _make_route_row(self, conn) -> dict:
         # up/down は1つのグリッドセルに収めるため小さなコンテナにまとめる。
@@ -647,18 +552,12 @@ class VlmSettingsDialog(QDialog):
     def _profile_is_selectable(profile, *, selected: bool) -> bool:
         """REQ-17/REQ-18: 新規の選択肢に出してよいプロファイルか。
 
-        - archived とカタログ外（複写）は、選択中のときだけ表示する
         - 全 binding が未確認のプロファイルは、選択中のときだけ表示する
           （選択は維持するが、生成できる経路が無い）
-        - deprecated は一覧に残す（グレー表示）
+        - status は表示補助であり、選択可否はライブ一覧の実在で決まる
         """
-        if not selected:
-            if profile.status == "archived":
-                return False
-            if profile.origin == vlm_models.CATALOG_COPY_ORIGIN:
-                return False
-            if not profile.has_capable_binding():
-                return False
+        if not selected and not profile.has_capable_binding():
+            return False
         return True
 
     def _successor_name(self, profile) -> str:
@@ -684,7 +583,7 @@ class VlmSettingsDialog(QDialog):
             label_key, tip_key = "Settings_Profile_Label_Deprecated", "Settings_Profile_Tip_Deprecated"
         elif profile.status == "archived":
             label_key, tip_key = "Settings_Profile_Label_Archived", "Settings_Profile_Tip_Archived"
-        elif profile.origin == vlm_models.CATALOG_COPY_ORIGIN:
+        elif vlm_models.profile_live_state(profile) is False:
             label_key, tip_key = "Settings_Profile_Label_CatalogOut", "Settings_Profile_Tip_CatalogOut"
         if not label_key:
             return
@@ -705,10 +604,7 @@ class VlmSettingsDialog(QDialog):
             default = vlm_config.default_model_profile()
             want = default.profile_id if default is not None else ""
         current = self._vlm.model_profile_id
-        profiles = vlm_config.all_profiles()
-        # A catalog copy whose save failed is resolved from the snapshot for
-        # generation but is not part of all_profiles(). Show that same profile in
-        # the combo so the displayed selection matches what will actually run.
+        profiles = vlm_config.available_profiles(self._vlm)
         resolved = vlm_config.resolve_model_profile(self._vlm)
         if resolved is not None and not any(
                 p.profile_id == resolved.profile_id for p in profiles):
@@ -739,9 +635,6 @@ class VlmSettingsDialog(QDialog):
                                  "vlm_capable": b.vlm_capable}
                          for prov, b in p.bindings.items()},
         }
-        # REQ-16: カタログ外複写の由来印を編集保存でも落とさない。
-        if p.origin:
-            payload["origin"] = p.origin
         return payload
 
     def _open_profile_editor(self, src: dict | None, *, read_only: bool = False,
@@ -790,9 +683,6 @@ class VlmSettingsDialog(QDialog):
         src = self._profile_dict_for(self.profile_combo.currentData() or "")
         if src:
             src.pop("profile_id", None)   # 新規 ID を振らせる
-            # 複製は新しい利用者プロファイルであり、カタログ外複写の由来印は継がない
-            # （継ぐと、選択するまで選択肢に出ない「カタログ外」扱いになる）。
-            src.pop("origin", None)
             src["display_name"] = f'{src.get("display_name", "")} (copy)'
         self._open_profile_editor(src)
 
@@ -808,8 +698,6 @@ class VlmSettingsDialog(QDialog):
         if QMessageBox.question(self, self._t("Vlm", "Settings_Profile"),
                                 self._t("Vlm", "Profile_Delete_Confirm")) != QMessageBox.StandardButton.Yes:
             return
-        previous_snapshot = self._vlm.selected_profile_snapshot
-        before_snapshot = self._vlm_before_dialog.selected_profile_snapshot
         with vlm_config.user_profiles_transaction():
             previous_users = vlm_config.load_user_profiles()
             deleted_profile = next(
@@ -821,14 +709,9 @@ class VlmSettingsDialog(QDialog):
                                  self._t("Vlm", "Settings_Save_Failed"))
             return
         deleted_selected = self._vlm.model_profile_id == pid
-        # REQ-16: 複写を利用者が削除したら、控えも選択 ID も消す。控えが残っていると
-        # 次の起動時に複写し直し、ID が残っていると削除したプロファイルへ戻ろうとする。
-        # どちらも REQ-18 の既定解決に任せる（表示は既定プロファイル）。
+        # 削除したプロファイルが選択中なら、既定解決に任せる。
         if deleted_selected:
             self._vlm.model_profile_id = ""
-            self._vlm.selected_profile_snapshot = ""
-        if self._vlm_before_dialog.model_profile_id == pid:
-            self._vlm_before_dialog.selected_profile_snapshot = ""
         self._reload_profiles()
         if self._vlm_before_dialog.model_profile_id == pid:
             # Profile deletion is immediate. Persist its fallback and move the
@@ -845,8 +728,6 @@ class VlmSettingsDialog(QDialog):
                         current_users.append(deleted_profile)
                     vlm_config.save_user_profiles(current_users)
                 self._vlm.model_profile_id = pid
-                self._vlm.selected_profile_snapshot = previous_snapshot
-                self._vlm_before_dialog.selected_profile_snapshot = before_snapshot
                 self._reload_profiles(pid)
                 QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
                                      self._t("Vlm", "Settings_Save_Failed"))
@@ -944,6 +825,9 @@ class VlmSettingsDialog(QDialog):
                    for entry in result]
         vlm_entries = filter_vlm_catalog(entries)
         vlm_ids = [entry.model_id for entry in vlm_entries]
+        # The live list is the source of truth for selectable models; the bundled
+        # catalog only supplies display/bundling metadata.
+        vlm_models.set_live_models(provider_id, vlm_entries)
         new_ids = vlm_models.new_vlm_model_ids(provider_id, vlm_ids)
         vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
         # REQ-19/REQ-20: 通知だけでなく、選んで下書きを作れるように候補を控える。
@@ -991,13 +875,17 @@ class VlmSettingsDialog(QDialog):
                 "Vlm", "Settings_Route_FetchModels_NoMatch",
                 profile=(profile.display_name if profile else self._vlm.model_profile_id))
         if new_ids:
-            # 出荷カタログ（同梱＋採用済みリモート）と _KNOWN_VISION_MODEL_IDS に未登録の
+            # 同梱カタログと _KNOWN_VISION_MODEL_IDS に未登録の
             # VLM対応モデルが見つかった場合、自動でプロファイルへ追加はせず、通知だけ行う
             # (過去にGroqの偽バインディングを誤って登録した反省から、未検証IDの自動採用はしない)。
             status += " — " + self._t(
                 "Vlm", "Settings_Route_NewModelsDetected",
                 n=len(new_ids), ids=", ".join(new_ids[:5]))
         self._set_route_status(r, status)
+        # Refresh the profile picker from the live list. Route rows for the current
+        # profile are rebuilt when the user selects a profile, so keep the existing
+        # row references alive for the caller.
+        self._reload_profiles(self._vlm.model_profile_id)
 
     def _ml_cleanup(self) -> None:
         if getattr(self, "_ml_worker", None) is not None:
@@ -1229,10 +1117,6 @@ class VlmSettingsDialog(QDialog):
         self.custom_select.setEnabled(self.mode_custom.isChecked())
 
         self.fallback_check.setChecked(bool(getattr(self._vlm, "provider_fallback", False)))
-        self.catalog_auto_check.setChecked(bool(getattr(self._vlm, "catalog_auto_update", True)))
-        self.catalog_url_edit.setText(str(getattr(self._vlm, "catalog_url", "") or ""))
-        self._refresh_catalog_info()
-
         _select(self.prompt_mode_combo, getattr(self._vlm, "prompt_mode", "standard"))
         _select(self.detail_combo, self._vlm.detail_level)
         _select(self.sentence_combo, self._vlm.sentence_mode)
@@ -1556,8 +1440,7 @@ class VlmSettingsDialog(QDialog):
         return any(
             thread is not None and thread.isRunning()
             for thread in (getattr(self, "_diag_thread", None),
-                           getattr(self, "_ml_thread", None),
-                           getattr(self, "_catalog_thread", None))
+                           getattr(self, "_ml_thread", None))
         )
 
     def _defer_done_until_background_finishes(self, result: int) -> bool:
@@ -1580,31 +1463,6 @@ class VlmSettingsDialog(QDialog):
             except (RuntimeError, TypeError, AttributeError):
                 pass
             ml_thread.quit()
-        catalog_thread = getattr(self, "_catalog_thread", None)
-        catalog_worker = getattr(self, "_catalog_worker", None)
-        if catalog_thread is not None and catalog_thread.isRunning():
-            try:
-                if catalog_worker is not None:
-                    catalog_worker.finished.disconnect()
-            except (RuntimeError, TypeError, AttributeError):
-                pass
-            try:
-                if catalog_worker is not None:
-                    catalog_worker.stop()
-            except (RuntimeError, TypeError, AttributeError):
-                pass
-            catalog_thread.quit()
-            # A blocking HTTP request cannot be interrupted from here. Stop checking
-            # means the worker will not write after it returns; detach it so closing
-            # the dialog does not wait for the network timeout.
-            try:
-                catalog_thread.setParent(None)
-            except (RuntimeError, TypeError, AttributeError):
-                pass
-            import worker_host
-            worker_host.detach_running_thread(catalog_thread, catalog_worker)
-            self._catalog_thread = None
-            self._catalog_worker = None
         self.setEnabled(False)
         return True
 
@@ -1704,8 +1562,6 @@ class VlmSettingsDialog(QDialog):
             "selected_connection_id": (
                 (selected_custom_id or "") if custom_mode else v.selected_connection_id),
             "provider_fallback": self.fallback_check.isChecked(),
-            "catalog_auto_update": self.catalog_auto_check.isChecked(),
-            "catalog_url": self.catalog_url_edit.text().strip(),
             "prompt_mode": self.prompt_mode_combo.currentData() or "standard",
             "detail_level": self.detail_combo.currentData(),
             "sentence_mode": self.sentence_combo.currentData(),
@@ -1721,12 +1577,6 @@ class VlmSettingsDialog(QDialog):
         before = {name: getattr(v, name) for name in pending}
         for name, value in pending.items():
             setattr(v, name, value)
-        # REQ-16: 選択中プロファイルの控えを、選択の保存と同時に更新する。起動時・
-        # カタログ採用時だけでなく、選択直後にカタログが消えた場合にも複写できる。
-        previous_snapshot = v.selected_profile_snapshot
-        if vlm_config.update_selected_profile_snapshot(v):
-            pending["selected_profile_snapshot"] = v.selected_profile_snapshot
-            before["selected_profile_snapshot"] = previous_snapshot
         saved = vlm_config.save_settings_transaction(
             self._custom_connections,
             config_path=app_settings.CONFIG_PATH,
@@ -1749,11 +1599,7 @@ class VlmSettingsDialog(QDialog):
         REQ-5.3 / R4-3: 子ダイアログが keyring へ書いた分は、ここで元へ戻す。
         """
         self._restore_touched_secrets()
-        immediate = {"cloudflare_account_id", "anthropic_workspace_id",
-                     # 手動確認で取得・採用した結果（キャッシュ・検証子・最終確認）は
-                     # ダイアログを閉じても保持する（REQ-7）。
-                     "catalog_last_success", "catalog_etag", "catalog_last_modified",
-                     "catalog_etag_version", "catalog_last_check"}
+        immediate = {"cloudflare_account_id", "anthropic_workspace_id"}
         ordered_profiles = vlm_config.all_profiles()
         valid_profile_ids = {p.profile_id for p in ordered_profiles}
         fallback_profile_id = self._vlm_before_dialog.model_profile_id

@@ -58,7 +58,6 @@ from PySide6.QtWidgets import (
 import app_settings  # Added import
 import constants
 import tag_utils
-import vlm_catalog_update
 import vlm_config
 from app_settings import load_config, load_settings, save_config  # Updated import
 from custom_dialogs import ClickableLabel, ImageViewerDialog
@@ -106,7 +105,6 @@ from workers import (
     TaggerThreadWorker,
     TagLoader,
     UpdateCheckWorker,
-    VlmCatalogUpdateWorker,
 )
 
 # GetUserDefaultUILanguage() の primary language ID → 言語コード。
@@ -287,12 +285,6 @@ class MainWindow(QMainWindow):
             self.settings.language_code = os_lang
             save_config(self.settings)
 
-        # REQ-6〜REQ-12: 同梱カタログと採用済みキャッシュを読み、カタログ外複写の
-        # 失効・作成と選択中プロファイルの控え更新を行う（起動時）。取得は initial_load
-        # でバックグラウンドに回すので、ここではブロックしない。
-        if vlm_catalog_update.load_startup_catalog(self.settings.vlm):
-            save_config(self.settings)
-
         # 保存済みの「ライブ一覧で確認したVLMモデルID」をプロセス内カタログへ戻す。
         # is_vlm_model_id() の判定が再起動を跨いで一致し、明示的に選んだ経路が
         # 黙って別経路へ差し替わらないようにする（260922 レビュー指摘）。
@@ -319,8 +311,6 @@ class MainWindow(QMainWindow):
         self._gpu_dl_progress: QProgressDialog | None = None
         self._update_check_thread: QThread | None = None
         self._update_check_worker: UpdateCheckWorker | None = None
-        self._catalog_thread: QThread | None = None
-        self._catalog_worker: VlmCatalogUpdateWorker | None = None
         self._bulk_tag_thread: QThread | None = None
         self._bulk_tag_worker: BulkTagWorker | None = None
         self.tag_thread: QThread | None = None
@@ -465,9 +455,6 @@ class MainWindow(QMainWindow):
         # finished slot, which additionally waits out any modal still open (e.g. the
         # GPU download progress) - see _show_update_prompt.
         self._maybe_prompt_update_check()
-        # REQ-7: TTL 超過（またはキャッシュ無し）なら起動時にバックグラウンド取得。
-        # 起動はブロックせず、取得できるまでは手元キャッシュ（無ければ同梱分）で動く。
-        self._maybe_fetch_vlm_catalog()
 
     def _load_shared_tag_translation_map(self) -> dict[str, list[str]]:
         """Load PixAI's shared translations; tags without a match stay in English.
@@ -1199,44 +1186,6 @@ class MainWindow(QMainWindow):
             self.caption_text_edit.blockSignals(False)
             self._caption_loaded_text = caption
 
-    # --- VLM モデルカタログの起動時更新（REQ-7/REQ-10） -------------------------
-    def _maybe_fetch_vlm_catalog(self) -> None:
-        if getattr(self, "_catalog_thread", None) is not None:
-            return
-        if not vlm_catalog_update.auto_fetch_allowed():
-            return
-        if not vlm_catalog_update.should_fetch(self.settings.vlm):
-            return
-        self._catalog_thread = QThread()
-        self._catalog_worker = VlmCatalogUpdateWorker(
-            self.settings.vlm, selection_id=self.settings.vlm.model_profile_id)
-        self._catalog_worker.moveToThread(self._catalog_thread)
-        self._catalog_thread.started.connect(self._catalog_worker.run)
-        self._catalog_worker.finished.connect(self._on_vlm_catalog_finished)
-        self._catalog_worker.finished.connect(self._catalog_thread.quit)
-        self._catalog_thread.finished.connect(self._on_vlm_catalog_cleanup)
-        self._catalog_thread.start()
-
-    @Slot(object)
-    def _on_vlm_catalog_finished(self, result) -> None:
-        """取得結果は設定画面のカタログ情報欄にだけ出す（ポップアップは出さない）。"""
-        if self._is_shutting_down:
-            return
-        self.settings.vlm.catalog_last_check = result.as_check_record()
-        # 採用時の複写失効・作成・控え更新は worker 側で済んでいる。設定へ保存する。
-        self.save_current_config()
-        write_debug_log(
-            f"vlm catalog: startup check -> {result.status} "
-            f"{result.catalog_version or ''}".rstrip())
-
-    def _on_vlm_catalog_cleanup(self) -> None:
-        if self._catalog_worker is not None:
-            self._catalog_worker.deleteLater()
-            self._catalog_worker = None
-        if self._catalog_thread is not None:
-            self._catalog_thread.deleteLater()
-            self._catalog_thread = None
-
     @Slot(int)
     def _on_task_combo_changed(self, index: int):
         """Persists the selected Florence-2 caption detail level (spec.md 8.2節)."""
@@ -1425,7 +1374,6 @@ class MainWindow(QMainWindow):
             (self._download_thread, self._downloader_worker),
             (self._gpu_dl_thread, self._gpu_dl_worker),
             (self._update_check_thread, self._update_check_worker),
-            (self._catalog_thread, self._catalog_worker),
             (self._tagger_thread, self._tagger_worker),
             (self._bulk_tag_thread, self._bulk_tag_worker),
             (self.tag_thread, self.tag_worker)

@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable
@@ -54,14 +55,12 @@ def _size_tokens_agree(ref: set[str], cand: set[str]) -> bool:
 
 
 # --- モデルカタログ（JSON, schema version 2） ---------------------------------------
-# 出荷プロファイルはデータ（同梱 JSON）として持つ。カタログは「同梱 → 採用済み
-# リモートキャッシュ」の2層で、利用者プロファイル層は vlm_config が重ねる。
+# 出荷プロファイルは同梱 JSON の補助メタデータとして持つ。利用者プロファイル層は
+# vlm_config が重ね、選択可否は各プロバイダーのライブ一覧で決まる。
 # カタログの形式・検証はこのモジュールに閉じる（vlm_config から import される側
 # なので、ここから vlm_config を import すると循環する）。
 CATALOG_SCHEMA_VERSION = 2
 CATALOG_STATUSES = ("active", "deprecated", "archived")
-# REQ-16: カタログから消えた選択中プロファイルを利用者側へ複写した印。
-CATALOG_COPY_ORIGIN = "catalog-copy"
 BUNDLED_CATALOG_RELPATH = Path("catalog") / "vlm_model_catalog.json"
 
 # カタログの版はドット区切りの数値タプルで比較する（update_checker と同方式）。
@@ -123,8 +122,6 @@ class VlmModelProfile:
     status: str = "active"
     # deprecated のときの後継 ID（表示のみ。REQ-17）。
     successor_profile_id: str = ""
-    # 利用者プロファイルの由来印（REQ-16）。カタログ外複写は CATALOG_COPY_ORIGIN。
-    origin: str = ""
 
     def binding_for(self, provider_id: str) -> ModelBinding | None:
         return self.bindings.get(provider_id)
@@ -306,7 +303,101 @@ def bundled_catalog_path() -> Path:
 
 
 _BUNDLED_CATALOG: VlmCatalog | None = None
-_REMOTE_CATALOG: VlmCatalog | None = None
+
+
+@dataclass(frozen=True)
+class LiveModel:
+    """A model currently listed by a provider's live model-list API."""
+    model_id: str
+    display_name: str = ""
+
+
+_LIVE_MODELS: dict[str, tuple[LiveModel, ...]] = {}
+_LIVE_PROVIDERS_LOADED: set[str] = set()
+
+
+def set_live_models(provider_id: str, models) -> None:
+    """Cache one provider's filtered live VLM list for this process.
+
+    Passing an empty list still marks the provider as loaded: the catalog must not
+    reintroduce a model whose provider explicitly returned no matching entries.
+    """
+    provider = (provider_id or "").strip().lower()
+    if not provider:
+        return
+    normalized: list[LiveModel] = []
+    seen: set[str] = set()
+    for item in models:
+        model_id = str(getattr(item, "model_id", item) or "").strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        display_name = str(getattr(item, "display_name", "") or "").strip()
+        normalized.append(LiveModel(model_id=model_id, display_name=display_name))
+    _LIVE_MODELS[provider] = tuple(normalized)
+    _LIVE_PROVIDERS_LOADED.add(provider)
+
+
+def clear_live_models() -> None:
+    _LIVE_MODELS.clear()
+    _LIVE_PROVIDERS_LOADED.clear()
+
+
+def live_models(provider_id: str) -> tuple[LiveModel, ...]:
+    return _LIVE_MODELS.get((provider_id or "").strip().lower(), ())
+
+
+def live_models_loaded(provider_id: str) -> bool:
+    return (provider_id or "").strip().lower() in _LIVE_PROVIDERS_LOADED
+
+
+def any_live_models_loaded() -> bool:
+    return bool(_LIVE_PROVIDERS_LOADED)
+
+
+def live_loaded_providers() -> tuple[str, ...]:
+    return tuple(sorted(_LIVE_PROVIDERS_LOADED))
+
+
+def is_live_model(provider_id: str, model_id: str) -> bool:
+    """True when a provider's live list is loaded and contains this exact id.
+
+    A provider whose list has not been fetched is treated as unknown (True), so the
+    bundled catalog can bootstrap the first run.
+    """
+    provider = (provider_id or "").strip().lower()
+    if provider not in _LIVE_PROVIDERS_LOADED:
+        # Before any live data exists the bundled catalog bootstraps the picker.
+        # Once at least one provider list is loaded, an unfetched provider has no
+        # evidence and cannot supply a model.
+        return not _LIVE_PROVIDERS_LOADED
+    low = str(model_id or "").strip().lower()
+    return any(item.model_id.strip().lower() == low for item in _LIVE_MODELS.get(provider, ()))
+
+
+def live_model_display_name(provider_id: str, model_id: str) -> str:
+    for item in live_models(provider_id):
+        if item.model_id.strip().lower() == str(model_id or "").strip().lower():
+            if item.display_name:
+                return item.display_name
+            break
+    # Mechanical fallback: drop a provider/model prefix and turn separators into
+    # spaces, preserving the model's own casing as much as possible.
+    raw = str(model_id or "").strip()
+    raw = raw.split(":", 1)[0]
+    if "/" in raw:
+        raw = raw.rsplit("/", 1)[1]
+    return re.sub(r"[_\-.]+", " ", raw).strip() or raw
+
+
+def profile_live_state(profile: VlmModelProfile) -> bool | None:
+    """True=live, False=known absent, None=no live provider covers this profile."""
+    if not _LIVE_PROVIDERS_LOADED:
+        return None
+    for provider_id, binding in profile.bindings.items():
+        if is_live_model(provider_id, binding.model_id):
+            return True
+    return False
 
 
 def bundled_catalog() -> VlmCatalog:
@@ -330,39 +421,9 @@ def reset_bundled_catalog_cache() -> None:
     _BUNDLED_CATALOG = None
 
 
-def set_remote_catalog_layer(catalog: VlmCatalog | None) -> None:
-    """採用済みリモートキャッシュを出荷カタログ層へ載せる（起動時・採用時）。"""
-    global _REMOTE_CATALOG
-    _REMOTE_CATALOG = catalog
-
-
-def remote_catalog_layer() -> VlmCatalog | None:
-    return _REMOTE_CATALOG
-
-
 def shipped_profiles() -> list[VlmModelProfile]:
-    """出荷カタログ層（同梱＋採用済みリモート）。利用者層は含めない。
-
-    REQ-5: `_ALL_PROFILES` を直接走査していた関数の参照先はここ。並び順は
-    初出位置を維持し、上位層（リモート）は内容だけを置き換える。
-    """
-    merged: dict[str, VlmModelProfile] = {}
-    for profile in bundled_catalog().profiles:
-        merged[profile.profile_id] = profile
-    remote = _REMOTE_CATALOG
-    if remote is not None:
-        for profile in remote.profiles:
-            merged[profile.profile_id] = profile
-    return list(merged.values())
-
-
-def shipped_catalog_versions() -> list[str]:
-    """手元にある検証済みカタログの版（採用判定の基準）。"""
-    versions = [bundled_catalog().catalog_version]
-    remote = _REMOTE_CATALOG
-    if remote is not None:
-        versions.append(remote.catalog_version)
-    return versions
+    """Bundled catalog profiles. User profiles are layered by vlm_config."""
+    return list(bundled_catalog().profiles)
 
 
 class VlmModelRegistry:
@@ -862,7 +923,7 @@ def _known_vision_model_ids(provider_id: str) -> set[str]:
     """内蔵プロファイルとプロバイダー公式掲載IDから既知のVLM IDを集める。"""
     provider = (provider_id or "").strip().lower()
     ids = set(_KNOWN_VISION_MODEL_IDS.get(provider, ()))
-    # REQ-5: 走査対象は出荷カタログ層（同梱＋採用済みリモート）。利用者層は含めない。
+    # 走査対象は同梱カタログ層。利用者層は含めない。
     for profile in shipped_profiles():
         binding = profile.binding_for(provider)
         if binding is None:
@@ -911,6 +972,10 @@ def is_vlm_model_id(profile: VlmModelProfile | None, provider_id: str,
     """
     if not (model_id or "").strip() or is_known_non_vision_model(provider_id, model_id):
         return False
+    if live_models_loaded(provider_id):
+        # The provider's live list is authoritative once loaded. The dialog only
+        # caches entries that passed filter_vlm_catalog().
+        return is_live_model(provider_id, model_id)
     known_profile = _known_profile_for_model(provider_id, model_id)
     if profile is not None and profile.binding_for(provider_id) is not None:
         low = model_id.strip().lower()
@@ -1007,5 +1072,5 @@ def new_vlm_model_ids(provider_id: str, candidate_ids: list[str]) -> list[str]:
 
 
 def default_registry() -> VlmModelRegistry:
-    """出荷カタログ層（同梱＋採用済みリモート）のレジストリ。利用者層は含めない。"""
+    """同梱カタログ層のレジストリ。利用者層は含めない。"""
     return VlmModelRegistry(shipped_profiles())

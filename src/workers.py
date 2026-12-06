@@ -824,63 +824,6 @@ class UpdateCheckWorker(QObject):
         self.check_finished.emit(info)
 
 
-class VlmCatalogUpdateWorker(QObject):
-    """VLM モデルカタログの取得・検証・採用を GUI スレッドから外す薄いワーカー。
-
-    起動時の自動更新と設定画面の手動確認の両方で使う。失敗・不採用は例外を出さず
-    `finished(CatalogUpdateResult)` で1回だけ返す（REQ-10）。
-    """
-
-    finished = Signal(object)   # vlm_catalog_update.CatalogUpdateResult
-
-    def __init__(self, vlm_settings, url: str = "", selection_id: str | None = None):
-        super().__init__()
-        self._vlm = vlm_settings
-        # 設定画面の「今すぐ確認」は保存前の URL 欄の値を渡せる（永続化しない）。
-        self._url = url
-        # ダイアログ内の一時選択ではなく、保存済みの選択で整合処理を行う。
-        self._selection_id = selection_id
-        self._stop_event = threading.Event()
-        self._http_session = None
-
-    def stop(self):
-        self._stop_event.set()
-        # Best effort: closing the session can break a blocked socket read so the
-        # worker returns promptly instead of waiting for the full read timeout.
-        # It is not a guaranteed interrupt: fetch_and_adopt skips adoption/writes
-        # once the stop flag is seen, and callers detach the thread after stop.
-        session = self._http_session
-        if session is not None:
-            try:
-                session.close()
-            except Exception:  # noqa: BLE001 - stop must never raise
-                pass
-
-    def is_stopped(self) -> bool:
-        return self._stop_event.is_set()
-
-    @Slot()
-    def run(self):
-        import vlm_catalog_update
-        self._http_session = requests.Session()
-        try:
-            result = vlm_catalog_update.fetch_and_adopt(
-                self._vlm, url=self._url, should_stop=self.is_stopped,
-                selection_id=self._selection_id,
-                http_session=self._http_session)
-        except Exception as exc:  # noqa: BLE001 - last-resort guard
-            write_debug_log(f"VlmCatalogUpdateWorker: unexpected {exc!r}")
-            result = vlm_catalog_update.CatalogUpdateResult(
-                vlm_catalog_update.STATUS_NETWORK_ERROR, repr(exc))
-        finally:
-            try:
-                self._http_session.close()
-            except Exception:  # noqa: BLE001 - shutdown cleanup
-                pass
-            self._http_session = None
-        self.finished.emit(result)
-
-
 class TaggerThreadWorker(QObject):
     """Tagging Worker"""
     log_message = Signal(str, str)

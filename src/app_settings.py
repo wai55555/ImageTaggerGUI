@@ -273,24 +273,6 @@ class Vlm:
     # にしか残らないため、これが無いと再起動後に同じIDが非VLM扱いへ戻り、利用者が
     # 明示的に選んだ経路が黙って別の経路へ差し替わる（260922 レビュー指摘）。
     vlm_capable_overrides: str = ""
-    # --- モデルカタログの鮮度管理（REQ-6〜REQ-12） ---
-    # 自動更新（起動時、TTL 24 時間）。オフでも手動確認は取得経路として残る。
-    catalog_auto_update: bool = True
-    # 空なら vlm_catalog_update.DEFAULT_CATALOG_URL を使う（フォーク／ミラー用）。
-    catalog_url: str = ""
-    # 最終取得成功時刻（ISO 8601, UTC）。条件付きリクエストの検証子と合わせて
-    # カタログファイルではなく設定側に記録する（REQ-7）。
-    catalog_last_success: str = ""
-    catalog_etag: str = ""
-    catalog_last_modified: str = ""
-    # 検証子（ETag / Last-Modified）が対応する採用中カタログの版。別の世代を
-    # 採用したときに古い検証子を送って 304 で固定化されるのを防ぐ。
-    catalog_etag_version: str = ""
-    # 設定画面の「カタログ情報」欄に出す最終確認結果（成功・不採用理由など）。
-    catalog_last_check: str = ""
-    # REQ-16: 「明示的に選択中のプロファイル」の控え（JSON）。起動時とカタログ採用時に
-    # 合成後から保存し、カタログから消えたときに複写する元にする。
-    selected_profile_snapshot: str = ""
     # 内蔵経路のモデル ID 上書き。`<profile_id>:<provider_id>=<model_id>` をカンマ区切り。
     # 出荷時の推定 ID が実サービスと違うとき、接続診断で確認しつつここで直せる。
     model_id_overrides: str = ""
@@ -385,10 +367,6 @@ def get_default_config() -> configparser.ConfigParser:
             'image_max_long_edge': '1536',
             'vlm_capable_overrides': '', 'model_id_overrides': '',
             'provider_fallback': 'False',
-            'catalog_auto_update': 'True', 'catalog_url': '',
-            'catalog_last_success': '', 'catalog_etag': '', 'catalog_last_modified': '',
-            'catalog_etag_version': '',
-            'catalog_last_check': '', 'selected_profile_snapshot': '',
             # REQ-D5: 未設定の temperature / top_p は空文字（None と等価）
             'custom_system_prompt': '', 'temperature': '', 'top_p': '',
             'image_format': 'auto', 'image_jpeg_quality': '90',
@@ -706,15 +684,6 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
         provider_fallback=gb('provider_fallback', d.provider_fallback),
         vlm_capable_overrides=g('vlm_capable_overrides', d.vlm_capable_overrides),
         model_id_overrides=g('model_id_overrides', d.model_id_overrides),
-        catalog_auto_update=gb('catalog_auto_update', d.catalog_auto_update),
-        catalog_url=g('catalog_url', d.catalog_url).strip(),
-        catalog_last_success=g('catalog_last_success', d.catalog_last_success).strip(),
-        catalog_etag=g('catalog_etag', d.catalog_etag).strip(),
-        catalog_last_modified=g('catalog_last_modified', d.catalog_last_modified).strip(),
-        catalog_etag_version=g('catalog_etag_version', d.catalog_etag_version).strip(),
-        catalog_last_check=g('catalog_last_check', d.catalog_last_check),
-        selected_profile_snapshot=g('selected_profile_snapshot',
-                                     d.selected_profile_snapshot),
         # REQ-D5: 生成プロファイルの詳細設定（手書き値が消費側へ流れるようにする）。
         custom_system_prompt=g('custom_system_prompt', d.custom_system_prompt),
         temperature=_get_optional_float(config, 'Vlm', 'temperature', d.temperature),
