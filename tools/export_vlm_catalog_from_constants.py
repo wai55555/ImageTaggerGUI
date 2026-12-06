@@ -5,8 +5,8 @@ spec (REQ-5). It must be run *before* `vlm_models._ALL_PROFILES` is removed:
 
     python tools/export_vlm_catalog_from_constants.py
 
-After the constants are gone the script exits with a clear message; the ongoing
-catalog tooling lives in `tools/build_vlm_catalog.py` instead.
+After the constants are gone the script exits with a clear message; the catalog is
+then maintained only as bundled metadata.
 
 `vlm_capable` is written as `true` for every shipped binding, because the
 pre-migration code treats "listed as a shipped binding" itself as evidence that
@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     if not profiles:
         print(
             "vlm_models._ALL_PROFILES is gone; this one-time exporter has already "
-            "been applied. Use tools/build_vlm_catalog.py to maintain the catalog.",
+            "been applied. The bundled catalog is now maintained as metadata.",
             file=sys.stderr,
         )
         return 1
