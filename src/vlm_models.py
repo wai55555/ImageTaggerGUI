@@ -1,15 +1,22 @@
-"""VLM モデルプロファイルと同一性判定（260901_VLM_spec.md 3章 / design.md 4.1・5.1節）。
+"""VLM モデルプロファイル（モデルカタログ）とモデル ID の能力判定。
 
-内蔵サービス間のフォールバックは「サービス」ではなく「同一モデルプロファイル」を単位に
-する。サービスごとの呼び名の違いは対応表（bindings）で吸収し、`vlm_protocols.py` などの
-通信コードには分散させない。量子化方式・ベースモデル・リビジョンが違うものは同一モデルと
-みなさない（別モデルへの自動切り替えは一切行わない）。
+モデルとプロバイダー別 ID の対応は同梱 JSON カタログ
+（`catalog/vlm_model_catalog.json`）を正とする。プロファイルの追加はデータ追加で
+あり、コード変更ではない。サービスごとの呼び名の違いは bindings で吸収し、
+`vlm_protocols.py` などの通信コードには分散させない。
+
+同一性判定（VERIFIED 昇格・厳格／通常フォールバック）は廃止した。プロバイダーの
+切替は「binding 順に試す」だけの単純な切替で、既定オフ（利用者が設定で有効化）。
 """
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from enum import Enum
+from pathlib import Path
+
+from constants import BASE_DIR, RESOURCE_DIR
 
 _TOKEN_SPLIT = re.compile(r"[/:@_.\-\s]+")
 # 日付様トークン（8桁の数字のみ）。canonical ID の日付（例: claude-opus-4-5-20251101）は
@@ -45,39 +52,36 @@ def _size_tokens_agree(ref: set[str], cand: set[str]) -> bool:
     return _numeric_tokens(ref) == _numeric_tokens(cand)
 
 
-class ModelIdentityStatus(str, Enum):
-    """内蔵サービスが提供するモデルが、プロファイルの正規モデルと同一と言えるか。
+# --- モデルカタログ（JSON, schema version 2） ---------------------------------------
+# 出荷プロファイルはデータ（同梱 JSON）として持つ。カタログは「同梱 → 採用済み
+# リモートキャッシュ」の2層で、利用者プロファイル層は vlm_config が重ねる。
+# カタログの形式・検証はこのモジュールに閉じる（vlm_config から import される側
+# なので、ここから vlm_config を import すると循環する）。
+CATALOG_SCHEMA_VERSION = 2
+CATALOG_STATUSES = ("active", "deprecated", "archived")
+# REQ-16: カタログから消えた選択中プロファイルを利用者側へ複写した印。
+CATALOG_COPY_ORIGIN = "catalog-copy"
+BUNDLED_CATALOG_RELPATH = Path("catalog") / "vlm_model_catalog.json"
 
-    - VERIFIED: 厳格フォールバックで使用可能
-    - DECLARED: 同一と宣言されているが、厳格フォールバックでは使わない（警告対象）
-    - UNKNOWN : 判定不能。厳格フォールバックから除外
-    """
-    VERIFIED = "verified"
-    DECLARED = "declared"
-    UNKNOWN = "unknown"
+# カタログの版はドット区切りの数値タプルで比較する（update_checker と同方式）。
+# 文字列比較では "2026.9.1" > "2026.12.1" になるため使わない。
+from update_checker import parse_version as _parse_version  # noqa: E402
 
 
-def parse_identity_status(raw: object) -> ModelIdentityStatus:
-    """手書き JSON からの値を検証する。不明・型違いは UNKNOWN（安全側）へ。"""
+def parse_catalog_version(raw: object) -> tuple[int, ...] | None:
+    """カタログの版文字列を数値タプルへ。数値タプルにできない版は None。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return _parse_version(raw.strip())
+
+
+def _catalog_log(message: str) -> None:
+    """カタログ検証の記録。utils を import すると起動経路が重くなるので遅延 import。"""
     try:
-        return ModelIdentityStatus(str(raw).strip().lower())
-    except (ValueError, AttributeError):
-        return ModelIdentityStatus.UNKNOWN
-
-
-@dataclass(frozen=True)
-class ProviderConstraint:
-    """OpenRouter のように内部プロバイダーが変わりうるサービスの固定条件。
-
-    承認済みプロバイダーへ固定でき、かつ自動プロバイダーフォールバックを無効化できた
-    場合だけ VERIFIED を名乗れる（spec.md 3.2節）。
-    """
-    allowed_providers: tuple[str, ...] = ()
-    allow_fallbacks: bool = True
-
-    @property
-    def is_pinned(self) -> bool:
-        return bool(self.allowed_providers) and not self.allow_fallbacks
+        from utils import write_debug_log
+        write_debug_log(message)
+    except Exception:  # noqa: BLE001 - logging must never break catalog loading
+        pass
 
 
 @dataclass(frozen=True)
@@ -85,22 +89,9 @@ class ModelBinding:
     """1つの内蔵プロバイダーにおける、このモデルプロファイルの実体。"""
     provider_id: str
     model_id: str
-    identity_status: ModelIdentityStatus = ModelIdentityStatus.UNKNOWN
-    provider_constraint: ProviderConstraint | None = None
-    # User profiles persist this only after the model list/static catalog has
-    # confirmed image input + text output. It survives process-local discovery.
+    # 画像入力＋テキスト出力が確認済みか。JSON の literal true のみ真。
+    # 真でない binding は生成経路の候補から除外する（REQ-23）。
     vlm_capable: bool = False
-    def effective_identity_status(self) -> ModelIdentityStatus:
-        """provider_constraint を固定できていない場合、VERIFIED を格下げする。"""
-        status = self.identity_status
-        if status is ModelIdentityStatus.VERIFIED and self.provider_constraint is not None:
-            if not self.provider_constraint.is_pinned:
-                return ModelIdentityStatus.DECLARED
-        return status
-
-    def is_strict_fallback_eligible(self) -> bool:
-        """通常（厳格）フォールバックの候補になれるか。VERIFIED のみ True。"""
-        return self.effective_identity_status() is ModelIdentityStatus.VERIFIED
 
 
 @dataclass(frozen=True)
@@ -112,23 +103,250 @@ class VlmModelProfile:
     family: str = ""
     base_model: str = ""
     revision: str = ""
-    # unquantized_required / int8 / awq / gguf-q4 など。空・不明は厳格判定から除外する材料。
+    # 参考情報。いかなる判定にも使わない。
     quantization: str = "unknown"
     bindings: dict[str, ModelBinding] = field(default_factory=dict)
     # 別名（サービスの生モデルID等）から profile_id を引くための逆引き補助。
     aliases: tuple[str, ...] = ()
+    # active / deprecated / archived（REQ-15）。利用者層では常に active。
+    status: str = "active"
+    # deprecated のときの後継 ID（表示のみ。REQ-17）。
+    successor_profile_id: str = ""
+    # 利用者プロファイルの由来印（REQ-16）。カタログ外複写は CATALOG_COPY_ORIGIN。
+    origin: str = ""
 
     def binding_for(self, provider_id: str) -> ModelBinding | None:
         return self.bindings.get(provider_id)
 
-    def strict_fallback_providers(self) -> list[str]:
-        """厳格フォールバックの対象になる provider_id を、bindings 挿入順で返す。"""
-        return [pid for pid, b in self.bindings.items() if b.is_strict_fallback_eligible()]
+    def capable_bindings(self) -> dict[str, ModelBinding]:
+        """`vlm_capable` が真の binding だけを記載順で返す。"""
+        return {pid: b for pid, b in self.bindings.items() if b.vlm_capable}
 
-    def quantization_is_strict(self) -> bool:
-        """量子化方式が厳格判定に足るか（不明・空は不可。spec.md 3章 / plan 3.1節）。"""
-        q = self.quantization.strip().lower()
-        return bool(q) and q != "unknown"
+    def has_capable_binding(self) -> bool:
+        return any(b.vlm_capable for b in self.bindings.values())
+
+
+@dataclass(frozen=True)
+class VlmCatalog:
+    """検証済みカタログ1ファイル分。"""
+    catalog_version: str
+    profiles: tuple[VlmModelProfile, ...] = ()
+    updated_at: str = ""
+    min_app_version: str = ""
+    source: str = ""
+
+    def get(self, profile_id: str) -> VlmModelProfile | None:
+        return next((p for p in self.profiles if p.profile_id == profile_id), None)
+
+    @property
+    def version_tuple(self) -> tuple[int, ...] | None:
+        return parse_catalog_version(self.catalog_version)
+
+
+def _catalog_str(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _catalog_aliases(raw: object) -> tuple[str, ...]:
+    """aliases を文字列の並びへ正規化する（型違いは既定値＝空）。"""
+    if isinstance(raw, str):
+        return (raw.strip(),) if raw.strip() else ()
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(a) for a in raw if str(a).strip())
+
+
+def _catalog_profile_from_mapping(raw: object) -> VlmModelProfile | None:
+    """1エントリを読む。不正なら None（個別破棄。REQ-1／REQ-2）。"""
+    if not isinstance(raw, dict):
+        _catalog_log("vlm catalog: drop a profile entry that is not an object")
+        return None
+    profile_id = _catalog_str(raw.get("profile_id")).strip()
+    if not profile_id:
+        _catalog_log("vlm catalog: drop a profile with an empty profile_id")
+        return None
+    raw_bindings = raw.get("bindings")
+    if not isinstance(raw_bindings, dict):
+        _catalog_log(f"vlm catalog: drop {profile_id}: bindings is not an object")
+        return None
+    bindings: dict[str, ModelBinding] = {}
+    for provider_key, item in raw_bindings.items():
+        provider_id = str(provider_key).strip()
+        if not provider_id or not isinstance(item, dict):
+            continue
+        model_id = _catalog_str(item.get("model_id")).strip()
+        if not model_id:
+            # 空 model_id の binding は個別に破棄する（REQ-2）。
+            continue
+        bindings[provider_id] = ModelBinding(
+            provider_id=provider_id,
+            model_id=model_id,
+            # literal true のみ真。欠落・false・"true" は未確認として扱う。
+            vlm_capable=item.get("vlm_capable") is True,
+        )
+    if not bindings:
+        _catalog_log(f"vlm catalog: drop {profile_id}: no usable binding")
+        return None
+    canonical = _catalog_str(raw.get("canonical_model_id")).strip() or profile_id
+    status = _catalog_str(raw.get("status")).strip().lower()
+    if status not in CATALOG_STATUSES:
+        status = "active"
+    return VlmModelProfile(
+        profile_id=profile_id,
+        display_name=_catalog_str(raw.get("display_name")).strip() or profile_id,
+        canonical_model_id=canonical,
+        family=_catalog_str(raw.get("family")),
+        base_model=_catalog_str(raw.get("base_model")).strip() or canonical,
+        revision=_catalog_str(raw.get("revision")),
+        quantization=_catalog_str(raw.get("quantization")) or "unknown",
+        bindings=bindings,
+        aliases=_catalog_aliases(raw.get("aliases")),
+        status=status,
+        successor_profile_id=_catalog_str(raw.get("successor_profile_id")).strip(),
+    )
+
+
+def catalog_from_mapping(raw: object, *, source: str = "",
+                         app_version: str = "") -> tuple[VlmCatalog | None, str]:
+    """生 JSON を検証して VlmCatalog へ。不採用なら (None, 理由)。
+
+    version 超過・min_app_version 不達・版文字列が読めない場合は全体を不採用に
+    する（REQ-4）。個別エントリの不正だけは、そのエントリを捨てて続行する。
+    """
+    if not isinstance(raw, dict):
+        return None, "top-level JSON is not an object"
+    version = raw.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        return None, "version is missing or not an integer"
+    if version > CATALOG_SCHEMA_VERSION:
+        return None, f"schema version {version} is newer than {CATALOG_SCHEMA_VERSION}"
+    if version < 1:
+        return None, f"schema version {version} is not supported"
+    catalog_version = _catalog_str(raw.get("catalog_version")).strip()
+    if parse_catalog_version(catalog_version) is None:
+        return None, f"catalog_version {catalog_version!r} is not a numeric version"
+    min_app_version = _catalog_str(raw.get("min_app_version")).strip()
+    if min_app_version:
+        required = parse_catalog_version(min_app_version)
+        if required is None:
+            return None, f"min_app_version {min_app_version!r} is not a numeric version"
+        current = parse_catalog_version(app_version)
+        if current is not None and required > current:
+            return None, (f"min_app_version {min_app_version} is newer than "
+                          f"the app {app_version}")
+    raw_profiles = raw.get("profiles")
+    if not isinstance(raw_profiles, list):
+        return None, "profiles is not a list"
+    by_id: dict[str, VlmModelProfile] = {}
+    for entry in raw_profiles:
+        profile = _catalog_profile_from_mapping(entry)
+        if profile is None:
+            continue
+        if profile.profile_id in by_id:
+            # REQ-3: 同一ファイル内の重複は後勝ち（辞書の挙動に合わせる）。
+            _catalog_log(f"vlm catalog: duplicate profile_id {profile.profile_id!r}; "
+                         "the later entry wins")
+        by_id[profile.profile_id] = profile
+    return VlmCatalog(
+        catalog_version=catalog_version,
+        profiles=tuple(by_id.values()),
+        updated_at=_catalog_str(raw.get("updated_at")),
+        min_app_version=min_app_version,
+        source=source,
+    ), ""
+
+
+def catalog_is_newer(catalog: VlmCatalog,
+                     local_versions: Iterable[str]) -> bool:
+    """採用判定（REQ-4／REQ-29）。手元の最大版より厳密に新しいときだけ True。"""
+    candidate = catalog.version_tuple
+    if candidate is None:
+        return False
+    local: list[tuple[int, ...]] = []
+    for raw in local_versions:
+        parsed = parse_catalog_version(raw)
+        if parsed is not None:
+            local.append(parsed)
+    return all(candidate > version for version in local)
+
+
+def read_catalog_file(path: Path, *, source: str = "",
+                      app_version: str = "") -> tuple[VlmCatalog | None, str]:
+    """JSON ファイルを読み、検証する。読めない／壊れている場合も例外を出さない。"""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    return catalog_from_mapping(raw, source=source or str(path),
+                                app_version=app_version)
+
+
+def bundled_catalog_path() -> Path:
+    """同梱カタログの場所（凍結ビルドでは _internal/catalog/）。"""
+    resource = RESOURCE_DIR / BUNDLED_CATALOG_RELPATH
+    if resource.is_file():
+        return resource
+    return BASE_DIR / BUNDLED_CATALOG_RELPATH
+
+
+_BUNDLED_CATALOG: VlmCatalog | None = None
+_REMOTE_CATALOG: VlmCatalog | None = None
+
+
+def bundled_catalog() -> VlmCatalog:
+    """アプリ同梱カタログ（プロセス内で1度だけ読む）。"""
+    global _BUNDLED_CATALOG
+    if _BUNDLED_CATALOG is None:
+        from constants import APP_VERSION
+        path = bundled_catalog_path()
+        catalog, reason = read_catalog_file(path, source="bundled",
+                                            app_version=APP_VERSION)
+        if catalog is None:
+            _catalog_log(f"vlm catalog: bundled catalog is unusable ({reason}): {path}")
+            catalog = VlmCatalog(catalog_version="0.0.0", source="bundled")
+        _BUNDLED_CATALOG = catalog
+    return _BUNDLED_CATALOG
+
+
+def reset_bundled_catalog_cache() -> None:
+    """同梱カタログを読み直す（テスト・検証用）。"""
+    global _BUNDLED_CATALOG
+    _BUNDLED_CATALOG = None
+
+
+def set_remote_catalog_layer(catalog: VlmCatalog | None) -> None:
+    """採用済みリモートキャッシュを出荷カタログ層へ載せる（起動時・採用時）。"""
+    global _REMOTE_CATALOG
+    _REMOTE_CATALOG = catalog
+
+
+def remote_catalog_layer() -> VlmCatalog | None:
+    return _REMOTE_CATALOG
+
+
+def shipped_profiles() -> list[VlmModelProfile]:
+    """出荷カタログ層（同梱＋採用済みリモート）。利用者層は含めない。
+
+    REQ-5: `_ALL_PROFILES` を直接走査していた関数の参照先はここ。並び順は
+    初出位置を維持し、上位層（リモート）は内容だけを置き換える。
+    """
+    merged: dict[str, VlmModelProfile] = {}
+    for profile in bundled_catalog().profiles:
+        merged[profile.profile_id] = profile
+    remote = _REMOTE_CATALOG
+    if remote is not None:
+        for profile in remote.profiles:
+            merged[profile.profile_id] = profile
+    return list(merged.values())
+
+
+def shipped_catalog_versions() -> list[str]:
+    """手元にある検証済みカタログの版（採用判定の基準）。"""
+    versions = [bundled_catalog().catalog_version]
+    remote = _REMOTE_CATALOG
+    if remote is not None:
+        versions.append(remote.catalog_version)
+    return versions
 
 
 class VlmModelRegistry:
@@ -164,355 +382,40 @@ class VlmModelRegistry:
         return None
 
 
-# --- 内蔵プロファイル（spec.md 3章 / implement_plan 2.1・2.2・18章） ------------------
-# identity_status は控えめに置く（多くは DECLARED、実在が未確認のものは UNKNOWN）。
-# 各プロバイダーでの正確なモデル ID は「接続診断／1枚テスト」を通すまで確定しない前提。
-# 診断のフル PASS、認証済み429／診断上限による到達確認、または生成成功で
-# `[Vlm] verified_bindings` に載り VERIFIED 扱いになる（vlm_config._apply_verified_promotions）。
-#
-# providers: gemini / openrouter / cloudflare / groq / nvidia /
-#            huggingface / vercel / openai / anthropic
-#            （ovhcloud は実機検証できるまで無効）
-#   - gemini      : Google Generative Language API（gemini_generate_content）
-#   - openrouter  : OpenRouter（openai_chat_completions、`:free` はプロバイダー側のモデルID表記）
-#   - cloudflare  : Cloudflare Workers AI（openai_chat_completions、要 account_id）
-#   - groq        : Groq（openai_chat_completions、無料枠あり）
-#   - nvidia      : NVIDIA NIM / build.nvidia.com（openai_chat_completions、無料クレジット）
-#   - mistral     : 一時停止（Pixtral VLMはキャプション用途として弱いため）
-#   - huggingface : Hugging Face Inference Providers（openai_chat_completions、従量課金）
-#   - vercel      : Vercel AI Gateway（openai_chat_completions、従量課金）
-#   - openai      : OpenAI Responses API（従量課金）
-#   - anthropic   : Anthropic Messages API（従量課金）
-#   - ovhcloud    : OVHcloud AI Endpoints（日本居住者環境で実機検証できるまで無効）
-
-GEMMA_4_26B_A4B_IT = VlmModelProfile(
-    profile_id="gemma-4-26b-a4b-it",
-    display_name="Gemma 4 26B A4B IT",
-    canonical_model_id="gemma-4-26b-a4b-it",
-    family="Gemma 4",
-    base_model="gemma-4-26b-a4b-it",
-    revision="provider_verified",
-    quantization="unquantized_required",
-    aliases=(
-        "google/gemma-4-26b-a4b-it",
-        "google/gemma-4-26b-a4b-it:free",
-        "@cf/google/gemma-4-26b-a4b-it",
-    ),
-    bindings={
-        "gemini": ModelBinding("gemini", "gemma-4-26b-a4b-it",
-                               ModelIdentityStatus.DECLARED),
-        "openrouter": ModelBinding("openrouter", "google/gemma-4-26b-a4b-it:free",
-                                   ModelIdentityStatus.DECLARED,
-                                   ProviderConstraint(allowed_providers=(), allow_fallbacks=True)),
-        "cloudflare": ModelBinding("cloudflare", "@cf/google/gemma-4-26b-a4b-it",
-                                   ModelIdentityStatus.DECLARED),
-        "huggingface": ModelBinding("huggingface", "google/gemma-4-26B-A4B-it",
-                                     ModelIdentityStatus.UNKNOWN),
-        "vercel": ModelBinding("vercel", "google/gemma-4-26b-a4b-it",
-                                ModelIdentityStatus.DECLARED),
-    },
-)
-
-# --- 2.2 Gemma 4 31B IT。各ホスト型経路の実体は DECLARED とし、軽量確認または
-# 生成成功後に `[Vlm] verified_bindings` で VERIFIED へ昇格させる。
-GEMMA_4_31B_IT = VlmModelProfile(
-    profile_id="gemma-4-31b-it",
-    display_name="Gemma 4 31B IT",
-    canonical_model_id="gemma-4-31b-it",
-    family="Gemma 4",
-    base_model="gemma-4-31b-it",
-    quantization="provider_managed",
-    aliases=("google/gemma-4-31b-it", "google/gemma-4-31b-it:free"),
-    bindings={
-        "gemini": ModelBinding("gemini", "gemma-4-31b-it", ModelIdentityStatus.DECLARED),
-        "openrouter": ModelBinding("openrouter", "google/gemma-4-31b-it:free",
-                                   ModelIdentityStatus.DECLARED),
-        # Cloudflare does not currently host @cf/google/gemma-4-31b-it (confirmed
-        # live: absent from a real /ai/models/search listing of 65 models; a real
-        # generation request gets 403 "This account is not allowed to access
-        # @cf/google/gemma-4-31b-it" - worded like a permissions error but it is
-        # actually an unknown-model error, since the account's API key passed a
-        # lightweight auth-only check against the same endpoint). Cloudflare does
-        # host @cf/google/gemma-4-26b-a4b-it, but that is a different-sized model
-        # already correctly bound to GEMMA_4_26B_A4B_IT below, not a substitute
-        # for this one (see looks_same_family()'s "different size -> different
-        # model" rule). No cloudflare binding here until Cloudflare ships this
-        # exact model.
-        "nvidia": ModelBinding("nvidia", "google/gemma-4-31b-it", ModelIdentityStatus.DECLARED),
-        # Groq does not host any Gemma vision model (confirmed live: "model
-        # gemma-4-31b-it does not exist" from Groq's API, and it is absent
-        # from _KNOWN_VISION_MODEL_IDS["groq"] below, which only lists
-        # llama-4-scout and qwen3.x). GEMMA_4_26B_A4B_IT correctly has no groq
-        # binding either - this one was a stale/incorrect copy-paste.
-        "huggingface": ModelBinding("huggingface", "google/gemma-4-31B-it",
-                                     ModelIdentityStatus.DECLARED),
-        "vercel": ModelBinding("vercel", "google/gemma-4-31b-it",
-                                ModelIdentityStatus.DECLARED),
-    },
-)
-
-QWEN3_8_27B = VlmModelProfile(
-    profile_id="qwen3.8-27b",
-    display_name="Qwen3.8 27B",
-    canonical_model_id="qwen3.8-27b",
-    family="Qwen3.8",
-    base_model="qwen3.8-27b",
-    quantization="unknown",
-    aliases=("qwen/qwen3.8-27b", "qwen/qwen3.8-27b-instruct", "qwen3.8-27b-instruct"),
-    bindings={
-        "openrouter": ModelBinding("openrouter", "qwen/qwen3.8-27b", ModelIdentityStatus.UNKNOWN),
-        # NVIDIA binding removed: confirmed live (2026-09-22) that NVIDIA's real
-        # /v1/models catalog (82 entries) has no Qwen model of any kind, so
-        # "qwen/qwen3.8-27b-instruct" never existed there.
-        # Groq requires the "qwen/" vendor prefix - confirmed live the real
-        # catalog (13 entries) lists it as "qwen/qwen3.8-27b", not "qwen3.8-27b".
-        "groq": ModelBinding("groq", "qwen/qwen3.8-27b", ModelIdentityStatus.UNKNOWN),
-        # "ovhcloud": ModelBinding("ovhcloud", "Qwen3.8-27B",
-        #                            ModelIdentityStatus.UNKNOWN),
-    },
-)
-
-QWEN3_6_27B = VlmModelProfile(
-    profile_id="qwen3.6-27b",
-    display_name="Qwen3.6 27B",
-    canonical_model_id="qwen3.6-27b",
-    family="Qwen3.6",
-    base_model="qwen3.6-27b",
-    quantization="unknown",
-    aliases=("qwen/qwen3.6-27b", "qwen/qwen3.6-27b-instruct", "qwen3.6-27b-instruct"),
-    bindings={
-        "openrouter": ModelBinding("openrouter", "qwen/qwen3.6-27b", ModelIdentityStatus.UNKNOWN),
-        # NVIDIA and Groq bindings removed: confirmed live (2026-09-22) that
-        # neither provider's real model catalog has any qwen3.6-27b model
-        # (NVIDIA has no Qwen model at all; Groq's 13-entry catalog only has
-        # qwen/qwen3.8-27b, not the 3.6 variant).
-        # "ovhcloud": ModelBinding("ovhcloud", "Qwen3.6-27B",
-        #                            ModelIdentityStatus.UNKNOWN),
-    },
-)
-
-# Mistral/Pixtral VLM は対応しているが、キャプション用途では弱いため、内蔵の
-# 出荷プロファイルから一時的にコメントアウト。OpenRouter等で同モデルを明示的に
-# 使う場合の動的モデル一覧・カスタムプロファイルまでは禁止しない。
-# PIXTRAL_12B = VlmModelProfile(
-#     profile_id="pixtral-12b",
-#     display_name="Pixtral 12B",
-#     canonical_model_id="pixtral-12b",
-#     family="Pixtral",
-#     base_model="pixtral-12b",
-#     quantization="unknown",
-#     aliases=("mistralai/pixtral-12b", "pixtral-12b-2409"),
-#     bindings={
-#         "mistral": ModelBinding("mistral", "pixtral-12b-2409", ModelIdentityStatus.UNKNOWN,
-#                                 ),
-#         "openrouter": ModelBinding("openrouter", "mistralai/pixtral-12b", ModelIdentityStatus.UNKNOWN,
-#                                    ),
-#     },
-# )
-
-OPENAI_GPT_5_6_SOL = VlmModelProfile(
-    profile_id="openai-gpt-5.6-sol",
-    display_name="OpenAI GPT-5.6 Sol",
-    canonical_model_id="gpt-5.6-sol",
-    family="GPT-5.6 Sol",
-    base_model="gpt-5.6-sol",
-    revision="provider_managed",
-    quantization="provider_managed",
-    aliases=("gpt-5.6", "openai/gpt-5.6-sol"),
-    bindings={
-        "openai": ModelBinding("openai", "gpt-5.6-sol", ModelIdentityStatus.DECLARED),
-        # 実機確認(2026-09-22): OpenRouterの実カタログに openai/gpt-5.6-sol が存在する。
-        # 本家の次は、利用者が多いOpenRouterを置く(Vercelより上)。
-        "openrouter": ModelBinding("openrouter", "openai/gpt-5.6-sol", ModelIdentityStatus.DECLARED),
-        "vercel": ModelBinding("vercel", "openai/gpt-5.6-sol", ModelIdentityStatus.DECLARED),
-    },
-)
-
-OPENAI_GPT_5_6_TERRA = VlmModelProfile(
-    profile_id="openai-gpt-5.6-terra",
-    display_name="OpenAI GPT-5.6 Terra",
-    canonical_model_id="gpt-5.6-terra",
-    family="GPT-5.6 Terra",
-    base_model="gpt-5.6-terra",
-    revision="provider_managed",
-    quantization="provider_managed",
-    aliases=("openai/gpt-5.6-terra",),
-    bindings={
-        "openai": ModelBinding("openai", "gpt-5.6-terra", ModelIdentityStatus.DECLARED),
-        "openrouter": ModelBinding("openrouter", "openai/gpt-5.6-terra", ModelIdentityStatus.DECLARED),
-        "vercel": ModelBinding("vercel", "openai/gpt-5.6-terra", ModelIdentityStatus.DECLARED),
-    },
-)
-
-OPENAI_GPT_5_6_LUNA = VlmModelProfile(
-    profile_id="openai-gpt-5.6-luna",
-    display_name="OpenAI GPT-5.6 Luna",
-    canonical_model_id="gpt-5.6-luna",
-    family="GPT-5.6 Luna",
-    base_model="gpt-5.6-luna",
-    revision="provider_managed",
-    quantization="provider_managed",
-    aliases=("openai/gpt-5.6-luna",),
-    bindings={
-        "openai": ModelBinding("openai", "gpt-5.6-luna", ModelIdentityStatus.DECLARED),
-        "openrouter": ModelBinding("openrouter", "openai/gpt-5.6-luna", ModelIdentityStatus.DECLARED),
-        "vercel": ModelBinding("vercel", "openai/gpt-5.6-luna", ModelIdentityStatus.DECLARED),
-    },
-)
+# --- 出荷プロファイル名（後方互換の参照） -------------------------------------------
+# プロファイルの実体は同梱 JSON（catalog/vlm_model_catalog.json）にある。ここに
+# 残しているのは、既存コード・テストが profile_id ではなくモジュール定数名で
+# プロファイルを参照しているためで、定義データではない。新しいプロファイルは
+# JSON に足すだけでよく、ここへ定数を増やす必要はない。
+def _bundled_profile(profile_id: str) -> VlmModelProfile:
+    profile = bundled_catalog().get(profile_id)
+    if profile is not None:
+        return profile
+    # 同梱カタログが読めない場合でも import を失敗させない（P-3）。中身が空なので
+    # この経路のプロファイルは選択・生成に使えない。
+    return VlmModelProfile(profile_id=profile_id, display_name=profile_id,
+                           canonical_model_id=profile_id)
 
 
-def _claude_profile(profile_id: str, display_name: str, model_id: str, *,
-                    family: str, revision: str = "provider_managed",
-                    aliases: tuple[str, ...] = (),
-                    vercel_model_id: str | None = None,
-                    openrouter_model_id: str | None = None) -> VlmModelProfile:
-    """Anthropic の公式モデルIDを、直接API・OpenRouter・Vercelの各経路へ束ねる。
-
-    binding の並び順がそのままフォールバック経路の既定順・表示順になる
-    （vlm_config.ordered_builtin_provider_ids）。Claude は「本家の
-    Anthropic 直販が最上位、次に利用者が多い OpenRouter、最後に Vercel」
-    の順に固定する。
-
-    OpenRouter の Anthropic モデルIDは Vercel AI Gateway と同じ
-    `anthropic/<ドット表記>` 形式なので、既定では vercel_id を流用する。
-    どちらも DECLARED（推定）であり、実在確定は「モデル一覧を取得」／
-    接続診断／1枚テストの成功時に VERIFIED へ昇格させる。
-    """
-    vercel_id = vercel_model_id or f"anthropic/{model_id}"
-    openrouter_id = openrouter_model_id or vercel_id
-    extra_aliases = (vercel_id,) if openrouter_id == vercel_id else (vercel_id, openrouter_id)
-    return VlmModelProfile(
-        profile_id=profile_id,
-        display_name=display_name,
-        canonical_model_id=model_id,
-        family=family,
-        base_model=model_id,
-        revision=revision,
-        quantization="provider_managed",
-        aliases=aliases + extra_aliases,
-        bindings={
-            "anthropic": ModelBinding("anthropic", model_id, ModelIdentityStatus.DECLARED),
-            "openrouter": ModelBinding("openrouter", openrouter_id,
-                                       ModelIdentityStatus.DECLARED),
-            "vercel": ModelBinding("vercel", vercel_id, ModelIdentityStatus.DECLARED),
-        },
-    )
-
-
-CLAUDE_FABLE_5_1 = _claude_profile(
-    "claude-fable-5-1", "Claude Fable 5.1", "claude-fable-5-1",
-    family="Claude Fable 5.1",
-    # Vercel AI Gatewayは "claude-fable-5.1"(ドット表記)。ヘルパーの既定
-    # (anthropicのダッシュ表記をそのまま流用)は2026-09-22の実機確認で誤りと判明。
-    vercel_model_id="anthropic/claude-fable-5.1",
-)
-
-CLAUDE_FABLE_5 = _claude_profile(
-    "claude-fable-5", "Claude Fable 5", "claude-fable-5",
-    family="Claude Fable 5",
-)
-
-CLAUDE_OPUS_5 = _claude_profile(
-    "claude-opus-5", "Claude Opus 5", "claude-opus-5",
-    family="Claude Opus 5",
-)
-
-CLAUDE_OPUS_4_8 = _claude_profile(
-    "claude-opus-4-8", "Claude Opus 4.8", "claude-opus-4-8",
-    family="Claude Opus 4.8",
-    aliases=("anthropic/claude-opus-4-8",),
-    # Vercel/OpenRouterは "claude-opus-4.8"(ドット表記)。2026-09-22の実機確認で、
-    # anthropicのダッシュ表記をそのまま使っていたのは誤りと判明。
-    vercel_model_id="anthropic/claude-opus-4.8",
-)
-
-CLAUDE_OPUS_4_6 = _claude_profile(
-    "claude-opus-4-6", "Claude Opus 4.6", "claude-opus-4-6",
-    family="Claude Opus 4.6",
-    vercel_model_id="anthropic/claude-opus-4.6",
-)
-
-CLAUDE_OPUS_4_5 = _claude_profile(
-    "claude-opus-4-5", "Claude Opus 4.5", "claude-opus-4-5-20251101",
-    family="Claude Opus 4.5", revision="20251101",
-    aliases=("claude-opus-4-5",),
-    vercel_model_id="anthropic/claude-opus-4.5",
-)
-
-CLAUDE_SONNET_5 = _claude_profile(
-    "claude-sonnet-5", "Claude Sonnet 5", "claude-sonnet-5",
-    family="Claude Sonnet 5",
-)
-
-CLAUDE_OPUS_4_7 = _claude_profile(
-    "claude-opus-4-7", "Claude Opus 4.7", "claude-opus-4-7",
-    family="Claude Opus 4.7",
-    aliases=("anthropic/claude-opus-4-7",),
-    # Vercel/OpenRouterは "claude-opus-4.7"(ドット表記)。2026-09-22の実機確認で、
-    # anthropicのダッシュ表記をそのまま使っていたのは誤りと判明。
-    vercel_model_id="anthropic/claude-opus-4.7",
-)
-
-CLAUDE_SONNET_4_6 = _claude_profile(
-    "claude-sonnet-4-6", "Claude Sonnet 4.6", "claude-sonnet-4-6",
-    family="Claude Sonnet 4.6",
-    aliases=("anthropic/claude-sonnet-4-6",),
-    # Vercel/OpenRouterは "claude-sonnet-4.6"(ドット表記)。2026-09-22の実機確認で、
-    # anthropicのダッシュ表記をそのまま使っていたのは誤りと判明。
-    vercel_model_id="anthropic/claude-sonnet-4.6",
-)
-
-CLAUDE_SONNET_4_5 = _claude_profile(
-    "claude-sonnet-4-5", "Claude Sonnet 4.5", "claude-sonnet-4-5-20250929",
-    family="Claude Sonnet 4.5", revision="20250929",
-    aliases=("claude-sonnet-4-5",),
-    vercel_model_id="anthropic/claude-sonnet-4.5",
-)
-
-CLAUDE_HAIKU_4_5 = _claude_profile(
-    "claude-haiku-4-5", "Claude Haiku 4.5", "claude-haiku-4-5-20251001",
-    family="Claude Haiku 4.5", revision="20251001",
-    aliases=("claude-haiku-4-5",),
-    vercel_model_id="anthropic/claude-haiku-4.5",
-)
-
-def _grok_profile(profile_id: str, display_name: str, model_id: str, *,
-                  family: str) -> VlmModelProfile:
-    """xAI Grok の公式モデルIDを、xAI 直接APIと OpenRouter の両経路へ束ねる。
-
-    他の内蔵プロファイルと同じく「本家の直販が最上位、次に利用者が多い
-    OpenRouter」の順。OpenRouter 側の ID は `x-ai/<公式ID>` で、状態は
-    DECLARED（推定）。実在確定は「モデル一覧を取得」／接続診断／1枚テストの
-    成功時に VERIFIED へ昇格させる。Vercel AI Gateway は Grok 経路として
-    未検証なので内蔵しない（利用者がプロファイルエディタで追加できる）。
-    """
-    return VlmModelProfile(
-        profile_id=profile_id,
-        display_name=display_name,
-        canonical_model_id=model_id,
-        family=family,
-        base_model=model_id,
-        revision="provider_managed",
-        quantization="provider_managed",
-        aliases=(profile_id, f"x-ai/{model_id}", f"xai/{model_id}"),
-        bindings={
-            "xai": ModelBinding("xai", model_id, ModelIdentityStatus.DECLARED),
-            "openrouter": ModelBinding("openrouter", f"x-ai/{model_id}",
-                                       ModelIdentityStatus.DECLARED),
-        },
-    )
-
-
-GROK_4_6 = _grok_profile("grok-4-6", "Grok 4.6", "grok-4.6", family="Grok 4.6")
-
-_ALL_PROFILES = [
-    GEMMA_4_26B_A4B_IT, GEMMA_4_31B_IT, QWEN3_8_27B, QWEN3_6_27B,
-    OPENAI_GPT_5_6_SOL, OPENAI_GPT_5_6_TERRA, OPENAI_GPT_5_6_LUNA,
-    CLAUDE_FABLE_5_1, CLAUDE_FABLE_5, CLAUDE_OPUS_5,
-    CLAUDE_OPUS_4_8, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_5,
-    CLAUDE_SONNET_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_4_5, CLAUDE_HAIKU_4_5,
-    GROK_4_6,
-]
+GEMMA_4_26B_A4B_IT = _bundled_profile("gemma-4-26b-a4b-it")
+GEMMA_4_31B_IT = _bundled_profile("gemma-4-31b-it")
+QWEN3_8_27B = _bundled_profile("qwen3.8-27b")
+QWEN3_6_27B = _bundled_profile("qwen3.6-27b")
+OPENAI_GPT_5_6_SOL = _bundled_profile("openai-gpt-5.6-sol")
+OPENAI_GPT_5_6_TERRA = _bundled_profile("openai-gpt-5.6-terra")
+OPENAI_GPT_5_6_LUNA = _bundled_profile("openai-gpt-5.6-luna")
+CLAUDE_FABLE_5_1 = _bundled_profile("claude-fable-5-1")
+CLAUDE_FABLE_5 = _bundled_profile("claude-fable-5")
+CLAUDE_OPUS_5 = _bundled_profile("claude-opus-5")
+CLAUDE_OPUS_4_8 = _bundled_profile("claude-opus-4-8")
+CLAUDE_OPUS_4_7 = _bundled_profile("claude-opus-4-7")
+CLAUDE_OPUS_4_6 = _bundled_profile("claude-opus-4-6")
+CLAUDE_OPUS_4_5 = _bundled_profile("claude-opus-4-5")
+CLAUDE_SONNET_5 = _bundled_profile("claude-sonnet-5")
+CLAUDE_SONNET_4_6 = _bundled_profile("claude-sonnet-4-6")
+CLAUDE_SONNET_4_5 = _bundled_profile("claude-sonnet-4-5")
+CLAUDE_HAIKU_4_5 = _bundled_profile("claude-haiku-4-5")
+GROK_4_6 = _bundled_profile("grok-4-6")
 
 
 def _profile_reference_tokens(profile: VlmModelProfile) -> set[str]:
@@ -530,8 +433,9 @@ def match_model_id(profile: VlmModelProfile, provider_id: str,
     """プロバイダーが返したモデル ID 一覧から、このプロファイルの正規モデルに
     もっとも合致するものを選ぶ。戻り値は (best_id | None, score[0..1])。
 
-    フォールバックは「同一モデルを複数プロバイダーで回す」設計なので、ここでの狙いは
-    「一覧の中でプロファイルのモデルはどれか」を当てること。任意モデルの自由選択ではない。
+    ここでの狙いは「一覧の中でプロファイルのモデルはどれか」を当てること。
+    任意モデルの自由選択ではない（プロバイダー切替の同一性判定は廃止済みで、
+    これはピッカーの絞り込みと下書き照合にだけ使う）。
     """
     if not candidates:
         return None, 0.0
@@ -942,7 +846,8 @@ def _known_vision_model_ids(provider_id: str) -> set[str]:
     """内蔵プロファイルとプロバイダー公式掲載IDから既知のVLM IDを集める。"""
     provider = (provider_id or "").strip().lower()
     ids = set(_KNOWN_VISION_MODEL_IDS.get(provider, ()))
-    for profile in _ALL_PROFILES:
+    # REQ-5: 走査対象は出荷カタログ層（同梱＋採用済みリモート）。利用者層は含めない。
+    for profile in shipped_profiles():
         binding = profile.binding_for(provider)
         if binding is None:
             continue
@@ -972,7 +877,7 @@ def _known_profile_for_model(provider_id: str, model_id: str) -> VlmModelProfile
     low = (model_id or "").strip().lower()
     if not low:
         return None
-    for candidate in _ALL_PROFILES:
+    for candidate in shipped_profiles():
         if low in _profile_model_ids(candidate, provider_id):
             return candidate
     return None
@@ -1057,7 +962,7 @@ def filter_vlm_model_ids(profile: VlmModelProfile | None, provider_id: str,
 def new_vlm_model_ids(provider_id: str, candidate_ids: list[str]) -> list[str]:
     """VLM対応が確認できた一覧のうち、出荷カタログに未登録のIDだけを返す。
 
-    _ALL_PROFILES のbinding にも _KNOWN_VISION_MODEL_IDS にも無いIDを、
+    出荷カタログ層の binding にも _KNOWN_VISION_MODEL_IDS にも無いIDを、
     プロバイダーが新しく公開した可能性のあるモデルとして検出する（自動で
     プロファイルへ追加はしない。UI側で「新モデルを検出」の通知材料として使う）。
     """
@@ -1075,7 +980,5 @@ def new_vlm_model_ids(provider_id: str, candidate_ids: list[str]) -> list[str]:
 
 
 def default_registry() -> VlmModelRegistry:
-    return VlmModelRegistry(_ALL_PROFILES)
-
-
-DEFAULT_MODEL_PROFILE_ID = GEMMA_4_31B_IT.profile_id
+    """出荷カタログ層（同梱＋採用済みリモート）のレジストリ。利用者層は含めない。"""
+    return VlmModelRegistry(shipped_profiles())

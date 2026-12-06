@@ -2,8 +2,8 @@
 
 通常画面に複雑な HTTP 設定は出さず、ここで管理する:
   - キャプションプロファイル（表示のみ）
-  - 実行モード（内蔵の厳格フォールバック / カスタム接続単独）
-  - フォールバック経路（内蔵3接続の有効・APIキー・診断）
+  - 実行モード（内蔵経路 / カスタム接続単独）
+  - 経路（内蔵接続の有効・APIキー・診断）と、失敗時のプロバイダー切替可否
   - 接続経路とプロバイダー側の料金注意
   - 詳細な出力設定（プロンプトモード・詳細度・文数・キャラクター名・Markdown・最大トークン）
   - カスタム接続の追加・編集・削除
@@ -310,15 +310,24 @@ class VlmSettingsDialog(QDialog):
         self._routes_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._routes_scroll.setWidget(routes_content)
         rv.addWidget(self._routes_scroll)
+        # REQ-18: 選択中プロファイルの全 binding が未確認（vlm_capable が真でない）
+        # 場合、選択は維持したまま生成できない。黙って失敗させず理由を出す。
+        self.profile_route_warning = QLabel()
+        self.profile_route_warning.setStyleSheet("color: #b45f06;")
+        self.profile_route_warning.setWordWrap(True)
+        self.profile_route_warning.setVisible(False)
+        rv.addWidget(self.profile_route_warning)
         self._routes_empty_label = QLabel()
         self._routes_empty_label.setStyleSheet("color: gray;")
         self._routes_empty_label.setWordWrap(True)
         self._routes_empty_label.setVisible(False)
         rv.addWidget(self._routes_empty_label)
         self.profile_combo.currentIndexChanged.connect(self._on_profile_changed)
-        self.strict_check = QCheckBox(self._t("Vlm", "Settings_Strict_Identity"))
-        self.strict_check.setToolTip(self._t("Vlm", "Settings_Strict_Identity_Tooltip"))
-        rv.addWidget(self.strict_check)
+        # REQ-23: 同一性判定を廃止し、判定なしの単純切替だけを設定で選べるようにする。
+        # 既定オフ（切替先が有料経路だと課金されうるため）。説明文に課金の可能性を明記する。
+        self.fallback_check = QCheckBox(self._t("Vlm", "Settings_Provider_Fallback"))
+        self.fallback_check.setToolTip(self._t("Vlm", "Settings_Provider_Fallback_Tooltip"))
+        rv.addWidget(self.fallback_check)
         self.route_cost_note = QLabel(self._t("Vlm", "Settings_Route_Cost_Note"))
         self.route_cost_note.setStyleSheet("color: gray;")
         self.route_cost_note.setToolTip(self._t("Vlm", "Settings_Route_Cost_Note"))
@@ -460,6 +469,14 @@ class VlmSettingsDialog(QDialog):
             self.profile_canon_label.setText(
                 self._t("Vlm", "Settings_Profile_Canonical",
                         id=profile.canonical_model_id) if profile is not None else "")
+        if hasattr(self, "profile_route_warning"):
+            capable = profile is not None and profile.has_capable_binding()
+            self.profile_route_warning.setVisible(not capable)
+            if not capable:
+                self.profile_route_warning.setText(self._t(
+                    "Vlm", "Settings_Profile_No_Capable_Route",
+                    profile=(profile.display_name if profile is not None
+                             else self._vlm.model_profile_id)))
         conns = [c for c in vlm_config.build_connection_map(self._vlm, profile).values()
                  if c.kind is ConnectionKind.BUILTIN]
         order = vlm_config.ordered_builtin_provider_ids(self._vlm, profile)
@@ -952,7 +969,7 @@ class VlmSettingsDialog(QDialog):
         self._refresh_custom_list()
         self.custom_select.setEnabled(self.mode_custom.isChecked())
 
-        self.strict_check.setChecked(bool(getattr(self._vlm, "strict_identity", False)))
+        self.fallback_check.setChecked(bool(getattr(self._vlm, "provider_fallback", False)))
 
         _select(self.prompt_mode_combo, getattr(self._vlm, "prompt_mode", "standard"))
         _select(self.detail_combo, self._vlm.detail_level)
@@ -1032,9 +1049,11 @@ class VlmSettingsDialog(QDialog):
         st = vlm_secrets.secret_status(r["secret_ref"]) if r["secret_ref"] else "missing"
         text = self._t("Vlm", f"Settings_Key_Status_{st}")
         token = f"{self._vlm.model_profile_id}:{r['conn'].provider_id}"
-        if token in self._vlm.verified_set():
-            text += "  " + self._t("Vlm", "Settings_Route_Verified")
         profile = vlm_config.resolve_model_profile(self._vlm)
+        binding = profile.binding_for(r["conn"].provider_id) if profile is not None else None
+        if binding is not None and not binding.vlm_capable:
+            # REQ-23: 未確認 binding は生成候補から除外される。
+            text += "  " + self._t("Vlm", "Settings_Route_Unconfirmed")
         override = self._vlm.model_id_override_map().get(token)
         if override and not vlm_models.is_vlm_model_id(profile, r["conn"].provider_id, override):
             text += "  " + self._t("Vlm", "Settings_Route_ModelId_NotVlm",
@@ -1215,18 +1234,8 @@ class VlmSettingsDialog(QDialog):
         conn = getattr(self, "_diag_pending_conn", None)
         if conn is None:
             return
-        # 通常は本文抽出まで通ったら VERIFIED。429 は認証済みで到達したことだけを
-        # 確認済みとして記録し、診断レポート自体は WARN のまま本文成功と区別する。
-        if (getattr(report, "can_mark_binding_verified", False)
-                and not getattr(conn, "is_custom", True)
-                and getattr(conn, "provider_id", "")):
-            if vlm_config.mark_binding_verified(
-                    self._vlm, conn.provider_id, profile_id=self._diag_pending_profile_id):
-                self._persist_immediate_settings()
-                cid = next((c for c, r in self._route_rows.items()
-                            if r["conn"].provider_id == conn.provider_id), None)
-                if cid:
-                    self._refresh_route_status(cid)
+        # REQ-24: 診断結果から「確認済み（VERIFIED）」を永続化する導線は撤去した。
+        # 診断は現状の疎通確認を表示するだけ（同一性の昇格は行わない）。
         self._show_diag_report(conn, report)
 
     def _open_api_key_dialog(self, cid: str) -> None:
@@ -1267,7 +1276,7 @@ class VlmSettingsDialog(QDialog):
         認証を通る）。そのためここでは binding の「検証済み」を立てない。検証済みへ
         昇格させるのは、実際にそのモデルへリクエストを送って確認する「接続診断」
         （フル診断、_on_diag_report）か、実際のキャプション生成成功
-        （main_window._on_vlm_binding_verified）のときだけにする。
+        （利用者の明示操作で保存したとき）だけにする。
         """
         self._vlm.cloudflare_account_id = account_id
         self._persist_immediate_settings()
@@ -1402,7 +1411,7 @@ class VlmSettingsDialog(QDialog):
             "execution_mode": "custom_single" if custom_mode else "builtin_fallback",
             "selected_connection_id": (
                 (selected_custom_id or "") if custom_mode else v.selected_connection_id),
-            "strict_identity": self.strict_check.isChecked(),
+            "provider_fallback": self.fallback_check.isChecked(),
             "prompt_mode": self.prompt_mode_combo.currentData() or "standard",
             "detail_level": self.detail_combo.currentData(),
             "sentence_mode": self.sentence_combo.currentData(),
@@ -1440,7 +1449,7 @@ class VlmSettingsDialog(QDialog):
         REQ-5.3 / R4-3: 子ダイアログが keyring へ書いた分は、ここで元へ戻す。
         """
         self._restore_touched_secrets()
-        immediate = {"verified_bindings", "cloudflare_account_id", "anthropic_workspace_id"}
+        immediate = {"cloudflare_account_id", "anthropic_workspace_id"}
         ordered_profiles = vlm_config.all_profiles()
         valid_profile_ids = {p.profile_id for p in ordered_profiles}
         fallback_profile_id = self._vlm_before_dialog.model_profile_id

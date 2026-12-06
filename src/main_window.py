@@ -1164,7 +1164,6 @@ class MainWindow(QMainWindow):
         self._tagger_worker.moveToThread(self._tagger_thread)
         self._tagger_worker.log_message.connect(self.update_log)
         self._tagger_worker.single_test_result.connect(self._on_vlm_single_test_result)
-        self._tagger_worker.binding_verified.connect(self._on_vlm_binding_verified)
         self._tagger_worker.batch_completed.connect(self._on_batch_completed)
         self._tagger_worker.finished.connect(self._on_tagger_finished)
         # worker.finished はメインスレッドの後処理だけでなく、実行スレッド自身も
@@ -1186,15 +1185,6 @@ class MainWindow(QMainWindow):
             self.caption_text_edit.setPlainText(caption)
             self.caption_text_edit.blockSignals(False)
             self._caption_loaded_text = caption
-
-    @Slot(str, str)
-    def _on_vlm_binding_verified(self, provider_id: str, profile_id: str):
-        """実出力を確認できた内蔵 binding を `[Vlm] verified_bindings` に永続化する
-        （次回以降 VERIFIED 扱い。UI スレッドで config を書く）。"""
-        if vlm_config.mark_binding_verified(self.settings.vlm, provider_id, profile_id=profile_id):
-            self.save_current_config()
-            self.update_log(self.locale_manager.get_string(
-                "Vlm", "Binding_Verified", provider=provider_id, profile=profile_id), "green")
 
     @Slot(int)
     def _on_task_combo_changed(self, index: int):

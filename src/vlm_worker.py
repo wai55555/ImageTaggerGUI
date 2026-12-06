@@ -114,7 +114,6 @@ class VlmCaptionWorker(QObject):
     batch_failed = Signal(list)             # list[Path] 入力画像パス。FAILED 再実行の failed_paths に対応
     progress_update = Signal(int, int)      # (done, total)
     single_test_result = Signal(str, str, str)  # (caption, connection_display, model_id) 保存はしない
-    binding_verified = Signal(str, str)     # (provider_id, profile_id) 実出力を確認できた -> MainWindow が永続化
 
     def __init__(self, settings, decision_requester=None, get_string: GetString | None = None,
                  selected_file_path: Path | None = None, single_test: bool = False,
@@ -181,6 +180,11 @@ class VlmCaptionWorker(QObject):
         # 死んだ除外を戻さないためここでは渡さない。
         candidates = select_candidates(model_profile, connections, policy,
                                        has_auth=has_auth)
+        # REQ-23: 切替設定がオフ（既定）なら、実行に使う候補列は先頭の1件だけに
+        # する。その接続内の再試行は VlmExecutor が従来どおり行う。クールダウン等の
+        # 実行時判定は画像ごとのままで、ここでは絞り込みの対象にしない。
+        if not policy.allow_provider_fallback and len(candidates.connection_ids) > 1:
+            candidates.connection_ids = candidates.connection_ids[:1]
         executor = VlmExecutor(connections, vlm_secrets.get_secret, stop_checker=self.is_stopped,
                                on_attempt_start=self._on_attempt_start)
         image_cfg = ImagePreprocessConfig(
@@ -277,7 +281,6 @@ class VlmCaptionWorker(QObject):
             self.single_test_result.emit(result.text or "",
                                          conn.display_name if conn else result.connection_id,
                                          result.model_id)
-            self._note_verified(conn, rt["model_profile_id"])
 
             output_path = image_path.with_suffix(".txt")
             mode = parse_existing_file_mode(self._settings.behavior.existing_file_mode, self.get_string)
@@ -463,8 +466,6 @@ class VlmCaptionWorker(QObject):
                     self.log_message.emit(self.get_string("Vlm", "Image_Failed",
                                                           name=image_path.name, reason=reason), "red")
                     continue
-                self._note_verified(rt["connections"].get(result.connection_id),
-                                    rt["model_profile_id"])
                 if result.connection_id and result.connection_id != last_conn:
                     if last_conn:
                         conn = rt["connections"].get(result.connection_id)
@@ -534,24 +535,6 @@ class VlmCaptionWorker(QObject):
         if decision is OverwriteDecision.SKIP:
             return False, decision
         return True, decision
-
-    def _note_verified(self, conn, profile_id: str) -> None:
-        """実出力を確認できた内蔵 binding を1度だけ MainWindow へ知らせる（永続化はあちら）。
-
-        REQ-F4: profile_id は `_build_runtime` が実行開始時に取ったスナップショットを
-        そのまま受け取る。ここで `self._settings.vlm.model_profile_id` を読み直すと、
-        モードレスの設定ダイアログでバッチ途中に切り替えた新しいプロファイル id の下に
-        旧プロファイルの検証が記録されてしまう。
-        """
-        if conn is None or getattr(conn, "is_custom", True) or not getattr(conn, "provider_id", ""):
-            return
-        seen = getattr(self, "_verified_emitted", None)
-        if seen is None:
-            seen = self._verified_emitted = set()
-        if conn.provider_id in seen:
-            return
-        seen.add(conn.provider_id)
-        self.binding_verified.emit(conn.provider_id, profile_id)
 
     def _emit_attempt_summary(self, name: str, result) -> None:
         for a in result.attempts:

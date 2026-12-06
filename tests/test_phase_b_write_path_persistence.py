@@ -469,35 +469,6 @@ def test_worker_verification_update_is_not_clobbered(config_path: Path):
     assert reloaded.model.verified_models["pixai-tagger-v0.9"] is True
 
 
-def test_gui_binding_verification_is_not_clobbered(config_path: Path):
-    """GUI が意図的に追加した verified_bindings はディスク優先で失われない。"""
-    _write_config(config_path)
-    settings = app_settings.load_settings(app_settings.load_config())
-    token = f"{settings.vlm.model_profile_id}:gemini"
-    assert vlm_config.mark_binding_verified(settings.vlm, "gemini") is True
-
-    assert app_settings.save_config(settings) is True
-    reloaded = app_settings.load_settings(app_settings.load_config())
-    assert token in reloaded.vlm.verified_set()
-
-
-def test_gui_binding_removal_is_not_resurrected(config_path: Path):
-    """GUI が意図的に落とした binding を、ディスク優先が復活させないこと。"""
-    _write_config(config_path)
-    settings = app_settings.load_settings(app_settings.load_config())
-    token = f"{settings.vlm.model_profile_id}:gemini"
-    vlm_config.mark_binding_verified(settings.vlm, "gemini")
-    assert app_settings.save_config(settings) is True
-
-    reloaded = app_settings.load_settings(app_settings.load_config())
-    assert token in reloaded.vlm.verified_set()
-    assert vlm_config.clear_binding_verified(reloaded.vlm, "gemini") is True
-    assert app_settings.save_config(reloaded) is True
-
-    final = app_settings.load_settings(app_settings.load_config())
-    assert token not in final.vlm.verified_set()
-
-
 def test_save_is_serialized_with_worker_read_modify_write(config_path: Path, monkeypatch):
     """(a) lost update: ワーカーの read-modify-write 中に GUI 保存が割り込まない。"""
     _write_config(config_path)
@@ -556,7 +527,8 @@ def test_single_save_result_is_unchanged(config_path: Path):
     parsed.read(config_path, encoding="utf-8")
     assert parsed.get("Model", "verified_models") == "pixai-tagger-v0.9:True"
     assert parsed.getfloat("Thresholds", "general") == 0.10
-    assert parsed.get("Vlm", "verified_bindings") == ""
+    # REQ-25: 廃止した verified_bindings は保存経路でも書き戻さない。
+    assert not parsed.has_option("Vlm", "verified_bindings")
 
 
 def test_read_text_helper_is_identity_for_short_paths(tmp_path: Path):

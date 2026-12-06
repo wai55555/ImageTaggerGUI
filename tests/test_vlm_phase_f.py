@@ -194,36 +194,6 @@ def _fake_vlm_runtime(profile_id: str, on_caption=None):
     }
 
 
-def test_req_f4_binding_verified_is_recorded_for_the_start_snapshot_profile(
-        tmp_path, monkeypatch):
-    """バッチ途中でプロファイルが切り替わっても、記録先は開始時のスナップショット。"""
-    from vlm_worker import VlmCaptionWorker
-
-    d = tmp_path / "imgs"
-    d.mkdir()
-    Image.new("RGB", (8, 8)).save(d / "a.png")
-
-    s = _settings(tmp_path, monkeypatch)
-    s.paths.input_dir = str(d)
-    s.behavior.existing_file_mode = "OVERWRITE"
-    s.caption.placement = "OVERWRITE"
-    s.vlm.model_profile_id = "gemma-4-31b-it"
-
-    def _switch_profile():
-        # モードレスの設定ダイアログでバッチ途中に保存された状況を模す。
-        s.vlm.model_profile_id = "claude-opus-4-5"
-
-    rt = _fake_vlm_runtime("gemma-4-31b-it", on_caption=_switch_profile)
-    monkeypatch.setattr(VlmCaptionWorker, "_build_runtime", lambda self: rt)
-
-    w = VlmCaptionWorker(s, get_string=lambda *a, **k: (a[-1] if a else ""))
-    verified = []
-    w.binding_verified.connect(lambda provider, profile: verified.append((provider, profile)))
-    w.run_captioning()
-
-    assert verified == [("gemini", "gemma-4-31b-it")], verified
-
-
 # --- REQ-F5（R22-1）can_mark_binding_verified の到達可能性例外 --------------------
 
 
@@ -285,10 +255,8 @@ def test_req_f7_candidate_order_follows_connections_not_bindings():
     """router 単体でも connections の並びを尊重する（呼び出し側の事前ソート不要）。"""
     import dataclasses
 
-    profile = dataclasses.replace(M.GEMMA_4_26B_A4B_IT, bindings={
-        pid: dataclasses.replace(b, identity_status=M.ModelIdentityStatus.VERIFIED,
-                                 provider_constraint=None)
-        for pid, b in M.GEMMA_4_26B_A4B_IT.bindings.items()})
+    profile = M.GEMMA_4_26B_A4B_IT
+    assert all(b.vlm_capable for b in profile.bindings.values())
     # bindings の宣言順は gemini → openrouter。connections 側で逆に並べれば逆順になる。
     assert list(profile.bindings)[:2] == ["gemini", "openrouter"]
     conns = {c.connection_id: c for c in default_builtin_connections()}
@@ -310,11 +278,10 @@ def test_req_f7_worker_orders_candidates_by_connection_order(tmp_path, monkeypat
     s = _settings(tmp_path, monkeypatch)
     s.vlm.enabled = True
     s.vlm.connection_order = "openrouter,gemini"
-    verified = {pid: dataclasses.replace(b, identity_status=M.ModelIdentityStatus.VERIFIED,
-                                        provider_constraint=None)
-                for pid, b in M.GEMMA_4_26B_A4B_IT.bindings.items()}
+    # 候補順の検証には複数候補が必要。切替は既定オフなので有効化する（REQ-23）。
+    s.vlm.provider_fallback = True
     monkeypatch.setattr(vlm_config, "resolve_model_profile",
-                        lambda v: dataclasses.replace(M.GEMMA_4_26B_A4B_IT, bindings=verified))
+                        lambda v: M.GEMMA_4_26B_A4B_IT)
     monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "FAKEKEY")
 
     w = VlmCaptionWorker(s, get_string=lambda *a, **k: (a[-1] if a else ""))

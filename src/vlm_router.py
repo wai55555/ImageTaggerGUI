@@ -1,7 +1,9 @@
-"""同一モデルの接続候補選定とフォールバック順の決定（260901_VLM_spec.md 7・14.4章）。
+"""接続候補の選定とプロバイダー切替順の決定。
 
 ここが決めるのは「どの接続を、どの順で試すか」まで。実際のリトライ実行ループは
-vlm_worker 側に置く（Phase 5）。別モデルへの自動切り替えは絶対に行わない。
+vlm_worker 側に置く。同一性判定（VERIFIED・厳格モード）は廃止し、切替は
+「`vlm_capable` が真の binding を binding 順に試す」だけの単純な切替になった。
+既定はオフ（オフのときは候補列の先頭1件だけを使う）。
 """
 from __future__ import annotations
 
@@ -10,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from vlm_connections import ConnectionKind, VlmConnection
-from vlm_models import ModelIdentityStatus, VlmModelProfile
+from vlm_models import VlmModelProfile
 
 
 class ExecutionMode(str, Enum):
@@ -34,7 +36,7 @@ _REJECTION_HINTS = {
     "selected_connection_is_not_custom": "selected route is not a custom connection; choose a custom route",
     "custom_connection_disabled": "custom connection is disabled; enable it in custom connection settings",
     "custom_connection_no_auth": "custom connection requires a credential; enter an API key or change auth type to None",
-    "no_verified_candidate": "no eligible VLM route is available; check model IDs, API keys, identity, and enabled routes",
+    "no_verified_candidate": "no eligible VLM route is available; check model IDs, API keys, and enabled routes",
 }
 
 # 拒否理由コード → 表示用の翻訳キー（[Vlm] セクション）。理由コード自体は
@@ -51,9 +53,12 @@ _REJECTION_FALLBACK_KEY = "Reject_Unknown"
 # CandidateSet.excluded に入る除外理由コード → 表示用の翻訳キー。
 EXCLUSION_REASON_KEYS = {
     "disabled": "Exclude_Disabled",
+    # 旧・同一性判定の理由コード。既存ログや保存済みメッセージを読めるように
+    # 訳語だけは残す（新規には出さない）。
     "not_verified": "Exclude_Not_Verified",
     "identity_unknown": "Exclude_Identity_Unknown",
     "quantization_unknown": "Exclude_Quantization_Unknown",
+    "vlm_capable_unconfirmed": "Exclude_Vlm_Capable_Unconfirmed",
     "no_auth": "Exclude_No_Auth",
     "cooldown": "Exclude_Cooldown",
 }
@@ -107,10 +112,10 @@ def localized_candidate_failure(reason: str, excluded: dict[str, str] | None,
 class RouterPolicy:
     execution_mode: ExecutionMode = ExecutionMode.BUILTIN_FALLBACK
     selected_connection_id: str | None = None
-    # 「サポート済みのVLMサービスを使う」経路で、identity が DECLARED（同一と宣言済みだが
-    # 実測未確認）の binding も候補に含めるか。どのサービスをどの順で試すかは利用者が
-    # 経路リストで決めるため、既定は True。UNKNOWN は常に除外する。
-    allow_declared_identity: bool = True
+    # 設定「失敗時に同一モデルの別プロバイダーへ切り替える」（既定オフ）。
+    # オフのときは候補列の先頭1件だけを使い、その接続内の再試行に留める。
+    # オンのときは候補列を先頭から順に試す。切替先が有料経路なら課金されうる。
+    allow_provider_fallback: bool = False
 
 
 @dataclass
@@ -197,17 +202,10 @@ def select_candidates(
         if not conn.enabled:
             result.excluded[cid] = "disabled"
             continue
-        status = binding.effective_identity_status()
-        if status is ModelIdentityStatus.UNKNOWN:
-            result.excluded[cid] = "identity_unknown"
-            continue
-        if (not policy.allow_declared_identity
-                and status is ModelIdentityStatus.VERIFIED
-                and not profile.quantization_is_strict()):
-            result.excluded[cid] = "quantization_unknown"
-            continue
-        if status is not ModelIdentityStatus.VERIFIED and not policy.allow_declared_identity:
-            result.excluded[cid] = "not_verified"
+        # REQ-23: 画像入力＋テキスト出力が確認済み（JSON の literal true）の binding
+        # だけを候補にする。未確認の binding は生成経路から除外する。
+        if not binding.vlm_capable:
+            result.excluded[cid] = "vlm_capable_unconfirmed"
             continue
         if not has_auth.get(cid, False):
             result.excluded[cid] = "no_auth"
@@ -218,7 +216,6 @@ def select_candidates(
         result.connection_ids.append(cid)
 
     if not result.connection_ids:
-        # 量子化不明で厳格判定できないケースは、そもそも VERIFIED にならない前提。
         result.rejected_reason = "no_verified_candidate"
     return result
 

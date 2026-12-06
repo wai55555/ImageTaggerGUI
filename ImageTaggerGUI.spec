@@ -93,7 +93,12 @@ a = Analysis(
     pathex=[_source_dir],
     binaries=[],
     datas=[(os.path.join(_project_root, 'icons'), 'icons'),
-           (os.path.join(_project_root, 'lang'), 'lang')] + _model_datas + _gpu_datas,
+           (os.path.join(_project_root, 'lang'), 'lang'),
+           # REQ-5/REQ-6: the shipped VLM model catalog. It lives under
+           # RESOURCE_DIR/catalog in a frozen build and is read at startup; a
+           # missing file must never break startup (the loader falls back to the
+           # previous good/remote cache), but a release must still ship it.
+           (os.path.join(_project_root, 'catalog'), 'catalog')] + _model_datas + _gpu_datas,
     hiddenimports=[
         'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets',
         # keyring はバックエンドを entry point 経由で探すため、凍結ビルドでは

@@ -17,8 +17,8 @@ from constants import WRITABLE_BASE_DIR as BASE_DIR
 from utils import write_debug_log
 from vlm_connections import VlmConnection, default_builtin_connections, normalize_model_id
 from vlm_models import (
-    ModelBinding, ModelIdentityStatus, VlmModelProfile, default_registry,
-    is_vlm_model_id, register_discovered_vlm_ids,
+    CATALOG_COPY_ORIGIN, ModelBinding, VlmModelProfile, VlmModelRegistry,
+    default_registry, is_vlm_model_id, register_discovered_vlm_ids,
 )
 from vlm_profiles import GenerationProfile
 from vlm_router import RouterPolicy, parse_execution_mode
@@ -248,10 +248,9 @@ def new_connection_id(prefix: str = "custom") -> str:
 
 
 # --- vlm_profiles.json（利用者が作る／編集するモデルプロファイル） -------------------
-# 出荷プロファイルは推定なので、モデル一覧で見つけた実 ID を束ねた「自分のプロファイル」を
-# ここに保存する。binding の identity は UNKNOWN（接続診断のフル PASS または認証済み
-# 429／診断上限到達確認で verified 昇格）。VLM能力は一覧で確認した
-# `vlm_capable` を保存し、再起動後にもプロセス内カタログへ依存しない。
+# カタログは出荷側の配布物専用で、利用者の手元データとは混ぜない（REQ-13）。
+# VLM 能力は一覧で確認した `vlm_capable` を保存し、再起動後にもプロセス内
+# カタログへ依存しない。カタログ外複写（REQ-16）だけは `origin` 印を持つ。
 
 def load_user_profiles() -> list[dict]:
     name = VLM_PROFILES_PATH.name
@@ -335,7 +334,6 @@ def _profile_from_dict(d: dict) -> VlmModelProfile | None:
             continue
         bindings[prov] = ModelBinding(
             provider_id=prov, model_id=mid,
-            identity_status=ModelIdentityStatus.UNKNOWN,
             # The immediately preceding format had already catalog-validated
             # these bindings but did not persist the capability bit.
             # Missing means the legacy catalog-validated format. Other values
@@ -353,6 +351,9 @@ def _profile_from_dict(d: dict) -> VlmModelProfile | None:
         quantization="unknown",
         aliases=tuple(_profile_aliases(d.get("aliases"))),
         bindings=bindings,
+        # REQ-16: カタログ外複写の由来印。現行の読み書き経路は未知キーを落とす
+        # ため、印を保持するにはここで明示的に拾う必要がある。
+        origin=str(d.get("origin", "") or ""),
     )
 
 
@@ -361,7 +362,11 @@ def user_profile_objects() -> list[VlmModelProfile]:
 
 
 def all_profiles() -> list[VlmModelProfile]:
-    """出荷プロファイル ＋ 利用者プロファイル（同じ profile_id なら利用者側で上書き）。"""
+    """出荷プロファイル ＋ 利用者プロファイル（同じ profile_id なら利用者側で上書き）。
+
+    REQ-5/P-2: 同梱 → リモートキャッシュ → 利用者の3層。同一 profile_id は上位が
+    置き換えるが、並び順は初出位置を維持する（辞書の挙動に合わせる）。
+    """
     shipped = default_registry().all_profiles()
     users = user_profile_objects()
     umap = {p.profile_id: p for p in users}
@@ -373,6 +378,130 @@ def all_profiles() -> list[VlmModelProfile]:
 
 def is_user_profile(profile_id: str) -> bool:
     return any(d.get("profile_id") == profile_id for d in load_user_profiles())
+
+
+# --- カタログ外複写（REQ-16） ------------------------------------------------------
+# 選択中プロファイルがカタログ更新で消えたとき、その内容を利用者プロファイルへ
+# 同じ profile_id のまま複写して選択を維持する。複写には由来印（origin）を付け、
+# 後日カタログへ再収録されたら自動で失効（削除）させる。
+#
+# 「選択中」とは利用者が明示的に選んだプロファイルだけを指す。REQ-18 で既定として
+# 解決されただけのプロファイルは複写しない（保存値 model_profile_id が空なら対象外）。
+
+
+def profile_to_user_dict(profile: VlmModelProfile, *, origin: str = "") -> dict:
+    """VlmModelProfile を利用者プロファイル形式（version 1）の dict へ。"""
+    payload: dict = {
+        "profile_id": profile.profile_id,
+        "display_name": profile.display_name,
+        "canonical_model_id": profile.canonical_model_id,
+        "bindings": {
+            provider_id: {"model_id": binding.model_id,
+                          "vlm_capable": bool(binding.vlm_capable)}
+            for provider_id, binding in profile.bindings.items()
+        },
+    }
+    if profile.family:
+        payload["family"] = profile.family
+    if profile.base_model:
+        payload["base_model"] = profile.base_model
+    if profile.aliases:
+        payload["aliases"] = list(profile.aliases)
+    if origin:
+        payload["origin"] = origin
+    return payload
+
+
+def snapshot_profile(profile: VlmModelProfile) -> str:
+    """選択中プロファイルの控え（アプリ設定側に保存する JSON 文字列）。"""
+    return json.dumps(profile_to_user_dict(profile), ensure_ascii=False,
+                      sort_keys=True)
+
+
+def _parse_snapshot(raw: object) -> VlmModelProfile | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return _profile_from_dict(data) if isinstance(data, dict) else None
+
+
+def expire_catalog_copies() -> list[str]:
+    """カタログへ再収録された複写を削除する（REQ-16）。削除した profile_id を返す。"""
+    shipped = {p.profile_id for p in default_registry().all_profiles()}
+    users = load_user_profiles()
+    kept = [d for d in users
+            if not (d.get("origin") == CATALOG_COPY_ORIGIN
+                    and d.get("profile_id") in shipped)]
+    if len(kept) == len(users):
+        return []
+    expired = [str(d.get("profile_id", "")) for d in users if d not in kept]
+    if not save_user_profiles(kept):
+        write_debug_log(
+            "vlm_config: could not expire catalog copies; they stay in the user layer")
+        return []
+    for profile_id in expired:
+        write_debug_log(
+            f"vlm_config: catalog copy {profile_id!r} expired (re-listed in the catalog)")
+    return expired
+
+
+def ensure_catalog_copy(vlm_settings) -> str | None:
+    """選択中プロファイルが合成結果から消えていれば、控えから複写する（REQ-16）。
+
+    複写した profile_id を返す。対象外・控え無しなら None。
+    """
+    wanted = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+    if not wanted:
+        return None
+    if any(p.profile_id == wanted for p in all_profiles()):
+        return None
+    snapshot = _parse_snapshot(getattr(vlm_settings, "selected_profile_snapshot", ""))
+    if snapshot is None or snapshot.profile_id != wanted:
+        return None
+    users = load_user_profiles()
+    if any(d.get("profile_id") == wanted for d in users):
+        return None
+    users.append(profile_to_user_dict(snapshot, origin=CATALOG_COPY_ORIGIN))
+    if not save_user_profiles(users):
+        write_debug_log(f"vlm_config: could not write catalog copy for {wanted!r}")
+        return None
+    write_debug_log(
+        f"vlm_config: profile {wanted!r} disappeared from the catalog; copied it to "
+        f"{VLM_PROFILES_PATH.name} to keep the selection")
+    return wanted
+
+
+def update_selected_profile_snapshot(vlm_settings) -> bool:
+    """明示的に選択中のプロファイルの控えを更新する。変更があれば True。"""
+    wanted = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+    if not wanted:
+        return False
+    profile = resolve_model_profile(vlm_settings)
+    if profile is None or profile.profile_id != wanted:
+        return False
+    snapshot = snapshot_profile(profile)
+    if snapshot == getattr(vlm_settings, "selected_profile_snapshot", ""):
+        return False
+    vlm_settings.selected_profile_snapshot = snapshot
+    return True
+
+
+def reconcile_catalog_selection(vlm_settings) -> bool:
+    """カタログ合成後の選択状態を整合させる（起動時・採用時に呼ぶ）。
+
+    1. カタログへ再収録された複写を失効させる
+    2. 消えた選択中プロファイルを控えから複写する
+    3. 選択中プロファイルの控えを最新化する
+
+    合成処理自体（all_profiles）は読み取り専用のまま。設定の保存は呼び出し側が
+    行う。設定ファイルへ書く必要が生じたら True を返す。
+    """
+    expire_catalog_copies()
+    ensure_catalog_copy(vlm_settings)
+    return update_selected_profile_snapshot(vlm_settings)
 
 
 def new_profile_id(display_name: str = "") -> str:
@@ -482,58 +611,53 @@ def build_router_policy(vlm_settings) -> RouterPolicy:
     return RouterPolicy(
         execution_mode=parse_execution_mode(vlm_settings.execution_mode),
         selected_connection_id=(vlm_settings.selected_connection_id or None),
-        allow_declared_identity=not bool(getattr(vlm_settings, "strict_identity", False)),
+        # REQ-23: 別プロバイダーへの切替は利用者が明示的に有効化したときだけ。
+        allow_provider_fallback=bool(
+            getattr(vlm_settings, "provider_fallback", False)),
     )
 
 
+def default_model_profile(profiles: list[VlmModelProfile] | None = None
+                          ) -> VlmModelProfile | None:
+    """REQ-18: 合成後レジストリの並び順で最初の「選べる」プロファイル。
+
+    `active` かつ `vlm_capable` が真の binding を1つ以上持つもの。無ければ None
+    （「未選択」状態）。
+    """
+    for profile in (profiles if profiles is not None else all_profiles()):
+        if profile.status == "active" and profile.has_capable_binding():
+            return profile
+    return None
+
+
 def resolve_model_profile(vlm_settings):
-    by_id = {p.profile_id: p for p in all_profiles()}
-    profile = by_id.get(vlm_settings.model_profile_id)
+    """選択中プロファイルを合成結果から解決する（REQ-18 の既定解決を含む）。
+
+    - profile_id 完全一致
+    - 正規 ID / alias / binding の実 ID での照合（現行の resolve_alias 互換）
+    - どれも無ければ既定プロファイル、それも無ければ None（未選択）
+    """
+    profiles = all_profiles()
+    by_id = {p.profile_id: p for p in profiles}
+    wanted = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+    profile = by_id.get(wanted) if wanted else None
+    if profile is None and wanted:
+        profile = VlmModelRegistry(profiles).resolve_alias(wanted)
     if profile is None:
-        profile = default_registry().resolve_alias(vlm_settings.model_profile_id)
-    return _apply_verified_promotions(profile, vlm_settings) if profile is not None else None
+        profile = default_model_profile(profiles)
+    return profile
 
 
 def _binding_token(profile_id: str, provider_id: str) -> str:
     return f"{profile_id}:{provider_id}"
 
 
-def _apply_verified_promotions(profile, vlm_settings):
-    """`[Vlm] verified_bindings` に載っている binding を VERIFIED へ引き上げる。
-
-    出荷時 identity は控えめ（多くが DECLARED）なので、キー登録の軽量確認、接続診断の
-    フル PASS、認証済み429による到達確認、または1枚テスト成功で確認できた binding を
-    ここで昇格させる。
-    UNKNOWN のままにはしない（確認済みなので）。既に VERIFIED のものはそのまま。
-    """
-    verified = vlm_settings.verified_set()
-    if not verified:
-        return profile
-    changed = {}
-    for pid, binding in profile.bindings.items():
-        if (_binding_token(profile.profile_id, pid) in verified
-                and binding.identity_status is not ModelIdentityStatus.VERIFIED):
-            changed[pid] = dataclasses.replace(
-                binding, identity_status=ModelIdentityStatus.VERIFIED)
-        else:
-            changed[pid] = binding
-    return dataclasses.replace(profile, bindings=changed)
-
-
 def set_model_id_override(vlm_settings, provider_id: str, model_id: str,
                           *, profile_id: str | None = None) -> None:
     """内蔵経路のモデル ID を上書きする。空文字なら上書きを解除。
 
-    上書き先のモデル ID が変わったときは、その経路の「確認済み」状態
-    （`verified_bindings`）も一緒に落とす。`verified_bindings` のトークンは
-    `<profile>:<provider>` だけでモデル ID を含まないため、落とさないと
-    「モデル A で診断に通してから override を B へ差し替える」と、一度も試して
-    いない B が即 VERIFIED として扱われる。合成 binding（binding が無い経路の
-    override）では model_id が利用者の入力で変わるので、この取り違えが実際に
-    起きる（260922 レビュー指摘）。「厳格」モードは VERIFIED だけを通す設計なので、
-    ここを放置すると同一モデルの保証がそのまま破れる。
-
-    呼び出し側で `save_config(settings)` を実行して永続化すること。
+    上書きを消したときは、その経路の「ライブ一覧で画像対応を確認した」記録も
+    落とす。呼び出し側で `save_config(settings)` を実行して永続化すること。
     """
     key = f"{profile_id or vlm_settings.model_profile_id}:{provider_id}"
     m = vlm_settings.model_id_override_map()
@@ -546,11 +670,9 @@ def set_model_id_override(vlm_settings, provider_id: str, model_id: str,
     else:
         m.pop(key, None)
     vlm_settings.model_id_overrides = ",".join(f"{k}={v}" for k, v in sorted(m.items()))
-    if previous != model_id:
-        clear_binding_verified(vlm_settings, provider_id, profile_id=profile_id)
-        if not model_id:
-            # override 自体が消えたら、その能力記録も残さない。
-            mark_override_vlm_capable(vlm_settings, provider_id, "", profile_id=profile_id)
+    if previous != model_id and not model_id:
+        # override 自体が消えたら、その能力記録も残さない。
+        mark_override_vlm_capable(vlm_settings, provider_id, "", profile_id=profile_id)
 
 
 def vlm_capable_override_map(vlm_settings) -> dict[str, str]:
@@ -607,39 +729,6 @@ def restore_discovered_vlm_ids(vlm_settings) -> int:
     return restored
 
 
-def clear_binding_verified(vlm_settings, provider_id: str, *,
-                           profile_id: str | None = None) -> bool:
-    """この経路の「確認済み」状態を落とす。落とすものがあれば True。
-
-    呼び出し側で `save_config(settings)` を実行して永続化すること。
-    """
-    if not provider_id:
-        return False
-    token = _binding_token(profile_id or vlm_settings.model_profile_id, provider_id)
-    current = vlm_settings.verified_set()
-    if token not in current:
-        return False
-    current.discard(token)
-    vlm_settings.verified_bindings = ",".join(sorted(current))
-    return True
-
-
-def mark_binding_verified(vlm_settings, provider_id: str, *, profile_id: str | None = None) -> bool:
-    """軽量確認／接続診断／1枚テストが成功したときに呼ぶ。既に載っていれば False。
-
-    呼び出し側で `save_config(settings)` を実行して永続化すること。
-    """
-    if not provider_id:
-        return False
-    token = _binding_token(profile_id or vlm_settings.model_profile_id, provider_id)
-    current = vlm_settings.verified_set()
-    if token in current:
-        return False
-    current.add(token)
-    vlm_settings.verified_bindings = ",".join(sorted(current))
-    return True
-
-
 def _override_only_bindings(vlm_settings, model_profile) -> dict:
     """binding が無い provider に対する、検証済み手動 override の実行時 binding。
 
@@ -651,13 +740,10 @@ def _override_only_bindings(vlm_settings, model_profile) -> dict:
     （260922 PR#27 レビュー指摘）。ここで override を binding へ昇格させて、
     UI で押せる状態と実行できる状態を一致させる。
 
-    identity は DECLARED。UNKNOWN にすると select_candidates が
-    identity_unknown で無条件に落としてしまうし、利用者がライブのモデル一覧から
-    能動的に選んだ実在 ID なので「不明」ではない。ただし同一モデルである保証は
-    プロファイル側に無いので VERIFIED でもない（`verified_bindings` に載れば
-    _apply_verified_promotions 同様にここでも昇格させる）。「厳格」モードでは
-    DECLARED は候補から外れるが、その場合も not_verified として除外理由に載る
-    ので、黙って消えるのとは違う。
+    REQ-24: 同一性判定の撤去に合わせ、合成した override binding は
+    `vlm_capable=True` とする（利用者がライブの実在 VLM 一覧から能動的に選んだ
+    ID なので、画像入力＋テキスト出力は確認済みとして扱う）。合成そのものは
+    設定画面で押せる状態と実行できる状態を一致させるための部品なので残す。
     """
     if model_profile is None:
         return {}
@@ -665,7 +751,6 @@ def _override_only_bindings(vlm_settings, model_profile) -> dict:
                  if hasattr(vlm_settings, "model_id_override_map") else {})
     if not overrides:
         return {}
-    verified = vlm_settings.verified_set()
     out: dict[str, ModelBinding] = {}
     for provider_id in KNOWN_BUILTIN_PROVIDERS:
         if model_profile.binding_for(provider_id) is not None:
@@ -674,11 +759,8 @@ def _override_only_bindings(vlm_settings, model_profile) -> dict:
             _binding_token(model_profile.profile_id, provider_id), "") or "").strip()
         if not model_id or not is_vlm_model_id(model_profile, provider_id, model_id):
             continue
-        status = (ModelIdentityStatus.VERIFIED
-                  if _binding_token(model_profile.profile_id, provider_id) in verified
-                  else ModelIdentityStatus.DECLARED)
         out[provider_id] = ModelBinding(provider_id=provider_id, model_id=model_id,
-                                        identity_status=status, vlm_capable=True)
+                                        vlm_capable=True)
     return out
 
 

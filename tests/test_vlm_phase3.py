@@ -45,6 +45,9 @@ def _setup(tmpdir, existing_mode, placement, monkeypatch, existing_txt=None):
     # fixture needs multiple candidates regardless of the shipped
     # DEFAULT_VLM_CONNECTION_ORDER (now just "gemini").
     s.vlm.connection_order = "gemini,openrouter,cloudflare"
+    # このフィクスチャは「gemini が失敗して openrouter へ切り替わる」経路を使う。
+    # 切替は既定オフになったので、従来の意図を保つためここで有効化する（REQ-23）。
+    s.vlm.provider_fallback = True
     s.behavior.existing_file_mode = existing_mode
     s.caption.placement = placement
     for i in range(2):
@@ -52,12 +55,8 @@ def _setup(tmpdir, existing_mode, placement, monkeypatch, existing_txt=None):
     if existing_txt is not None:
         (tmpdir / "i0.txt").write_text(existing_txt, encoding="utf-8")
 
-    verified = {pid: dataclasses.replace(b, identity_status=M.ModelIdentityStatus.VERIFIED,
-                                         provider_constraint=None)
-                for pid, b in M.GEMMA_4_26B_A4B_IT.bindings.items()}
     monkeypatch.setattr(
-        vlm_config, "resolve_model_profile",
-        lambda v: dataclasses.replace(M.GEMMA_4_26B_A4B_IT, bindings=verified))
+        vlm_config, "resolve_model_profile", lambda v: M.GEMMA_4_26B_A4B_IT)
     monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "FAKEKEY")
     return s
 
@@ -102,8 +101,6 @@ def test_single_test_saves_to_txt(monkeypatch):
         w.batch_completed.connect(lambda lst: changes.extend(lst))
         shown = []
         w.single_test_result.connect(lambda cap, c, m: shown.append(cap))
-        verified = []
-        w.binding_verified.connect(lambda prov, prof: verified.append((prov, prof)))
         w.run_captioning()
     finally:
         T.execute_http = old
@@ -112,10 +109,6 @@ def test_single_test_saves_to_txt(monkeypatch):
     assert len(changes) == 1 and changes[0].previous_content == "old caption"
     # gemini's builtin protocol is gemini_generate_content; the mock returns OpenAI-shaped
     # JSON, so gemini fails to parse and the run succeeds via openrouter.
-    # REQ-F4: the recorded profile id is the one `_build_runtime` snapshotted at start
-    # (the resolved profile), not the live `[Vlm] model_profile_id` string. This fixture
-    # stubs resolve_model_profile() to the 26B profile.
-    assert verified == [("openrouter", "gemma-4-26b-a4b-it")], verified
     # the other image is untouched - single test only touches the selected one
     assert not (d / "i1.txt").exists()
     print("  single test writes the selected .txt + one undo FileChange: OK")
@@ -197,7 +190,8 @@ def test_settings_dialog_roundtrip(monkeypatch):
     from vlm_settings_dialog import VlmSettingsDialog
     from PySide6.QtCore import Qt
     dlg = VlmSettingsDialog(s, T2)
-    assert dlg.profile_combo.currentData() == "gemma-4-31b-it"
+    # REQ-18: 既定 ID は直書きせず、カタログ順で最初の選べるプロファイルになる。
+    assert dlg.profile_combo.currentData() == "gemma-4-26b-a4b-it"
     assert [dlg._route_rows[cid]["conn"].provider_id for cid in dlg._route_order[:5]] == [
         "gemini", "openrouter", "cloudflare", "groq", "nvidia"]
     assert dlg._route_rows["builtin-cloudflare"]["name"].text() == "Cloudflare"
@@ -220,26 +214,25 @@ def test_settings_dialog_roundtrip(monkeypatch):
         assert dlg._route_rows[cid]["enabled"].isChecked() is False
     assert "builtin-ovhcloud" not in dlg._route_rows
     dlg._on_cloudflare_verified("fedcba9876543210fedcba9876543210")
-    assert dlg.strict_check.isChecked() is False       # default off
-    dlg.strict_check.setChecked(True)
+    assert dlg.fallback_check.isChecked() is False       # default off
+    dlg.fallback_check.setChecked(True)
     dlg._on_save()
     assert s.vlm.execution_mode == "custom_single"
     assert s.vlm.max_output_tokens == 1500
     assert not hasattr(s.vlm, "free_only")
     assert s.vlm.cloudflare_account_id == "fedcba9876543210fedcba9876543210"
-    # Account-id confirmation is a models-list GET only, never a request to the
-    # profile's actual bound model - it must not mark that binding verified.
-    assert "gemma-4-31b-it:cloudflare" not in s.vlm.verified_set()
+    # Account-id confirmation is a models-list GET only and never verifies a binding.
+    assert not hasattr(s.vlm, "verified_set")
     assert s.vlm.language == "en"
-    assert s.vlm.strict_identity is True
+    assert s.vlm.provider_fallback is True
     dlg._on_anthropic_workspace_saved("wrkspc_test123")
     assert s.vlm.anthropic_workspace_id == "wrkspc_test123"
     assert A.load_settings(A.load_config()).vlm.anthropic_workspace_id == "wrkspc_test123"
 
     import vlm_config
-    assert vlm_config.build_router_policy(s.vlm).allow_declared_identity is False
-    s.vlm.strict_identity = False
-    assert vlm_config.build_router_policy(s.vlm).allow_declared_identity is True
+    assert vlm_config.build_router_policy(s.vlm).allow_provider_fallback is True
+    s.vlm.provider_fallback = False
+    assert vlm_config.build_router_policy(s.vlm).allow_provider_fallback is False
 
     # Pin profile-aware resolution for the catalog assertions without leaking it to
     # later tests.
@@ -283,7 +276,7 @@ def test_settings_dialog_roundtrip(monkeypatch):
         assert idx >= 0
         dlg.profile_combo.setCurrentIndex(idx)
         assert dlg._route_rows["builtin-anthropic"]["model_edit"].currentText() == model_id
-    print("  settings dialog round-trip (incl. strict_identity <-> allow_declared_identity): OK")
+    print("  settings dialog round-trip (incl. provider_fallback <-> allow_provider_fallback): OK")
 
 
 def test_settings_dialog_rejects_non_vlm_model():
@@ -545,7 +538,8 @@ def test_lightweight_confirmation_does_not_mark_binding_verified():
     try:
         assert not hasattr(dialog, "_on_api_key_binding_confirmed")
         dialog._on_cloudflare_verified("acct123")
-        assert "gemma-4-31b-it:cloudflare" not in settings.vlm.verified_set()
+        # REQ-24: VERIFIED の永続化導線は撤去された（診断結果からの昇格は無い）。
+        assert not hasattr(settings.vlm, "verified_set")
         assert settings.vlm.cloudflare_account_id == "acct123"
     finally:
         dialog.close()
@@ -908,19 +902,18 @@ def test_cancel_repersists_regular_fields_after_immediate_confirmation(tmp_path,
     settings = A.load_settings(A.get_default_config())
     dialog = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
     try:
-        assert settings.vlm.strict_identity is False
-        settings.vlm.strict_identity = True  # representative unsaved regular edit
-        # _on_cloudflare_verified persists immediately (account id), same as the
-        # old binding-confirmation path used to - a convenient trigger for
-        # "an immediate write already happened" independent of the regular edit above.
+        assert settings.vlm.provider_fallback is False
+        settings.vlm.provider_fallback = True  # representative unsaved regular edit
+        # _on_cloudflare_verified persists immediately (account id) - a convenient
+        # trigger for "an immediate write already happened" independent of the edit above.
         dialog._on_cloudflare_verified("acct123")
-        assert A.load_settings(A.load_config()).vlm.strict_identity is True
+        assert A.load_settings(A.load_config()).vlm.provider_fallback is True
         assert A.load_settings(A.load_config()).vlm.cloudflare_account_id == "acct123"
 
         dialog._restore_unsaved_vlm()
         reloaded = A.load_settings(A.load_config()).vlm
-        assert settings.vlm.strict_identity is False
-        assert reloaded.strict_identity is False
+        assert settings.vlm.provider_fallback is False
+        assert reloaded.provider_fallback is False
         assert reloaded.cloudflare_account_id == "acct123"
     finally:
         dialog.close()

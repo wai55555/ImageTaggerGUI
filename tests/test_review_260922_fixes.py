@@ -128,47 +128,43 @@ def test_close_event_waits_for_detached_threads():
 
 # --- [P1] override のモデルを変えたら検証済みを失効させる ---------------------------
 
-def test_changing_the_override_model_drops_the_verified_state():
+def test_changing_the_override_model_takes_effect_immediately():
+    """override のモデルを変えたら、次の合成では新しい ID が使われる。"""
     import vlm_config as CFG
-    import vlm_models as M
 
     s = _vlm_settings()
     profile = CFG.resolve_model_profile(s)
     CFG.set_model_id_override(s, "openai", "gpt-5.6-sol", profile_id=s.model_profile_id)
-    assert CFG.mark_binding_verified(s, "openai", profile_id=s.model_profile_id)
     bound = CFG.profile_with_override_bindings(s, profile).binding_for("openai")
-    assert bound.identity_status is M.ModelIdentityStatus.VERIFIED
+    assert bound.model_id == "gpt-5.6-sol"
+    assert bound.vlm_capable is True
 
-    # 別のモデルへ差し替えたら、検証済みは引き継がない。
     CFG.set_model_id_override(s, "openai", "gpt-5.6-luna", profile_id=s.model_profile_id)
-    assert "gemma-4-31b-it:openai" not in s.verified_set()
     rebound = CFG.profile_with_override_bindings(s, profile).binding_for("openai")
     assert rebound.model_id == "gpt-5.6-luna"
-    assert rebound.identity_status is M.ModelIdentityStatus.DECLARED, \
-        "一度も試していないモデルが VERIFIED になっている"
 
 
-def test_same_override_value_keeps_the_verified_state():
-    """同じIDで上書きし直しただけなら検証済みは消さない。"""
+def test_same_override_value_keeps_the_capability_state():
+    """同じIDで上書きし直しただけなら、ライブ一覧の能力確認は消さない。"""
     import vlm_config as CFG
 
     s = _vlm_settings()
     CFG.set_model_id_override(s, "openai", "gpt-5.6-sol", profile_id=s.model_profile_id)
-    CFG.mark_binding_verified(s, "openai", profile_id=s.model_profile_id)
+    CFG.mark_override_vlm_capable(s, "openai", "gpt-5.6-sol",
+                                  profile_id=s.model_profile_id)
     CFG.set_model_id_override(s, "openai", "gpt-5.6-sol", profile_id=s.model_profile_id)
-    assert "gemma-4-31b-it:openai" in s.verified_set()
+    assert CFG.vlm_capable_override_map(s) == {
+        f"{s.model_profile_id}:openai": "gpt-5.6-sol"}
 
 
-def test_clearing_the_override_drops_both_verified_and_capability():
+def test_clearing_the_override_drops_the_capability_state():
     import vlm_config as CFG
 
     s = _vlm_settings()
     CFG.set_model_id_override(s, "openai", "gpt-5.6-sol", profile_id=s.model_profile_id)
-    CFG.mark_binding_verified(s, "openai", profile_id=s.model_profile_id)
     CFG.mark_override_vlm_capable(s, "openai", "gpt-5.6-sol",
                                   profile_id=s.model_profile_id)
     CFG.set_model_id_override(s, "openai", "", profile_id=s.model_profile_id)
-    assert s.verified_set() == set()
     assert CFG.vlm_capable_override_map(s) == {}
 
 

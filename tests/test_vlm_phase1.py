@@ -31,23 +31,16 @@ def test_model_alias_and_identity():
     assert reg.resolve_alias("@cf/google/gemma-4-26b-a4b-it") is M.GEMMA_4_26B_A4B_IT
     assert reg.resolve_alias("totally-unknown") is None
 
-    verified = M.ModelBinding("x", "m", M.ModelIdentityStatus.VERIFIED)
-    assert verified.is_strict_fallback_eligible()
-
-    # provider_constraint present but not pinned -> VERIFIED downgraded to DECLARED
-    loose = M.ModelBinding("x", "m", M.ModelIdentityStatus.VERIFIED,
-                           M.ProviderConstraint(allowed_providers=(), allow_fallbacks=True))
-    assert loose.effective_identity_status() is M.ModelIdentityStatus.DECLARED
-    assert not loose.is_strict_fallback_eligible()
-
-    pinned = M.ModelBinding("x", "m", M.ModelIdentityStatus.VERIFIED,
-                            M.ProviderConstraint(allowed_providers=("prov-a",), allow_fallbacks=False))
-    assert pinned.is_strict_fallback_eligible()
-
-    assert M.parse_identity_status("garbage") is M.ModelIdentityStatus.UNKNOWN
-    assert not M.VlmModelProfile("p", "P", "m", quantization="unknown").quantization_is_strict()
-    assert M.GEMMA_4_26B_A4B_IT.quantization_is_strict()
-    print("  model alias + identity: OK")
+    # 同一性判定（VERIFIED）は廃止。出荷カタログの binding は vlm_capable=true。
+    binding = M.GEMMA_4_26B_A4B_IT.binding_for("gemini")
+    assert binding is not None and binding.vlm_capable is True
+    assert M.GEMMA_4_26B_A4B_IT.status == "active"
+    assert M.GEMMA_4_26B_A4B_IT.has_capable_binding()
+    # 未確認の binding だけを持つプロファイルは選択肢・既定の対象外になる。
+    unknown = M.VlmModelProfile("p", "P", "m", bindings={
+        "gemini": M.ModelBinding("gemini", "m")})
+    assert not unknown.has_capable_binding()
+    print("  model alias + capable bindings: OK")
 
 
 def test_prompt_building():
@@ -362,13 +355,6 @@ def test_atomic_save():
 
 def test_router_builtin_fallback():
     profile = M.GEMMA_4_26B_A4B_IT
-    # make all three bindings VERIFIED for this test
-    import dataclasses
-    verified_bindings = {pid: dataclasses.replace(b, identity_status=M.ModelIdentityStatus.VERIFIED,
-                                                  provider_constraint=None)
-                         for pid, b in profile.bindings.items()}
-    profile = dataclasses.replace(profile, bindings=verified_bindings)
-
     conns = {c.connection_id: c for c in C.default_builtin_connections()}
     has_auth = {cid: True for cid in conns}
 
@@ -387,43 +373,25 @@ def test_router_builtin_fallback():
     assert cs4.connection_ids == ["builtin-gemini", "builtin-cloudflare",
                                   "builtin-huggingface", "builtin-vercel"]
 
-    # shipped profile: bindings are DECLARED. Default policy allows DECLARED
-    # (user picks the services + order), so every configured binding qualifies.
-    cs5 = R.select_candidates(M.GEMMA_4_26B_A4B_IT, conns, pol, has_auth=has_auth)
-    assert cs5.connection_ids == ["builtin-gemini", "builtin-openrouter", "builtin-cloudflare",
-                                  "builtin-vercel"]
-
-    # strict opt-out: allow_declared_identity=False -> DECLARED excluded as before
-    strict = R.RouterPolicy(allow_declared_identity=False)
-    cs6 = R.select_candidates(M.GEMMA_4_26B_A4B_IT, conns, strict, has_auth=has_auth)
-    assert not cs6.has_candidates and cs6.rejected_reason == "no_verified_candidate"
-    assert cs6.excluded.get("builtin-gemini") == "not_verified"
-
-    # UNKNOWN identity is always excluded, even with allow_declared_identity=True
+    # 未確認（vlm_capable が真でない）binding は候補にしない（REQ-23）。
     import dataclasses as _dc
-    unknown = _dc.replace(M.GEMMA_4_26B_A4B_IT, bindings={
-        pid: _dc.replace(b, identity_status=M.ModelIdentityStatus.UNKNOWN, provider_constraint=None)
-        for pid, b in M.GEMMA_4_26B_A4B_IT.bindings.items()})
-    cs7 = R.select_candidates(unknown, conns, pol, has_auth=has_auth)
-    assert not cs7.has_candidates and cs7.excluded.get("builtin-gemini") == "identity_unknown"
-    assert "builtin-gemini=not_verified" in R.explain_candidate_failure(
-        "no_verified_candidate", {"builtin-gemini": "not_verified"})
+    unconfirmed = _dc.replace(profile, bindings={
+        pid: _dc.replace(b, vlm_capable=False) for pid, b in profile.bindings.items()})
+    cs5 = R.select_candidates(unconfirmed, conns, pol, has_auth=has_auth)
+    assert not cs5.has_candidates
+    assert cs5.excluded.get("builtin-gemini") == "vlm_capable_unconfirmed"
+    assert "builtin-gemini=vlm_capable_unconfirmed" in R.explain_candidate_failure(
+        cs5.rejected_reason, cs5.excluded)
     print("  router builtin_fallback: OK")
 
 
 def test_router_gemma31_gemini_verified_candidate():
-    import dataclasses
-
-    profile = dataclasses.replace(M.GEMMA_4_31B_IT, bindings={
-        pid: dataclasses.replace(binding,
-                                 identity_status=M.ModelIdentityStatus.VERIFIED,
-                                 provider_constraint=None)
-        for pid, binding in M.GEMMA_4_31B_IT.bindings.items()})
+    profile = M.GEMMA_4_31B_IT
     conns = {c.connection_id: c for c in C.default_builtin_connections()}
     has_auth = {cid: True for cid in conns}
     candidates = R.select_candidates(profile, conns, R.RouterPolicy(), has_auth=has_auth)
     assert "builtin-gemini" in candidates.connection_ids
-    print("  verified Gemma 4 31B Gemini route remains eligible: OK")
+    print("  Gemma 4 31B Gemini route remains eligible: OK")
 
 
 def test_router_custom_single():
@@ -606,34 +574,6 @@ def test_failed_undo_and_redo_remain_retryable():
     assert manager.redo_stack == [action]
 
 
-def test_verified_binding_promotion():
-    import dataclasses
-    import app_settings as A
-    import vlm_config as CFG
-
-    prof_id = M.GEMMA_4_26B_A4B_IT.profile_id
-    # REQ-1.8: 本物の設定 dataclass を使う（verified_set 等のパースをテスト側で
-    # 再実装しない。再実装すると本物のパーサが壊れてもテストは通ってしまう）。
-    vlm = A.Vlm(model_profile_id=prof_id)
-
-    # mark: adds a token, idempotent, keyed by profile:provider
-    assert CFG.mark_binding_verified(vlm, "gemini", profile_id=prof_id) is True
-    assert CFG.mark_binding_verified(vlm, "gemini", profile_id=prof_id) is False
-    assert vlm.verified_bindings == f"{prof_id}:gemini"
-
-    # resolve_model_profile promotes only the listed binding; others keep shipped status
-    prof = CFG.resolve_model_profile(vlm)
-    assert prof.bindings["gemini"].identity_status is M.ModelIdentityStatus.VERIFIED
-    assert prof.bindings["openrouter"].identity_status is M.ModelIdentityStatus.DECLARED
-
-    # strict router (allow_declared_identity=False) now keeps the promoted gemini, drops the rest
-    conns = {c.connection_id: c for c in C.default_builtin_connections()}
-    strict = R.RouterPolicy(allow_declared_identity=False)
-    cs = R.select_candidates(prof, conns, strict, has_auth={cid: True for cid in conns})
-    assert cs.connection_ids == ["builtin-gemini"], cs.connection_ids
-    print("  verified binding promotion: mark + resolve promote + strict router: OK")
-
-
 def test_multi_provider_profiles():
     import app_settings as A
     import vlm_config as CFG
@@ -683,7 +623,7 @@ def test_multi_provider_profiles():
     gemma = CFG.resolve_model_profile(_s("gemma-4-26b-a4b-it"))
     gemma_cm = CFG.build_connection_map(_s("gemma-4-26b-a4b-it"), gemma)
     assert gemma_cm["builtin-huggingface"].model_id == "google/gemma-4-26B-A4B-it"
-    assert gemma.bindings["huggingface"].identity_status is M.ModelIdentityStatus.UNKNOWN
+    assert gemma.bindings["huggingface"].vlm_capable is True
     assert "huggingface" not in CFG.ordered_builtin_provider_ids(_s("gemma-4-26b-a4b-it"), gemma)
     enabled_hf = _s("gemma-4-26b-a4b-it")
     enabled_hf.order_list = lambda: ["gemini", "openrouter", "cloudflare", "huggingface"]
@@ -827,7 +767,7 @@ def test_validated_override_route_is_executable_not_just_checkable():
     取得」で実在IDを選べばチェックを押せるのに、実行側はプロファイルの binding しか
     見ていなかった。結果、チェックして保存できるのに一度も試行されず、
     CandidateSet.excluded にも出てこない（＝ログからも理由が分からない）無言の
-    不一致になっていた。
+    不一致になっていた。同一性判定の撤去後も、合成部品そのものは残っている。
     """
     import dataclasses
     import app_settings as A
@@ -859,8 +799,8 @@ def test_validated_override_route_is_executable_not_just_checkable():
     synthesized = effective.binding_for("openai")
     assert synthesized is not None
     assert synthesized.model_id == "gpt-5.6-sol"
-    # UNKNOWN だと select_candidates が identity_unknown で無条件に落とすので DECLARED。
-    assert synthesized.identity_status is M.ModelIdentityStatus.DECLARED
+    # 合成した override は確認済み（vlm_capable=True）として扱う（REQ-24）。
+    assert synthesized.vlm_capable is True
     # 素のプロファイル側は変えない（設定画面の灰色表示・ツールチップを残すため）。
     assert profile.binding_for("openai") is None
 
@@ -871,17 +811,6 @@ def test_validated_override_route_is_executable_not_just_checkable():
         runtime_profile, connections, R.RouterPolicy(),
         has_auth={cid: True for cid in connections})
     assert "builtin-openai" in candidates.connection_ids, candidates.connection_ids
-
-    # 「厳格」モードでは DECLARED は候補外だが、黙って消えるのではなく理由が載る。
-    strict = R.select_candidates(
-        runtime_profile, connections, R.RouterPolicy(allow_declared_identity=False),
-        has_auth={cid: True for cid in connections})
-    assert strict.excluded.get("builtin-openai") == "not_verified"
-
-    # 1枚テスト成功などで verified_bindings に載れば、厳格モードでも通る。
-    settings.verified_bindings = "gemma-4-31b-it:openai"
-    promoted = CFG.profile_with_override_bindings(settings, profile)
-    assert promoted.binding_for("openai").identity_status is M.ModelIdentityStatus.VERIFIED
 
     # 非VLM（既知のテキスト専用）IDの override は合成しない。
     CFG.set_model_id_override(settings, "openai", "", profile_id="gemma-4-31b-it")
@@ -897,10 +826,13 @@ def test_default_vlm_profile_and_fallback_order():
     import vlm_config as CFG
 
     settings = A.load_settings(A.get_default_config())
-    assert settings.vlm.model_profile_id == "gemma-4-31b-it"
+    # REQ-18: 既定プロファイル ID の直書きは無い。未選択で起動し、合成後レジストリの
+    # 並び順で最初の active かつ vlm_capable な binding を持つものが既定になる。
+    assert settings.vlm.model_profile_id == ""
     assert settings.vlm.order_list() == ["gemini"]
     assert CFG.ordered_builtin_provider_ids(settings.vlm) == settings.vlm.order_list()
     profile = CFG.resolve_model_profile(settings.vlm)
+    assert profile is not None and profile.profile_id == "gemma-4-26b-a4b-it"
     connections = CFG.build_connection_map(settings.vlm, profile)
     assert connections["builtin-gemini"].enabled is True
     candidates = R.select_candidates(
@@ -908,7 +840,7 @@ def test_default_vlm_profile_and_fallback_order():
         has_auth={cid: True for cid in connections},
     )
     assert candidates.connection_ids[0] == "builtin-gemini"
-    print("  default VLM profile Gemma 4 31B IT; fallback order Gemini only: OK")
+    print("  default VLM profile resolved from catalog order; fallback order Gemini only: OK")
 
 
 def test_model_id_match_against_profile():
@@ -1100,7 +1032,6 @@ def test_user_defined_profiles(monkeypatch):
     assert "user-g3" in aps and CFG.is_user_profile("user-g3")
     p = aps["user-g3"]
     assert set(p.bindings) == {"gemini", "openrouter"}
-    assert p.bindings["gemini"].identity_status is M.ModelIdentityStatus.UNKNOWN
     assert p.bindings["gemini"].vlm_capable is True
     # Capability persisted in a user profile remains usable even when the
     # process-local discovered-model cache is empty after restart.

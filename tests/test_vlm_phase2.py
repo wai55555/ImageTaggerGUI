@@ -874,18 +874,15 @@ def test_worker_batch_with_mock(tmp_path, monkeypatch):
     s.behavior.existing_file_mode = "APPEND"
     s.caption.placement = "APPEND"
 
-    # make all three builtin bindings verified + provide fake auth + mock http.
-    # This test relies on gemini failing to parse the OpenAI-shaped mock body
-    # (gemini's real protocol expects a different JSON shape) and falling over to
-    # openrouter, which does parse it - so it needs multiple candidates regardless
-    # of the shipped DEFAULT_VLM_CONNECTION_ORDER (now just "gemini").
+    # provide fake auth + mock http. This test relies on gemini failing to parse
+    # the OpenAI-shaped mock body (gemini's real protocol expects a different JSON
+    # shape) and falling over to openrouter, which does parse it - so it needs
+    # multiple candidates and the cross-provider fallback enabled (default off).
     s.vlm.connection_order = "gemini,openrouter,cloudflare"
-    import vlm_models as M, dataclasses, vlm_secrets, vlm_config
-    verified = {pid: dataclasses.replace(b, identity_status=M.ModelIdentityStatus.VERIFIED, provider_constraint=None)
-               for pid, b in M.GEMMA_4_26B_A4B_IT.bindings.items()}
+    s.vlm.provider_fallback = True
+    import vlm_models as M, vlm_secrets, vlm_config
     monkeypatch.setattr(
-        vlm_config, "resolve_model_profile",
-        lambda v: dataclasses.replace(M.GEMMA_4_26B_A4B_IT, bindings=verified))
+        vlm_config, "resolve_model_profile", lambda v: M.GEMMA_4_26B_A4B_IT)
     monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "FAKEKEY")
 
     http_calls = []

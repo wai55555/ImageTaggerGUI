@@ -53,7 +53,8 @@ def test_shipped_grok_profiles() -> None:
     g = profiles["grok-4-6"]
     assert g.canonical_model_id == "grok-4.6"
     assert g.binding_for("xai").model_id == "grok-4.6"
-    assert g.quantization_is_strict()  # provider_managed
+    assert g.quantization == "provider_managed"
+    assert g.binding_for("xai").vlm_capable is True
     # 内蔵経路は xai 直販と OpenRouter。並び順がフォールバックの既定順・経路欄の
     # 表示順そのものなので、本家の xai が先で OpenRouter が次。
     assert list(g.bindings) == ["xai", "openrouter"]
