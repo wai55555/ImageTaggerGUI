@@ -775,3 +775,46 @@ def test_deleting_a_catalog_copy_does_not_recreate_it_next_startup(monkeypatch):
     # 次回起動相当の整合処理でも複写し直さない。
     CFG.reconcile_catalog_selection(settings)
     assert not any(d["profile_id"] == "user-copy" for d in CFG.load_user_profiles())
+
+
+def test_adoption_does_not_overwrite_the_previous_good_copy_with_a_broken_cache():
+    U.CACHE_PATH.write_text("{broken", encoding="utf-8")
+    _write(U.PREVIOUS_PATH, _catalog_dict(_profile("good-previous"), version="2027.6.1"))
+    settings = _settings()
+    result = U.fetch_and_adopt(
+        settings,
+        http_get=lambda *a, **k: _Response(200, _payload(version="2027.7.1")))
+    assert result.status == U.STATUS_ADOPTED
+    # 壊れていた現行キャッシュは previous へ移さない（正常な前回分を守る）。
+    previous, _ = M.read_catalog_file(U.PREVIOUS_PATH, app_version=constants.APP_VERSION)
+    assert previous.catalog_version == "2027.6.1"
+
+
+def test_saving_a_selection_updates_the_snapshot_for_a_later_adoption():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    settings = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        idx = dlg.profile_combo.findData("claude-opus-4-5")
+        dlg.profile_combo.setCurrentIndex(idx)
+        dlg._on_save()
+    finally:
+        dlg.close()
+    assert settings.vlm.model_profile_id == "claude-opus-4-5"
+    snapshot = CFG._parse_snapshot(settings.vlm.selected_profile_snapshot)
+    assert snapshot is not None and snapshot.profile_id == "claude-opus-4-5"
+
+    # その直後にカタログが消えても、保存済みの控えから複写できる。
+    remote, _ = M.catalog_from_mapping(_catalog_dict(
+        _profile("some-other-profile"),
+    ), app_version=constants.APP_VERSION)
+    original = M.bundled_catalog
+    M.bundled_catalog = lambda: remote
+    M.set_remote_catalog_layer(None)
+    try:
+        assert CFG.ensure_catalog_copy(settings.vlm) == "claude-opus-4-5"
+    finally:
+        M.bundled_catalog = original

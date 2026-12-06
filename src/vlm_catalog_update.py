@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from constants import APP_VERSION, WRITABLE_BASE_DIR
 from utils import write_debug_log
@@ -201,12 +202,25 @@ def _write_atomic(path: Path, payload: bytes) -> bool:
 
 
 def _promote_cache(payload: bytes) -> bool:
-    """採用済みファイルを現行キャッシュへ昇格し、直前の版を1世代保持する。"""
-    if CACHE_PATH.is_file() and not _write_atomic(PREVIOUS_PATH, CACHE_PATH.read_bytes()):
-        write_debug_log("vlm catalog: could not keep the previous good catalog")
-        # 現行を上書きする前に前回正常分を作れなかった場合、現行が壊れたときの
-        # 最後の砦が無くなる。今回の取得は採用しない（既存キャッシュで継続）。
-        return False
+    """採用済みファイルを現行キャッシュへ昇格し、直前の版を1世代保持する。
+
+    前回正常分として残すのは「検証を通過した現行キャッシュ」だけ。壊れた現行を
+    そのまま previous へ移すと、最後の砦（正常な前回分）を壊れた内容で上書きして
+    しまうため、検証できない場合は previous を触らない。
+    """
+    if CACHE_PATH.is_file():
+        current, _reason = read_catalog_file(CACHE_PATH, app_version=APP_VERSION)
+        if current is not None:
+            try:
+                previous_payload = CACHE_PATH.read_bytes()
+            except OSError as exc:
+                write_debug_log(f"vlm catalog: cannot read the current cache: {exc}")
+                return False
+            if not _write_atomic(PREVIOUS_PATH, previous_payload):
+                write_debug_log("vlm catalog: could not keep the previous good catalog")
+                # 現行を上書きする前に前回正常分を作れなかった場合、現行が壊れたときの
+                # 最後の砦が無くなる。今回の取得は採用しない（既存キャッシュで継続）。
+                return False
     return _write_atomic(CACHE_PATH, payload)
 
 
@@ -218,6 +232,10 @@ def fetch_and_adopt(vlm_settings, *, http_get=None) -> CatalogUpdateResult:
     """
     getter = http_get or _requests_get
     url = catalog_url(vlm_settings)
+    # REQ-6: 取得は単一の HTTPS URL から。設定で平文 URL を指されても通信しない。
+    if urlparse(url).scheme.lower() != "https":
+        return CatalogUpdateResult(STATUS_NETWORK_ERROR,
+                                   f"catalog URL must be https: {url}")
     headers = {"Accept": "application/json"}
     etag = str(getattr(vlm_settings, "catalog_etag", "") or "").strip()
     modified = str(getattr(vlm_settings, "catalog_last_modified", "") or "").strip()

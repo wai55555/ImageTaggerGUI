@@ -945,7 +945,7 @@ class VlmSettingsDialog(QDialog):
                 "Vlm", "Settings_Route_FetchModels_NoMatch",
                 profile=(profile.display_name if profile else self._vlm.model_profile_id))
         if new_ids:
-            # 出荷カタログ(_ALL_PROFILES / _KNOWN_VISION_MODEL_IDS)に未登録の
+            # 出荷カタログ（同梱＋採用済みリモート）と _KNOWN_VISION_MODEL_IDS に未登録の
             # VLM対応モデルが見つかった場合、自動でプロファイルへ追加はせず、通知だけ行う
             # (過去にGroqの偽バインディングを誤って登録した反省から、未検証IDの自動採用はしない)。
             status += " — " + self._t(
@@ -1648,6 +1648,12 @@ class VlmSettingsDialog(QDialog):
         before = {name: getattr(v, name) for name in pending}
         for name, value in pending.items():
             setattr(v, name, value)
+        # REQ-16: 選択中プロファイルの控えを、選択の保存と同時に更新する。起動時・
+        # カタログ採用時だけでなく、選択直後にカタログが消えた場合にも複写できる。
+        previous_snapshot = v.selected_profile_snapshot
+        if vlm_config.update_selected_profile_snapshot(v):
+            pending["selected_profile_snapshot"] = v.selected_profile_snapshot
+            before["selected_profile_snapshot"] = previous_snapshot
         saved = vlm_config.save_settings_transaction(
             self._custom_connections,
             config_path=app_settings.CONFIG_PATH,
