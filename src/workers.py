@@ -841,9 +841,18 @@ class VlmCatalogUpdateWorker(QObject):
         # ダイアログ内の一時選択ではなく、保存済みの選択で整合処理を行う。
         self._selection_id = selection_id
         self._stop_event = threading.Event()
+        self._http_session = None
 
     def stop(self):
         self._stop_event.set()
+        # Best effort: closing the session can break a blocked socket read so the
+        # worker returns promptly instead of waiting for the full read timeout.
+        session = self._http_session
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001 - stop must never raise
+                pass
 
     def is_stopped(self) -> bool:
         return self._stop_event.is_set()
@@ -851,14 +860,22 @@ class VlmCatalogUpdateWorker(QObject):
     @Slot()
     def run(self):
         import vlm_catalog_update
+        self._http_session = requests.Session()
         try:
             result = vlm_catalog_update.fetch_and_adopt(
                 self._vlm, url=self._url, should_stop=self.is_stopped,
-                selection_id=self._selection_id)
+                selection_id=self._selection_id,
+                http_session=self._http_session)
         except Exception as exc:  # noqa: BLE001 - last-resort guard
             write_debug_log(f"VlmCatalogUpdateWorker: unexpected {exc!r}")
             result = vlm_catalog_update.CatalogUpdateResult(
                 vlm_catalog_update.STATUS_NETWORK_ERROR, repr(exc))
+        finally:
+            try:
+                self._http_session.close()
+            except Exception:  # noqa: BLE001 - shutdown cleanup
+                pass
+            self._http_session = None
         self.finished.emit(result)
 
 

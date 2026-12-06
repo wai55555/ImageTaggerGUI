@@ -314,6 +314,7 @@ def test_fetch_adopts_a_newer_catalog_and_keeps_the_previous_generation():
 def test_304_updates_the_success_time_and_keeps_the_cache():
     # 起動時に採用済みキャッシュがある状況（304 はその維持）。
     M.set_remote_catalog_layer(M.VlmCatalog(catalog_version="2026.12.1"))
+    _write(U.CACHE_PATH, _catalog_dict(_profile("cached"), version="2026.12.1"))
     settings = _settings(catalog_last_success="",
                          catalog_etag='"abc"',
                          catalog_etag_version="2026.12.1",
@@ -772,6 +773,7 @@ def test_deleting_a_catalog_copy_does_not_recreate_it_next_startup(monkeypatch):
         dlg._del_profile()
         assert settings.vlm.selected_profile_snapshot == ""
         assert settings.vlm.model_profile_id != "user-copy"
+        assert dlg._profile_selection_changed is False
     finally:
         dlg.close()
     assert not any(d["profile_id"] == "user-copy" for d in CFG.load_user_profiles())
@@ -807,6 +809,7 @@ def test_saving_a_selection_updates_the_snapshot_for_a_later_adoption():
         idx = dlg.profile_combo.findData("claude-opus-4-5")
         dlg.profile_combo.setCurrentIndex(idx)
         dlg._on_save()
+        assert dlg._dialog_saved is True
     finally:
         dlg.close()
     assert settings.vlm.model_profile_id == "claude-opus-4-5"
@@ -1076,6 +1079,7 @@ def test_304_validators_survive_a_config_round_trip(tmp_path, monkeypatch):
     assert reloaded.vlm.catalog_last_modified.startswith("Wed,")
 
     M.set_remote_catalog_layer(M.VlmCatalog(catalog_version="2026.12.1"))
+    _write(U.CACHE_PATH, _catalog_dict(_profile("cached"), version="2026.12.1"))
     sent = {}
 
     def fake_get(url, *, headers, timeout):
@@ -1129,7 +1133,8 @@ def test_adoption_reconciles_the_saved_selection_not_a_dialog_preview():
     assert result.status == U.STATUS_ADOPTED
     ids = [d.get("profile_id") for d in CFG.load_user_profiles()]
     assert "saved-profile" in ids
-    assert "preview-profile" not in ids
+    snapshot = CFG._parse_snapshot(settings.selected_profile_snapshot)
+    assert snapshot is not None and snapshot.profile_id == "saved-profile"
 
 
 def test_profile_transaction_serializes_read_modify_write():
@@ -1192,6 +1197,7 @@ def test_saving_with_an_empty_selection_does_not_pin_the_displayed_default():
     dlg = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
     try:
         dlg._on_save()
+        assert dlg._dialog_saved is True
     finally:
         dlg.close()
     assert settings.vlm.model_profile_id == ""
@@ -1215,7 +1221,49 @@ def test_catalog_copy_keeps_a_changed_unconfirmed_binding_unconfirmed():
     finally:
         dlg.close()
     assert result is not None
+    assert result["bindings"]["gemini"]["model_id"] == "gemma-4-31b-it"
     assert result["bindings"]["gemini"]["vlm_capable"] is False
+
+
+def test_catalog_copy_without_a_capability_key_stays_unconfirmed():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from vlm_profile_editor import ProfileEditorDialog
+
+    src = {"profile_id": "user-copy", "display_name": "Copy",
+           "canonical_model_id": "gemma-4-26b-a4b-it",
+           "origin": M.CATALOG_COPY_ORIGIN,
+           "bindings": {"gemini": {"model_id": "gemma-4-26b-a4b-it"}}}
+    dlg = ProfileEditorDialog(lambda sec, key, **kw: key, src)
+    try:
+        dlg._on_save()
+        result = dlg.result_profile()
+    finally:
+        dlg.close()
+    assert result is not None
+    assert result["bindings"]["gemini"]["vlm_capable"] is False
+
+
+def test_catalog_copy_with_a_confirmed_binding_can_promote_a_changed_row():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from vlm_profile_editor import ProfileEditorDialog
+
+    src = {"profile_id": "user-copy", "display_name": "Copy",
+           "canonical_model_id": "gemma-4-26b-a4b-it",
+           "origin": M.CATALOG_COPY_ORIGIN,
+           "bindings": {"gemini": {"model_id": "gemma-4-26b-a4b-it",
+                                    "vlm_capable": True}}}
+    dlg = ProfileEditorDialog(lambda sec, key, **kw: key, src)
+    try:
+        dlg._rows["gemini"]["mid"].setCurrentText("gemma-4-31b-it")
+        dlg._on_save()
+        result = dlg.result_profile()
+    finally:
+        dlg.close()
+    assert result is not None
+    assert result["bindings"]["gemini"]["model_id"] == "gemma-4-31b-it"
+    assert result["bindings"]["gemini"]["vlm_capable"] is True
 
 
 # --- REQ-19: catalog-listed unconfirmed IDs are not "new" --------------------
@@ -1237,9 +1285,15 @@ def test_startup_auto_fetch_wiring_respects_the_auto_update_switch(monkeypatch):
     settings = A.load_settings(A.get_default_config())
     settings.vlm.catalog_auto_update = False
     window = SimpleNamespace(_catalog_thread=None, settings=settings)
+    checked = []
+    monkeypatch.setattr(U, "auto_fetch_allowed", lambda: True)
+    original_should_fetch = U.should_fetch
+    monkeypatch.setattr(U, "should_fetch",
+                        lambda s: checked.append(1) or original_should_fetch(s))
 
     main_window.MainWindow._maybe_fetch_vlm_catalog(window)
 
+    assert checked == [1]
     assert window._catalog_thread is None
 
 
@@ -1270,3 +1324,316 @@ def test_fetch_returns_skipped_when_cancelled_after_the_response():
                                should_stop=lambda: stopped["value"])
     assert result.status == U.STATUS_SKIPPED
     assert not U.CACHE_PATH.exists()
+
+
+# --- REQ-7/REQ-9: validator generation, 304 guard and disk cache checks -------
+
+def test_validators_are_not_sent_for_a_different_generation():
+    M.set_remote_catalog_layer(M.VlmCatalog(catalog_version="2026.12.1"))
+    _write(U.CACHE_PATH, _catalog_dict(_profile("cached"), version="2026.12.1"))
+    settings = _settings(catalog_etag='"old"', catalog_etag_version="2027.1.1",
+                         catalog_last_modified="Wed, 01 Jan 2027 00:00:00 GMT")
+    sent = {}
+
+    def fake_get(url, *, headers, timeout):
+        sent.update(headers)
+        return _Response(200, _payload(version="2027.2.1"))
+
+    assert U.fetch_and_adopt(settings, http_get=fake_get).status == U.STATUS_ADOPTED
+    assert "If-None-Match" not in sent
+    assert "If-Modified-Since" not in sent
+
+
+def test_304_without_validators_is_not_treated_as_success():
+    settings = _settings(catalog_last_success="old")
+    result = U.fetch_and_adopt(
+        settings, http_get=lambda *a, **k: _Response(304))
+    assert result.status == U.STATUS_NETWORK_ERROR
+    assert settings.catalog_last_success == "old"
+
+
+def test_corrupt_cache_after_startup_does_not_send_validators():
+    M.set_remote_catalog_layer(M.VlmCatalog(catalog_version="2026.12.1"))
+    _write(U.CACHE_PATH, _catalog_dict(_profile("cached"), version="2026.12.1"))
+    settings = _settings(catalog_etag='"old"', catalog_etag_version="2026.12.1",
+                         catalog_last_modified="Wed, 01 Jan 2027 00:00:00 GMT")
+    U.CACHE_PATH.write_text("{broken", encoding="utf-8")
+    sent = {}
+
+    def fake_get(url, *, headers, timeout):
+        sent.update(headers)
+        return _Response(200, _payload(version="2027.2.1"))
+
+    assert U.fetch_and_adopt(settings, http_get=fake_get).status == U.STATUS_ADOPTED
+    assert "If-None-Match" not in sent
+
+
+def test_not_newer_without_headers_keeps_the_existing_validators():
+    M.set_remote_catalog_layer(M.VlmCatalog(catalog_version="2026.12.1"))
+    _write(U.CACHE_PATH, _catalog_dict(_profile("cached"), version="2026.12.1"))
+    settings = _settings(catalog_etag='"old"',
+                         catalog_etag_version="2026.12.1",
+                         catalog_last_modified="Wed, 01 Jan 2027 00:00:00 GMT")
+
+    result = U.fetch_and_adopt(
+        settings,
+        http_get=lambda *a, **k: _Response(
+            200, json.dumps(_catalog_dict(_profile("cached"),
+                                          version="2026.12.1")).encode("utf-8")),
+    )
+    assert result.status == U.STATUS_NOT_NEWER
+    assert settings.catalog_etag == '"old"'
+    assert settings.catalog_last_modified.startswith("Wed,")
+
+
+def test_same_version_with_headers_refreshes_the_validators():
+    M.set_remote_catalog_layer(M.VlmCatalog(catalog_version="2026.12.1"))
+    _write(U.CACHE_PATH, _catalog_dict(_profile("cached"), version="2026.12.1"))
+    settings = _settings(catalog_etag='"old"',
+                         catalog_etag_version="2026.12.1",
+                         catalog_last_modified="Wed, 01 Jan 2027 00:00:00 GMT")
+
+    result = U.fetch_and_adopt(
+        settings,
+        http_get=lambda *a, **k: _Response(
+            200, json.dumps(_catalog_dict(_profile("cached"),
+                                          version="2026.12.1")).encode("utf-8"),
+            {"ETag": '"new"', "Last-Modified": "Thu, 02 Jan 2027 00:00:00 GMT"}),
+    )
+    assert result.status == U.STATUS_NOT_NEWER
+    assert settings.catalog_etag == '"new"'
+    assert settings.catalog_last_modified.startswith("Thu,")
+
+
+# --- REQ-7/REQ-9: generation mismatch while restoring a cache ----------------
+
+def test_cache_restore_with_a_different_validator_generation_clears_it():
+    _write(U.CACHE_PATH, _catalog_dict(_profile("cache"), version="2027.2.1"))
+    settings = _settings(catalog_etag='"v3"', catalog_etag_version="2027.3.1",
+                         catalog_last_modified="Wed, 01 Jan 2027 00:00:00 GMT",
+                         catalog_last_success="2027-01-01T00:00:00+00:00")
+
+    changed = U.load_startup_catalog(settings)
+
+    assert changed is True
+    assert M.remote_catalog_layer().catalog_version == "2027.2.1"
+    assert settings.catalog_etag == ""
+    assert settings.catalog_etag_version == ""
+    assert settings.catalog_last_success == ""
+
+
+# --- REQ-6/REQ-7: total deadline through the real fetch path -----------------
+
+class _SlowStream:
+    def __init__(self):
+        self.status_code = 200
+        self.headers = {}
+
+    def iter_content(self, chunk_size=65536):
+        for _ in range(10):
+            time.sleep(0.02)
+            yield b"x"
+
+
+def test_fetch_enforces_the_total_deadline_against_a_slow_stream(monkeypatch):
+    monkeypatch.setattr(U, "CATALOG_TOTAL_DEADLINE_S", 0.01)
+    result = U.fetch_and_adopt(
+        _settings(), http_get=lambda *a, **k: _SlowStream())
+    assert result.status == U.STATUS_NETWORK_ERROR
+    assert "deadline" in result.detail
+
+
+# --- REQ-16: snapshot fields and production transactions ---------------------
+
+def test_snapshot_keeps_status_and_successor_fields():
+    profile = M.VlmModelProfile(
+        profile_id="old-model", display_name="Old", canonical_model_id="old-model",
+        base_model="old-model", status="deprecated", successor_profile_id="new-model",
+        bindings={"gemini": M.ModelBinding("gemini", "old-model", True)},
+    )
+    restored = CFG._parse_snapshot(CFG.snapshot_profile(profile))
+    assert restored is not None
+    assert restored.status == "deprecated"
+    assert restored.successor_profile_id == "new-model"
+
+
+def test_profile_production_paths_use_the_profile_transaction(monkeypatch):
+    from contextlib import contextmanager
+
+    entered = []
+    @contextmanager
+    def fake_transaction():
+        entered.append(1)
+        yield
+
+    monkeypatch.setattr(CFG, "user_profiles_transaction", fake_transaction)
+    CFG.expire_catalog_copies()
+    settings = _settings(model_profile_id="gone")
+    settings.selected_profile_snapshot = _snapshot_for("gone")
+    CFG.ensure_catalog_copy(settings)
+    assert entered
+
+
+# --- REQ-16: dialog/display consistency and close-time cancellation ----------
+
+def test_dialog_shows_a_snapshot_resolved_profile():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.model_profile_id = "gone-profile"
+    settings.vlm.selected_profile_snapshot = _snapshot_for("gone-profile")
+    dlg = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        ids = [dlg.profile_combo.itemData(i) for i in range(dlg.profile_combo.count())]
+        assert "gone-profile" in ids
+        assert dlg.profile_combo.currentData() == "gone-profile"
+    finally:
+        dlg.close()
+
+
+def test_dialog_close_stops_and_detaches_the_catalog_worker(monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    import worker_host
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    class Signal:
+        def disconnect(self):
+            pass
+    class Thread:
+        def __init__(self):
+            self.running = True
+            self.quit_called = False
+            self.parent = "dialog"
+        def isRunning(self):
+            return self.running
+        def quit(self):
+            self.quit_called = True
+        def setParent(self, parent):
+            self.parent = parent
+    class Worker:
+        def __init__(self):
+            self.finished = Signal()
+            self.stopped = False
+        def stop(self):
+            self.stopped = True
+
+    settings = A.load_settings(A.get_default_config())
+    dialog = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    thread, worker = Thread(), Worker()
+    detached = []
+    monkeypatch.setattr(worker_host, "detach_running_thread",
+                        lambda t, w: detached.append((t, w)))
+    dialog._catalog_thread = thread
+    dialog._catalog_worker = worker
+    try:
+        dialog.reject()
+        assert worker.stopped and thread.quit_called
+        assert dialog._catalog_thread is None
+        assert detached == [(thread, worker)]
+    finally:
+        dialog.setEnabled(True)
+        dialog._catalog_thread = None
+        dialog._catalog_worker = None
+        dialog.close()
+
+
+def test_startup_fetch_passes_the_saved_selection(monkeypatch):
+    from types import SimpleNamespace
+    import main_window
+
+    class Signal:
+        def connect(self, slot):
+            pass
+    class Thread:
+        def __init__(self):
+            self.started = Signal()
+            self.finished = Signal()
+            self.started_flag = False
+        def start(self):
+            self.started_flag = True
+        def quit(self):
+            pass
+        def isRunning(self):
+            return self.started_flag
+        def deleteLater(self):
+            pass
+    class Worker:
+        def __init__(self, settings, url="", selection_id=None):
+            self.finished = Signal()
+            self.selection_id = selection_id
+        def moveToThread(self, thread):
+            pass
+        def run(self):
+            pass
+        def deleteLater(self):
+            pass
+
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.model_profile_id = "saved-profile"
+    monkeypatch.setattr(main_window, "QThread", Thread)
+    monkeypatch.setattr(main_window, "VlmCatalogUpdateWorker", Worker)
+    monkeypatch.setattr(U, "auto_fetch_allowed", lambda: True)
+    monkeypatch.setattr(U, "should_fetch", lambda s: True)
+    window = SimpleNamespace(
+        _catalog_thread=None, settings=settings,
+        _on_vlm_catalog_finished=lambda result: None,
+        _on_vlm_catalog_cleanup=lambda: None,
+    )
+
+    main_window.MainWindow._maybe_fetch_vlm_catalog(window)
+
+    assert isinstance(window._catalog_thread, Thread)
+    assert window._catalog_thread.started_flag
+    assert window._catalog_worker.selection_id == "saved-profile"
+
+
+def test_content_length_above_limit_is_rejected_before_reading():
+    class Huge:
+        status_code = 200
+        headers = {"Content-Length": str(U.MAX_CATALOG_BYTES + 1)}
+        def iter_content(self, chunk_size=65536):
+            raise AssertionError("body must not be read after a too-large Content-Length")
+    result = U.fetch_and_adopt(_settings(), http_get=lambda *a, **k: Huge())
+    assert result.status == U.STATUS_INVALID
+
+
+def test_restoring_unsaved_settings_keeps_the_validator_generation():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.catalog_etag = "new"
+    settings.vlm.catalog_etag_version = "2027.9.1"
+    dlg = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        dlg._vlm_before_dialog.catalog_etag = "old"
+        dlg._vlm_before_dialog.catalog_etag_version = "2026.12.1"
+        dlg._immediate_settings_saved = True
+        dlg._restore_unsaved_vlm()
+        assert settings.vlm.catalog_etag == "new"
+        assert settings.vlm.catalog_etag_version == "2027.9.1"
+    finally:
+        dlg._immediate_settings_saved = False
+        dlg.close()
+
+
+def test_catalog_worker_stop_closes_its_http_session():
+    from PySide6.QtCore import QCoreApplication
+    QCoreApplication.instance() or QCoreApplication([])
+    from workers import VlmCatalogUpdateWorker
+
+    class Session:
+        def __init__(self):
+            self.closed = False
+        def close(self):
+            self.closed = True
+
+    worker = VlmCatalogUpdateWorker(_settings())
+    session = Session()
+    worker._http_session = session
+    worker.stop()
+    assert session.closed

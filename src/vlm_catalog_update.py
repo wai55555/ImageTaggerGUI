@@ -125,8 +125,9 @@ def should_fetch(vlm_settings, *, now: datetime | None = None) -> bool:
     """起動時に自動取得を走らせるか（REQ-7/REQ-11）。
 
     - 自動更新がオフなら常に False（手動確認だけが取得経路）
-    - 採用済みキャッシュが無ければ TTL に関わらず True
+    - 最終成功時刻が無ければ True
     - 最終取得成功から TTL を超えていれば True（未来の時刻・壊れた値も取得対象）
+    - リモート層の有無だけでは決めない（同梱カタログのみでも TTL を守る）
     長時間起動したままの再取得は行わない（判定は起動時の1回だけ）。
     """
     if not bool(getattr(vlm_settings, "catalog_auto_update", True)):
@@ -202,15 +203,23 @@ def _local_catalog_versions() -> list[str]:
     return versions
 
 
-def _requests_get(url: str, *, headers: dict, timeout: tuple[float, float]):
+def _requests_get(url: str, *, headers: dict, timeout: tuple[float, float],
+                  session=None):
     import requests
 
     # stream=True: 本文は _read_limited_body が上限付きで読む。
+    if session is not None:
+        return session.get(url, headers=headers, timeout=timeout, stream=True)
     return requests.get(url, headers=headers, timeout=timeout, stream=True)
 
 
 def _check_abort(*, deadline: float | None, should_stop) -> None:
-    """Raise when the caller asked to stop or the total deadline passed."""
+    """Raise when the caller asked to stop or the total deadline passed.
+
+    Checks run between operations, so a single blocking socket read (up to the
+    per-read timeout) can overshoot the deadline by that read; the total deadline
+    prevents unbounded slow-drip responses, not the individual read timeout.
+    """
     if should_stop is not None and should_stop():
         raise _FetchAborted(STATUS_SKIPPED, "catalog fetch cancelled")
     if deadline is not None and time.monotonic() >= deadline:
@@ -250,6 +259,34 @@ def _header(response, name: str) -> str:
         lowered = {str(k).lower(): v for k, v in dict(headers).items()}
         value = lowered.get(name.lower())
     return str(value or "")
+
+
+def _close_response(response) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - closing must never break the loader
+            pass
+
+
+def _content_length(response) -> int | None:
+    raw = _header(response, "Content-Length").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _cache_matches_adopted(adopted: VlmCatalog | None) -> bool:
+    """The disk cache must still describe the in-memory adopted generation."""
+    if adopted is None:
+        return False
+    cache, _reason = read_catalog_file(CACHE_PATH, app_version=APP_VERSION)
+    return cache is not None and cache.catalog_version == adopted.catalog_version
 
 
 def _write_atomic(path: Path, payload: bytes) -> bool:
@@ -311,7 +348,8 @@ def _promote_cache(payload: bytes) -> bool:
 def fetch_and_adopt(vlm_settings, *, http_get=None,
                     url: str | None = None,
                     should_stop=None,
-                    selection_id: str | None = None) -> CatalogUpdateResult:
+                    selection_id: str | None = None,
+                    http_session=None) -> CatalogUpdateResult:
     """カタログを取得し、検証を通った新しい版だけを採用する（REQ-4/REQ-7/REQ-9）。
 
     検証で不採用だった場合・通信失敗では最終取得成功時刻を更新しない。
@@ -337,7 +375,8 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
     # 前回正常分で復旧した直後などに古い ETag を送ると、304 で壊れた現行
     # キャッシュのまま固定化されてしまう。
     validators_match = (adopted_now is not None
-                        and validator_version == adopted_now.catalog_version)
+                        and validator_version == adopted_now.catalog_version
+                        and _cache_matches_adopted(adopted_now))
     etag = str(getattr(vlm_settings, "catalog_etag", "") or "").strip()
     modified = str(getattr(vlm_settings, "catalog_last_modified", "") or "").strip()
     if validators_match and etag:
@@ -347,9 +386,16 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
     sent_conditional = "If-None-Match" in headers or "If-Modified-Since" in headers
 
     try:
-        response = getter(url, headers=headers,
-                          timeout=(_CONNECT_TIMEOUT_S, _READ_TIMEOUT_S))
+        if http_get is None and http_session is not None:
+            response = _requests_get(
+                url, headers=headers, timeout=(_CONNECT_TIMEOUT_S, _READ_TIMEOUT_S),
+                session=http_session)
+        else:
+            response = getter(url, headers=headers,
+                              timeout=(_CONNECT_TIMEOUT_S, _READ_TIMEOUT_S))
     except Exception as exc:  # noqa: BLE001 - 失敗は既存キャッシュで継続
+        if should_stop is not None and should_stop():
+            return CatalogUpdateResult(STATUS_SKIPPED, "catalog fetch cancelled")
         write_debug_log(f"vlm catalog: fetch failed: {type(exc).__name__}: {exc}")
         return CatalogUpdateResult(STATUS_NETWORK_ERROR,
                                    f"{type(exc).__name__}: {exc}")
@@ -358,41 +404,57 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
     # 追従して平文で取得しない。
     final_url = str(getattr(response, "url", "") or url)
     if urlparse(final_url).scheme.lower() != "https":
+        _close_response(response)
         return CatalogUpdateResult(STATUS_NETWORK_ERROR,
                                    f"catalog redirect is not https: {final_url}")
 
     try:
         _check_abort(deadline=deadline, should_stop=should_stop)
     except _FetchAborted as exc:
+        _close_response(response)
         return CatalogUpdateResult(exc.status, exc.detail)
     status_code = int(getattr(response, "status_code", 0) or 0)
     if status_code == 304:
         if not sent_conditional:
             # A proxy/fixture returning 304 without a validator cannot prove the
             # cache is current; do not treat it as a successful check.
+            _close_response(response)
             return CatalogUpdateResult(STATUS_NETWORK_ERROR,
                                        "unexpected 304 without validators")
-        vlm_settings.catalog_last_success = _now_iso()
+        with _ADOPT_LOCK:
+            vlm_settings.catalog_last_success = _now_iso()
+        _close_response(response)
         return CatalogUpdateResult(STATUS_UNCHANGED)
     if status_code != 200:
         detail = f"HTTP {status_code}"
         write_debug_log(f"vlm catalog: fetch failed: {detail}")
+        _close_response(response)
         return CatalogUpdateResult(STATUS_NETWORK_ERROR, detail)
 
+    content_length = _content_length(response)
+    if content_length is not None and content_length > MAX_CATALOG_BYTES:
+        write_debug_log(
+            f"vlm catalog: Content-Length {content_length} exceeds {MAX_CATALOG_BYTES}; ignored")
+        _close_response(response)
+        return CatalogUpdateResult(STATUS_INVALID, "response body is too large")
     try:
         payload = _read_limited_body(response, deadline=deadline,
                                       should_stop=should_stop)
     except _FetchAborted as exc:
         write_debug_log(f"vlm catalog: fetch aborted: {exc.detail}")
+        _close_response(response)
         return CatalogUpdateResult(exc.status, exc.detail)
     except Exception as exc:  # noqa: BLE001 - 読めない応答は既存カタログで継続
         write_debug_log(f"vlm catalog: cannot read the response body: {exc}")
+        _close_response(response)
         return CatalogUpdateResult(STATUS_NETWORK_ERROR,
                                    f"{type(exc).__name__}: {exc}")
     if payload is None:
         write_debug_log(
             f"vlm catalog: response exceeds {MAX_CATALOG_BYTES} bytes; ignored")
+        _close_response(response)
         return CatalogUpdateResult(STATUS_INVALID, "response body is too large")
+    _close_response(response)
     try:
         _check_abort(deadline=deadline, should_stop=should_stop)
     except _FetchAborted as exc:
@@ -415,6 +477,7 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
             _check_abort(deadline=deadline, should_stop=should_stop)
         except _FetchAborted as exc:
             return CatalogUpdateResult(exc.status, exc.detail)
+        adopted_now = remote_catalog_layer()
         if not catalog_is_newer(catalog, _local_catalog_versions()):
             detail = (f"catalog_version {catalog.catalog_version} is not newer than "
                       f"the local catalog")
@@ -423,9 +486,14 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
             # Keep its validators so a later 304 can refresh last_success without
             # re-downloading the body, but don't claim a newer adoption.
             if adopted_now is not None and catalog.catalog_version == adopted_now.catalog_version:
-                vlm_settings.catalog_etag = _header(response, "ETag")
-                vlm_settings.catalog_last_modified = _header(response, "Last-Modified")
-                vlm_settings.catalog_etag_version = catalog.catalog_version
+                etag = _header(response, "ETag")
+                modified = _header(response, "Last-Modified")
+                if etag:
+                    vlm_settings.catalog_etag = etag
+                if modified:
+                    vlm_settings.catalog_last_modified = modified
+                if etag or modified:
+                    vlm_settings.catalog_etag_version = catalog.catalog_version
             return CatalogUpdateResult(STATUS_NOT_NEWER, detail,
                                        catalog.catalog_version, catalog.updated_at)
 

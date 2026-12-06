@@ -705,9 +705,17 @@ class VlmSettingsDialog(QDialog):
             default = vlm_config.default_model_profile()
             want = default.profile_id if default is not None else ""
         current = self._vlm.model_profile_id
+        profiles = vlm_config.all_profiles()
+        # A catalog copy whose save failed is resolved from the snapshot for
+        # generation but is not part of all_profiles(). Show that same profile in
+        # the combo so the displayed selection matches what will actually run.
+        resolved = vlm_config.resolve_model_profile(self._vlm)
+        if resolved is not None and not any(
+                p.profile_id == resolved.profile_id for p in profiles):
+            profiles.append(resolved)
         self.profile_combo.blockSignals(True)
         self.profile_combo.clear()
-        for p in vlm_config.all_profiles():
+        for p in profiles:
             if not self._profile_is_selectable(p, selected=(p.profile_id == current)):
                 continue
             self.profile_combo.addItem(p.display_name, p.profile_id)
@@ -804,6 +812,8 @@ class VlmSettingsDialog(QDialog):
         before_snapshot = self._vlm_before_dialog.selected_profile_snapshot
         with vlm_config.user_profiles_transaction():
             previous_users = vlm_config.load_user_profiles()
+            deleted_profile = next(
+                (d for d in previous_users if d.get("profile_id") == pid), None)
             users = [d for d in previous_users if d.get("profile_id") != pid]
             deleted_ok = vlm_config.save_user_profiles(users)
         if not deleted_ok:
@@ -825,7 +835,15 @@ class VlmSettingsDialog(QDialog):
             # cancellation snapshot too, so Cancel cannot resurrect a deleted ID.
             if not self._persist_immediate_settings():
                 with vlm_config.user_profiles_transaction():
-                    vlm_config.save_user_profiles(previous_users)
+                    # Re-read under the lock: a catalog worker may have added a copy
+                    # while the settings save was running. Restore only the deleted
+                    # profile instead of overwriting that concurrent addition.
+                    current_users = vlm_config.load_user_profiles()
+                    if (deleted_profile is not None
+                            and not any(d.get("profile_id") == pid
+                                        for d in current_users)):
+                        current_users.append(deleted_profile)
+                    vlm_config.save_user_profiles(current_users)
                 self._vlm.model_profile_id = pid
                 self._vlm.selected_profile_snapshot = previous_snapshot
                 self._vlm_before_dialog.selected_profile_snapshot = before_snapshot

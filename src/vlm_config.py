@@ -368,6 +368,9 @@ def _profile_from_dict(d: dict) -> VlmModelProfile | None:
         )
     if not bindings:
         return None
+    status = str(d.get("status", "active") or "active")
+    if status not in {"active", "deprecated", "archived"}:
+        status = "active"
     return VlmModelProfile(
         profile_id=pid,
         display_name=str(d.get("display_name", pid)),
@@ -377,6 +380,8 @@ def _profile_from_dict(d: dict) -> VlmModelProfile | None:
         quantization="unknown",
         aliases=tuple(_profile_aliases(d.get("aliases"))),
         bindings=bindings,
+        status=status,
+        successor_profile_id=str(d.get("successor_profile_id", "") or ""),
         # REQ-16: カタログ外複写の由来印。現行の読み書き経路は未知キーを落とす
         # ため、印を保持するにはここで明示的に拾う必要がある。
         origin=str(d.get("origin", "") or ""),
@@ -433,6 +438,10 @@ def profile_to_user_dict(profile: VlmModelProfile, *, origin: str = "") -> dict:
         payload["base_model"] = profile.base_model
     if profile.aliases:
         payload["aliases"] = list(profile.aliases)
+    if profile.status and profile.status != "active":
+        payload["status"] = profile.status
+    if profile.successor_profile_id:
+        payload["successor_profile_id"] = profile.successor_profile_id
     if origin:
         payload["origin"] = origin
     return payload
