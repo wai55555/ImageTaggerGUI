@@ -81,7 +81,7 @@ def fetch_model_catalog(conn: VlmConnection, api_key: str | None,
     if isinstance(raw, VlmAttemptError):
         return raw
     entries = _extract_catalog(raw, conn.provider_id)
-    if not entries:
+    if not entries and not _has_known_catalog_envelope(raw):
         return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
                                "no model ids in response",
                                message_key="ModelList_No_Model_Ids")
@@ -142,6 +142,16 @@ def _entry_from_row(provider_id: str, model_id: str, row: dict) -> ModelCatalogE
     return ModelCatalogEntry(model_id=model_id, supports_image_input=image_input,
                              supports_text_output=text_output,
                              capability_source=source)
+
+
+def _has_known_catalog_envelope(body) -> bool:
+    """Distinguish a valid empty list from an unrecognised response shape."""
+    if isinstance(body, list):
+        return True
+    if not isinstance(body, dict):
+        return False
+    return any(isinstance(body.get(key), list)
+               for key in ("data", "models", "result"))
 
 
 def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:

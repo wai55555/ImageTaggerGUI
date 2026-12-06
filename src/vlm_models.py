@@ -338,9 +338,14 @@ def set_live_models(provider_id: str, models) -> None:
     _LIVE_PROVIDERS_LOADED.add(provider)
 
 
-def clear_live_models() -> None:
-    _LIVE_MODELS.clear()
-    _LIVE_PROVIDERS_LOADED.clear()
+def clear_live_models(provider_id: str | None = None) -> None:
+    if provider_id is None:
+        _LIVE_MODELS.clear()
+        _LIVE_PROVIDERS_LOADED.clear()
+        return
+    provider = (provider_id or "").strip().lower()
+    _LIVE_MODELS.pop(provider, None)
+    _LIVE_PROVIDERS_LOADED.discard(provider)
 
 
 def live_models(provider_id: str) -> tuple[LiveModel, ...]:
@@ -356,7 +361,16 @@ def any_live_models_loaded() -> bool:
 
 
 def live_loaded_providers() -> tuple[str, ...]:
-    return tuple(sorted(_LIVE_PROVIDERS_LOADED))
+    return tuple(_LIVE_PROVIDERS_LOADED)
+
+
+def live_model_order() -> tuple[tuple[str, str], ...]:
+    """(provider, model_id) in the order the lists were fetched."""
+    return tuple(
+        (provider, item.model_id)
+        for provider, items in _LIVE_MODELS.items()
+        for item in items
+    )
 
 
 def is_live_model(provider_id: str, model_id: str) -> bool:

@@ -438,16 +438,20 @@ def profile_to_user_dict(profile: VlmModelProfile) -> dict:
 def _live_profile_for(provider_id: str, live: vlm_models.LiveModel) -> VlmModelProfile:
     """Build the selectable profile for one live model.
 
-    If the bundled catalog describes the same model (by exact binding, canonical id
-    or alias), keep its display/bundling metadata and add the live provider binding.
-    Otherwise synthesize a single-provider profile from the model id.
+    First prefer any profile with an exact provider/model binding (across the whole
+    catalog). Only if none exists, match canonical id/aliases. The live capability is
+    applied to the runtime copy; bundled/user files are never mutated.
     """
     model_low = live.model_id.strip().lower()
     base_low = strip_provider_prefix(live.model_id).lower()
-    for profile in all_profiles():
+    profiles = all_profiles()
+    for profile in profiles:
         binding = profile.bindings.get(provider_id)
         if binding is not None and binding.model_id.strip().lower() == model_low:
-            return profile
+            bindings = dict(profile.bindings)
+            bindings[provider_id] = ModelBinding(provider_id, live.model_id, True)
+            return dataclasses.replace(profile, bindings=bindings)
+    for profile in profiles:
         names = {profile.canonical_model_id.lower(),
                  *(alias.strip().lower() for alias in profile.aliases if alias.strip())}
         if base_low and base_low in names:
@@ -470,26 +474,39 @@ def available_profiles(vlm_settings) -> list[VlmModelProfile]:
     """Profiles selectable from the live model lists.
 
     With no live list loaded yet, the bundled catalog bootstraps the picker. Once a
-    provider list is loaded, catalog profiles whose loaded bindings are absent are
-    hidden; the selected profile stays visible so it can be shown as unlisted.
+    provider list is loaded, catalog profiles whose bindings are absent are hidden;
+    the saved selection stays visible so it can be shown as unlisted.
     """
     base = all_profiles()
     if not vlm_models.any_live_models_loaded():
         return base
-    selected = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+    raw_selected = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+    selected_profile = (VlmModelRegistry(base).resolve_alias(raw_selected)
+                        if raw_selected else None)
+    selected = selected_profile.profile_id if selected_profile is not None else raw_selected
     out: list[VlmModelProfile] = []
-    seen: set[str] = set()
+    positions: dict[str, int] = {}
+
+    def add_or_merge(profile: VlmModelProfile) -> None:
+        existing_index = positions.get(profile.profile_id)
+        if existing_index is None:
+            positions[profile.profile_id] = len(out)
+            out.append(profile)
+            return
+        # A profile may have live bindings on several providers. Merge the runtime
+        # bindings instead of dropping the later provider.
+        existing = out[existing_index]
+        bindings = dict(existing.bindings)
+        bindings.update(profile.bindings)
+        out[existing_index] = dataclasses.replace(existing, bindings=bindings)
+
     for profile in base:
         state = vlm_models.profile_live_state(profile)
-        if profile.profile_id == selected or state is True or state is None:
-            out.append(profile)
-            seen.add(profile.profile_id)
+        if profile.profile_id == selected or state is True:
+            add_or_merge(profile)
     for provider_id in vlm_models.live_loaded_providers():
         for live in vlm_models.live_models(provider_id):
-            profile = _live_profile_for(provider_id, live)
-            if profile.profile_id not in seen:
-                out.append(profile)
-                seen.add(profile.profile_id)
+            add_or_merge(_live_profile_for(provider_id, live))
     return out
 
 
@@ -693,7 +710,19 @@ def default_model_profile(profiles: list[VlmModelProfile] | None = None
     `active` かつ `vlm_capable` が真の binding を1つ以上持つもの。無ければ None
     （「未選択」状態）。
     """
-    for profile in (profiles if profiles is not None else all_profiles()):
+    candidates = profiles if profiles is not None else all_profiles()
+    if vlm_models.any_live_models_loaded():
+        # Use the order in which the live APIs returned models, not bundled-catalog
+        # order or alphabetical provider order.
+        for provider_id, model_id in vlm_models.live_model_order():
+            low = model_id.strip().lower()
+            for profile in candidates:
+                binding = profile.bindings.get(provider_id)
+                if (binding is not None
+                        and binding.model_id.strip().lower() == low
+                        and profile.has_capable_binding()):
+                    return profile
+    for profile in candidates:
         if (profile.has_capable_binding()
                 and vlm_models.profile_live_state(profile) is not False):
             return profile
@@ -713,6 +742,10 @@ def resolve_model_profile(vlm_settings):
     profile = by_id.get(wanted) if wanted else None
     if profile is None and wanted:
         profile = VlmModelRegistry(profiles).resolve_alias(wanted)
+    if profile is None and wanted:
+        # The user saved a model/profile that is not resolvable now. Do not silently
+        # substitute another model; the caller reports it as unavailable.
+        return None
     if profile is None:
         profile = default_model_profile(profiles)
     return profile

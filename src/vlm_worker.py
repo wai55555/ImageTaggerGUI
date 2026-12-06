@@ -149,9 +149,10 @@ class VlmCaptionWorker(QObject):
         gen_profile = vlm_config.build_generation_profile(vlm)
         policy = vlm_config.build_router_policy(vlm)
         model_profile = vlm_config.resolve_model_profile(vlm)
-        if model_profile is None:
+        custom_mode = policy.execution_mode is ExecutionMode.CUSTOM_SINGLE
+        if model_profile is None and not custom_mode:
             # REQ-18: 「選べるプロファイルが1つも無い」と「選択中の ID が見つからない」
-            # は利用者の次の行動が違う（前者は設定画面でカタログ／接続を用意する）。
+            # は利用者の次の行動が違う（前者は設定画面でプロファイルを用意する）。
             if not str(getattr(vlm, "model_profile_id", "") or "").strip():
                 self.log_message.emit(
                     self.get_string("Vlm", "Error_No_Catalog_Profile"), "red")
@@ -208,7 +209,7 @@ class VlmCaptionWorker(QObject):
             # REQ-F4: 検証結果の記録先は実行開始時のスナップショットで固定する。
             # 設定ダイアログはモードレスなので、バッチ途中でプロファイルを切り替えると
             # emit 時点のライブ値を読むと旧プロファイルの検証が新しい id の下に入る。
-            "model_profile_id": model_profile.profile_id,
+            "model_profile_id": getattr(model_profile, "profile_id", ""),
             "system_prompt": build_system_prompt(gen_profile),
             "user_prompt": build_user_prompt(gen_profile),
             "image_cfg": image_cfg,

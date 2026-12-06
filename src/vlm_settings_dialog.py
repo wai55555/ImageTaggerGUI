@@ -625,7 +625,8 @@ class VlmSettingsDialog(QDialog):
         self.profile_del_btn.setEnabled(is_user)
 
     def _profile_dict_for(self, profile_id: str) -> dict:
-        p = next((x for x in vlm_config.all_profiles() if x.profile_id == profile_id), None)
+        p = next((x for x in vlm_config.available_profiles(self._vlm)
+                  if x.profile_id == profile_id), None)
         if p is None:
             return {}
         payload = {
@@ -756,8 +757,9 @@ class VlmSettingsDialog(QDialog):
                 "Vlm", "Settings_Route_ModelId_NotVlm",
                 profile=(profile.display_name if profile else self._vlm.model_profile_id)))
             return
+        profile_id = profile.profile_id if profile is not None else self._vlm.model_profile_id
         vlm_config.set_model_id_override(self._vlm, r["conn"].provider_id, text,
-                                         profile_id=self._vlm.model_profile_id)
+                                         profile_id=profile_id)
         if text:
             r["conn"].model_id = text   # 診断・キー登録がこの場で新IDを使えるように
             # このIDが「モデル一覧を取得」で拾ったVLM（出荷カタログに無いかもしれない）
@@ -767,7 +769,7 @@ class VlmSettingsDialog(QDialog):
             if text in (r.get("model_ids") or ()):
                 vlm_config.mark_override_vlm_capable(
                     self._vlm, r["conn"].provider_id, text,
-                    profile_id=self._vlm.model_profile_id)
+                    profile_id=profile_id)
         # bindingが無い経路でも、有効なオーバーライドを設定した直後ならチェックを
         # 押せるようにする(次にダイアログを開き直すまで待たせない)。
         if not r.get("has_binding", True):
@@ -820,6 +822,7 @@ class VlmSettingsDialog(QDialog):
             return
 
         provider_id = r["conn"].provider_id
+        old_profile = vlm_config.resolve_model_profile(self._vlm)
         entries = [entry if isinstance(entry, ModelCatalogEntry)
                    else catalog_entry_from_id(provider_id, str(entry))
                    for entry in result]
@@ -858,8 +861,25 @@ class VlmSettingsDialog(QDialog):
         # 自動で当てる。別モデルを使う場合はプロファイル編集で明示的に割り当てる。
         best, score = vlm_models.match_model_id(profile, r["conn"].provider_id, vlm_ids) \
             if profile is not None else (None, 0.0)
+        old_binding = old_profile.binding_for(provider_id) if old_profile is not None else None
+        current_id = (old_binding.model_id.strip()
+                      if old_binding is not None and old_binding.model_id else "")
         okmsg = self._t("Vlm", "Settings_Route_FetchModels_Ok", n=len(vlm_ids))
-        if best is not None:
+        if current_id:
+            # Fetching a list must not replace the route's existing provider ID
+            # (for example OpenRouter's `:free` spelling) with an equivalent live ID.
+            # Only an explicit user selection may set an override.
+            combo.blockSignals(True)
+            combo.setCurrentText(current_id)
+            combo.blockSignals(False)
+            if current_id in vlm_ids:
+                status = f"{okmsg} — " + self._t(
+                    "Vlm", "Settings_Route_FetchModels_Exact", id=current_id)
+            else:
+                status = f"{okmsg} — " + self._t(
+                    "Vlm", "Settings_Route_FetchModels_NoMatch",
+                    profile=(profile.display_name if profile else self._vlm.model_profile_id))
+        elif best is not None:
             combo.blockSignals(True)
             combo.setCurrentText(best)
             combo.blockSignals(False)
@@ -882,10 +902,39 @@ class VlmSettingsDialog(QDialog):
                 "Vlm", "Settings_Route_NewModelsDetected",
                 n=len(new_ids), ids=", ".join(new_ids[:5]))
         self._set_route_status(r, status)
-        # Refresh the profile picker from the live list. Route rows for the current
-        # profile are rebuilt when the user selects a profile, so keep the existing
-        # row references alive for the caller.
+        # Refresh the profile picker from the live list. Route rows are not rebuilt
+        # here (that would discard unsaved route edits); only bindings that still
+        # match the previous profile are moved to the newly displayed default.
         self._reload_profiles(self._vlm.model_profile_id)
+        self._sync_routes_to_displayed_profile(old_profile)
+
+    def _sync_routes_to_displayed_profile(self, old_profile) -> None:
+        """Keep the canonical label and unchanged route IDs aligned with the picker."""
+        new_profile = vlm_config.resolve_model_profile(self._vlm)
+        if hasattr(self, "profile_canon_label"):
+            self.profile_canon_label.setText(self._t(
+                "Vlm", "Settings_Profile_Canonical",
+                id=new_profile.canonical_model_id) if new_profile is not None else "")
+        if old_profile is None:
+            return
+        for cid, row in self._route_rows.items():
+            provider_id = row["conn"].provider_id
+            old_binding = old_profile.binding_for(provider_id)
+            new_binding = new_profile.binding_for(provider_id) if new_profile else None
+            row["has_binding"] = new_binding is not None
+            if old_binding is None or row["model_edit"].currentText().strip() != old_binding.model_id:
+                continue
+            if not vlm_models.is_live_model(provider_id, old_binding.model_id):
+                # Do not replace a stale or provider-specific spelling (for example
+                # OpenRouter's `:free`) just because the fetched list has an
+                # equivalent ID. Only an explicit user selection may change it.
+                continue
+            row["model_edit"].blockSignals(True)
+            row["model_edit"].setCurrentText(new_binding.model_id if new_binding else "")
+            row["model_edit"].blockSignals(False)
+            if not row.get("has_override"):
+                row["enabled"].setEnabled(new_binding is not None)
+            self._refresh_route_status(cid)
 
     def _ml_cleanup(self) -> None:
         if getattr(self, "_ml_worker", None) is not None:
@@ -1194,8 +1243,9 @@ class VlmSettingsDialog(QDialog):
         r = self._route_rows[cid]
         st = vlm_secrets.secret_status(r["secret_ref"]) if r["secret_ref"] else "missing"
         text = self._t("Vlm", f"Settings_Key_Status_{st}")
-        token = f"{self._vlm.model_profile_id}:{r['conn'].provider_id}"
         profile = vlm_config.resolve_model_profile(self._vlm)
+        profile_id = profile.profile_id if profile is not None else self._vlm.model_profile_id
+        token = f"{profile_id}:{r['conn'].provider_id}"
         binding = profile.binding_for(r["conn"].provider_id) if profile is not None else None
         if binding is not None and not binding.vlm_capable:
             # REQ-23: 未確認 binding は生成候補から除外される。
@@ -1424,7 +1474,12 @@ class VlmSettingsDialog(QDialog):
         （フル診断、_on_diag_report）か、実際のキャプション生成成功
         （利用者の明示操作で保存したとき）だけにする。
         """
+        account_changed = str(getattr(self._vlm, "cloudflare_account_id", "") or "") != account_id
         self._vlm.cloudflare_account_id = account_id
+        if account_changed:
+            # The previous account's model list is not evidence for the new account.
+            vlm_models.clear_live_models("cloudflare")
+            self._reload_profiles(self._vlm.model_profile_id)
         self._persist_immediate_settings()
 
     def _on_anthropic_workspace_saved(self, workspace_id: str) -> None:
@@ -1600,7 +1655,7 @@ class VlmSettingsDialog(QDialog):
         """
         self._restore_touched_secrets()
         immediate = {"cloudflare_account_id", "anthropic_workspace_id"}
-        ordered_profiles = vlm_config.all_profiles()
+        ordered_profiles = vlm_config.available_profiles(self._vlm_before_dialog)
         valid_profile_ids = {p.profile_id for p in ordered_profiles}
         fallback_profile_id = self._vlm_before_dialog.model_profile_id
         # 空は「未選択（REQ-18 の既定解決に任せる）」なので、先頭へ固定しない。

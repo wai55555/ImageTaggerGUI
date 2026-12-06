@@ -372,3 +372,101 @@ def test_bundled_json_and_registry_agree_except_for_capability_bits():
         for provider_id, binding in reg_profile.bindings.items():
             assert binding.model_id == raw_profile.bindings[provider_id].model_id
             assert binding.vlm_capable is True
+
+
+def test_live_bindings_for_one_catalog_profile_are_merged():
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    M.set_live_models("openrouter", [M.LiveModel("google/gemma-4-26b-a4b-it:free")])
+    profile = next(p for p in CFG.available_profiles(A.Vlm())
+                   if p.profile_id == "gemma-4-26b-a4b-it")
+    assert profile.bindings["gemini"].vlm_capable is True
+    assert profile.bindings["openrouter"].vlm_capable is True
+    assert profile.bindings["openrouter"].model_id == "google/gemma-4-26b-a4b-it:free"
+
+
+def test_live_capability_overrides_a_stale_catalog_capability_bit(monkeypatch):
+    raw, _ = M.catalog_from_mapping(_catalog_dict(
+        _profile("gemma-4-26b-a4b-it", capable=False)), app_version="2.1.0")
+    old = M.bundled_catalog
+    M.bundled_catalog = lambda: raw
+    try:
+        M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+        profile = next(p for p in CFG.available_profiles(A.Vlm())
+                       if p.profile_id == "gemma-4-26b-a4b-it")
+        assert profile.bindings["gemini"].vlm_capable is True
+        conns = CFG.build_connection_map(A.Vlm(), profile)
+        assert conns["builtin-gemini"].enabled is True
+    finally:
+        M.bundled_catalog = old
+
+
+def test_default_model_follows_live_list_order_not_catalog_order():
+    # Bundled catalog order is 26B then 31B; the live list returns 31B first.
+    M.set_live_models("gemini", [
+        M.LiveModel("gemma-4-31b-it"),
+        M.LiveModel("gemma-4-26b-a4b-it"),
+    ])
+    assert CFG.resolve_model_profile(A.Vlm()).profile_id == "gemma-4-31b-it"
+
+
+def test_saved_alias_is_kept_when_live_list_loads():
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-31b-it")])
+    settings = A.Vlm(model_profile_id="google/gemma-4-31b-it")
+    profiles = CFG.available_profiles(settings)
+    assert any(p.profile_id == "gemma-4-31b-it" for p in profiles)
+    assert CFG.resolve_model_profile(settings).profile_id == "gemma-4-31b-it"
+
+
+def test_unresolvable_explicit_selection_is_not_replaced_by_the_default():
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-31b-it")])
+    settings = A.Vlm(model_profile_id="missing-profile")
+    assert CFG.resolve_model_profile(settings) is None
+
+
+def test_empty_live_list_removes_that_providers_catalog_entries():
+    M.set_live_models("gemini", [])
+    profiles = CFG.available_profiles(A.Vlm())
+    assert not any(p.profile_id == "gemma-4-26b-a4b-it" for p in profiles)
+    assert M.is_live_model("gemini", "gemma-4-26b-a4b-it") is False
+
+
+def test_dialog_fetch_keeps_an_existing_free_route_spelling():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from vlm_model_list import ModelCatalogEntry
+    from locale_manager import LocaleManager
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    get_string = LocaleManager("en", Path(__file__).resolve().parents[1] / "lang").get_string
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.model_profile_id = "gemma-4-26b-a4b-it"
+    dlg = VlmSettingsDialog(settings, get_string)
+    try:
+        row = dlg._route_rows["builtin-openrouter"]
+        dlg._on_model_list("builtin-openrouter", [
+            ModelCatalogEntry("google/gemma-4-26b-a4b-it", True, True, "live"),
+        ])
+        assert row["model_edit"].currentText() == "google/gemma-4-26b-a4b-it:free"
+    finally:
+        dlg.close()
+
+
+def test_dialog_close_keeps_a_live_only_selected_profile():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from locale_manager import LocaleManager
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    get_string = LocaleManager("en", Path(__file__).resolve().parents[1] / "lang").get_string
+    M.set_live_models("gemini", [M.LiveModel("gemini-live-only")])
+    settings = A.load_settings(A.get_default_config())
+    settings.vlm.model_profile_id = next(
+        p.profile_id for p in CFG.available_profiles(settings.vlm)
+        if p.canonical_model_id == "gemini-live-only")
+    dlg = VlmSettingsDialog(settings, get_string)
+    try:
+        dlg._restore_unsaved_vlm()
+        assert settings.vlm.model_profile_id
+        assert "live-" in settings.vlm.model_profile_id
+    finally:
+        dlg.close()
