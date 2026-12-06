@@ -466,7 +466,8 @@ class VlmSettingsDialog(QDialog):
         self.catalog_check_btn.setEnabled(False)
         self.catalog_status_label.setText(self._t("Vlm", "Settings_Catalog_Checking"))
         self._catalog_thread = QThread(self)
-        self._catalog_worker = VlmCatalogUpdateWorker(self._vlm)
+        self._catalog_worker = VlmCatalogUpdateWorker(
+            self._vlm, url=self.catalog_url_edit.text().strip())
         self._catalog_worker.moveToThread(self._catalog_thread)
         self._catalog_thread.started.connect(self._catalog_worker.run)
         self._catalog_worker.finished.connect(self._on_catalog_checked)
@@ -692,7 +693,12 @@ class VlmSettingsDialog(QDialog):
         item.setForeground(QBrush(QColor("gray")))
 
     def _reload_profiles(self, select_id: str | None = None) -> None:
-        want = select_id or self.profile_combo.currentData() or self._vlm.model_profile_id
+        # 保存値が空（未選択）なら、表示だけ既定プロファイルに合わせる。共有設定は
+        # 書き換えない（REQ-16/REQ-18: 既定解決を「明示選択」にしない）。
+        want = select_id or self._vlm.model_profile_id
+        if not want:
+            default = vlm_config.default_model_profile()
+            want = default.profile_id if default is not None else ""
         current = self._vlm.model_profile_id
         self.profile_combo.blockSignals(True)
         self.profile_combo.clear()
@@ -794,14 +800,15 @@ class VlmSettingsDialog(QDialog):
             QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
                                  self._t("Vlm", "Settings_Save_Failed"))
             return
-        # REQ-16: 複写を利用者が削除したら、控えも消す。控えが残っていると次の
-        # 起動時に「消えた選択中プロファイル」として複写し直してしまう。
+        # REQ-16: 複写を利用者が削除したら、控えも選択 ID も消す。控えが残っていると
+        # 次の起動時に複写し直し、ID が残っていると削除したプロファイルへ戻ろうとする。
+        # どちらも REQ-18 の既定解決に任せる（表示は既定プロファイル）。
         if self._vlm.model_profile_id == pid:
+            self._vlm.model_profile_id = ""
             self._vlm.selected_profile_snapshot = ""
         if self._vlm_before_dialog.model_profile_id == pid:
             self._vlm_before_dialog.selected_profile_snapshot = ""
-        self._reload_profiles(vlm_config.all_profiles()[0].profile_id if vlm_config.all_profiles() else None)
-        self._vlm.model_profile_id = self.profile_combo.currentData() or self._vlm.model_profile_id
+        self._reload_profiles()
         if self._vlm_before_dialog.model_profile_id == pid:
             # Profile deletion is immediate. Persist its fallback and move the
             # cancellation snapshot too, so Cancel cannot resurrect a deleted ID.
@@ -907,10 +914,15 @@ class VlmSettingsDialog(QDialog):
         vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
         # REQ-19/REQ-20: 通知だけでなく、選んで下書きを作れるように候補を控える。
         self._recent_catalogs[provider_id] = list(vlm_ids)
-        known = {(pid, mid) for pid, mid in self._new_model_ids}
+        # 同じプロバイダーを再取得したとき、前回の候補を残すと、一覧から消えた ID を
+        # 下書きの起点にできてしまう。そのプロバイダー分だけ最新結果へ置き換える。
+        kept = [(pid, mid) for pid, mid in self._new_model_ids if pid != provider_id]
+        known = set(kept)
         for model_id in new_ids:
             if (provider_id, model_id) not in known:
-                self._new_model_ids.append((provider_id, model_id))
+                kept.append((provider_id, model_id))
+                known.add((provider_id, model_id))
+        self._new_model_ids = kept
         self.profile_draft_btn.setEnabled(bool(self._new_model_ids))
         self.profile_draft_btn.setToolTip(self._t(
             "Vlm", "Profile_Draft_From_Model_Tooltip") + "\n" + "\n".join(
@@ -1164,12 +1176,17 @@ class VlmSettingsDialog(QDialog):
 
     # --- load / save ---
     def _load(self) -> None:
-        idx = self.profile_combo.findData(self._vlm.model_profile_id)
+        want = self._vlm.model_profile_id
+        if not want:
+            default = vlm_config.default_model_profile()
+            want = default.profile_id if default is not None else ""
+        idx = self.profile_combo.findData(want)
         self.profile_combo.blockSignals(True)
         self.profile_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.profile_combo.blockSignals(False)
-        if idx < 0 and self.profile_combo.count():
-            self._vlm.model_profile_id = self.profile_combo.currentData()
+        # REQ-16/REQ-18: 保存値が未選択（空）のときにコンボ先頭をそのまま共有設定へ
+        # 書き込まない。既定は resolve_model_profile / default_model_profile が解決し、
+        # 「利用者が明示的に選んだ」状態にはしない（キャンセル時も空のまま）。
         self._rebuild_routes()
 
         self.mode_builtin.setChecked(self._vlm.execution_mode != "custom_single")
@@ -1684,7 +1701,8 @@ class VlmSettingsDialog(QDialog):
         ordered_profiles = vlm_config.all_profiles()
         valid_profile_ids = {p.profile_id for p in ordered_profiles}
         fallback_profile_id = self._vlm_before_dialog.model_profile_id
-        if fallback_profile_id not in valid_profile_ids:
+        # 空は「未選択（REQ-18 の既定解決に任せる）」なので、先頭へ固定しない。
+        if fallback_profile_id and fallback_profile_id not in valid_profile_ids:
             fallback_profile_id = next(
                 (p.profile_id for p in ordered_profiles), self._vlm.model_profile_id)
         for field in dataclasses.fields(self._vlm):

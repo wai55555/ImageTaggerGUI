@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -41,6 +42,13 @@ PREVIOUS_PATH = WRITABLE_BASE_DIR / "vlm_model_catalog.previous.json"
 
 _CONNECT_TIMEOUT_S = 8.0
 _READ_TIMEOUT_S = 20.0
+# 応答本文の上限。配布物は 100KB 程度なので 4MiB で十分余裕があり、ミラーが
+# 巨大な本文を返しても検証前にメモリを使い切らない。
+MAX_CATALOG_BYTES = 4 * 1024 * 1024
+# 採用判定（版の比較）からキャッシュ昇格・実行時レイヤー更新までを直列化する。
+# 起動時の取得と手動確認が同時に走る場合、古い取得が新しい版を後から上書きする
+# のを防ぐ（ネットワーク取得はこのロックの外）。
+_ADOPT_LOCK = threading.Lock()
 
 # 設定画面に出す最終確認結果。保存するのはコードと詳細（翻訳は表示時）。
 STATUS_ADOPTED = "adopted"
@@ -168,7 +176,26 @@ def _local_catalog_versions() -> list[str]:
 def _requests_get(url: str, *, headers: dict, timeout: tuple[float, float]):
     import requests
 
-    return requests.get(url, headers=headers, timeout=timeout)
+    # stream=True: 本文は _read_limited_body が上限付きで読む。
+    return requests.get(url, headers=headers, timeout=timeout, stream=True)
+
+
+def _read_limited_body(response) -> bytes | None:
+    """応答本文を上限付きで読む。上限超過は None（不採用）。"""
+    iterator = getattr(response, "iter_content", None)
+    if callable(iterator):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in iterator(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_CATALOG_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    payload = getattr(response, "content", b"") or b""
+    return payload if len(payload) <= MAX_CATALOG_BYTES else None
 
 
 def _header(response, name: str) -> str:
@@ -215,27 +242,40 @@ def _promote_cache(payload: bytes) -> bool:
     if CACHE_PATH.is_file():
         current, _reason = read_catalog_file(CACHE_PATH, app_version=APP_VERSION)
         if current is not None:
-            try:
-                previous_payload = CACHE_PATH.read_bytes()
-            except OSError as exc:
-                write_debug_log(f"vlm catalog: cannot read the current cache: {exc}")
-                return False
-            if not _write_atomic(PREVIOUS_PATH, previous_payload):
-                write_debug_log("vlm catalog: could not keep the previous good catalog")
-                # 現行を上書きする前に前回正常分を作れなかった場合、現行が壊れたときの
-                # 最後の砦が無くなる。今回の取得は採用しない（既存キャッシュで継続）。
-                return False
+            previous, _prev_reason = read_catalog_file(
+                PREVIOUS_PATH, app_version=APP_VERSION)
+            # 既に前回正常分の方が新しい場合（手動で古い現行を置いた等）は、
+            # その新しい世代を古い現行で上書きしない。
+            if (previous is not None and current.version_tuple is not None
+                    and previous.version_tuple is not None
+                    and current.version_tuple < previous.version_tuple):
+                write_debug_log(
+                    "vlm catalog: keeping the newer previous generation "
+                    f"({previous.catalog_version}) instead of {current.catalog_version}")
+            else:
+                try:
+                    previous_payload = CACHE_PATH.read_bytes()
+                except OSError as exc:
+                    write_debug_log(f"vlm catalog: cannot read the current cache: {exc}")
+                    return False
+                if not _write_atomic(PREVIOUS_PATH, previous_payload):
+                    write_debug_log("vlm catalog: could not keep the previous good catalog")
+                    # 現行を上書きする前に前回正常分を作れなかった場合、現行が壊れたときの
+                    # 最後の砦が無くなる。今回の取得は採用しない（既存キャッシュで継続）。
+                    return False
     return _write_atomic(CACHE_PATH, payload)
 
 
-def fetch_and_adopt(vlm_settings, *, http_get=None) -> CatalogUpdateResult:
+def fetch_and_adopt(vlm_settings, *, http_get=None,
+                    url: str | None = None) -> CatalogUpdateResult:
     """カタログを取得し、検証を通った新しい版だけを採用する（REQ-4/REQ-7/REQ-9）。
 
     検証で不採用だった場合・通信失敗では最終取得成功時刻を更新しない。
     304（変更なし）は「取得成功」として時刻だけ更新する。設定の保存は呼び出し側。
     """
     getter = http_get or _requests_get
-    url = catalog_url(vlm_settings)
+    # 設定画面の「今すぐ確認」は、保存前の URL 欄の値を渡せる（永続化はしない）。
+    url = (url or "").strip() or catalog_url(vlm_settings)
     # REQ-6: 取得は単一の HTTPS URL から。設定で平文 URL を指されても通信しない。
     if urlparse(url).scheme.lower() != "https":
         return CatalogUpdateResult(STATUS_NETWORK_ERROR,
@@ -256,6 +296,13 @@ def fetch_and_adopt(vlm_settings, *, http_get=None) -> CatalogUpdateResult:
         return CatalogUpdateResult(STATUS_NETWORK_ERROR,
                                    f"{type(exc).__name__}: {exc}")
 
+    # 自動追跡後の最終 URL も HTTPS であること。HTTPS → HTTP のリダイレクトを
+    # 追従して平文で取得しない。
+    final_url = str(getattr(response, "url", "") or url)
+    if urlparse(final_url).scheme.lower() != "https":
+        return CatalogUpdateResult(STATUS_NETWORK_ERROR,
+                                   f"catalog redirect is not https: {final_url}")
+
     status_code = int(getattr(response, "status_code", 0) or 0)
     if status_code == 304:
         vlm_settings.catalog_last_success = _now_iso()
@@ -265,7 +312,16 @@ def fetch_and_adopt(vlm_settings, *, http_get=None) -> CatalogUpdateResult:
         write_debug_log(f"vlm catalog: fetch failed: {detail}")
         return CatalogUpdateResult(STATUS_NETWORK_ERROR, detail)
 
-    payload = getattr(response, "content", b"") or b""
+    try:
+        payload = _read_limited_body(response)
+    except Exception as exc:  # noqa: BLE001 - 読めない応答は既存カタログで継続
+        write_debug_log(f"vlm catalog: cannot read the response body: {exc}")
+        return CatalogUpdateResult(STATUS_NETWORK_ERROR,
+                                   f"{type(exc).__name__}: {exc}")
+    if payload is None:
+        write_debug_log(
+            f"vlm catalog: response exceeds {MAX_CATALOG_BYTES} bytes; ignored")
+        return CatalogUpdateResult(STATUS_INVALID, "response body is too large")
     try:
         raw = json.loads(payload.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
@@ -277,22 +333,25 @@ def fetch_and_adopt(vlm_settings, *, http_get=None) -> CatalogUpdateResult:
         write_debug_log(f"vlm catalog: response rejected: {reason}")
         return CatalogUpdateResult(STATUS_INVALID, reason)
 
-    if not catalog_is_newer(catalog, _local_catalog_versions()):
-        detail = (f"catalog_version {catalog.catalog_version} is not newer than "
-                  f"the local catalog")
-        write_debug_log(f"vlm catalog: response not adopted: {detail}")
-        return CatalogUpdateResult(STATUS_NOT_NEWER, detail,
-                                   catalog.catalog_version, catalog.updated_at)
+    # 版の比較からキャッシュ昇格・実行時レイヤー更新までを同じロックで囲む。
+    # 同時に走った古い取得が、新しい版を後から上書きするのを防ぐ。
+    with _ADOPT_LOCK:
+        if not catalog_is_newer(catalog, _local_catalog_versions()):
+            detail = (f"catalog_version {catalog.catalog_version} is not newer than "
+                      f"the local catalog")
+            write_debug_log(f"vlm catalog: response not adopted: {detail}")
+            return CatalogUpdateResult(STATUS_NOT_NEWER, detail,
+                                       catalog.catalog_version, catalog.updated_at)
 
-    if not _promote_cache(payload):
-        return CatalogUpdateResult(STATUS_NETWORK_ERROR,
-                                   "could not write the catalog cache",
-                                   catalog.catalog_version, catalog.updated_at)
+        if not _promote_cache(payload):
+            return CatalogUpdateResult(STATUS_NETWORK_ERROR,
+                                       "could not write the catalog cache",
+                                       catalog.catalog_version, catalog.updated_at)
 
-    set_remote_catalog_layer(catalog)
-    vlm_settings.catalog_last_success = _now_iso()
-    vlm_settings.catalog_etag = _header(response, "ETag")
-    vlm_settings.catalog_last_modified = _header(response, "Last-Modified")
+        set_remote_catalog_layer(catalog)
+        vlm_settings.catalog_last_success = _now_iso()
+        vlm_settings.catalog_etag = _header(response, "ETag")
+        vlm_settings.catalog_last_modified = _header(response, "Last-Modified")
     write_debug_log(
         f"vlm catalog: adopted {catalog.catalog_version} "
         f"({len(catalog.profiles)} profiles)")

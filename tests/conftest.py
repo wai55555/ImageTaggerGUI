@@ -47,7 +47,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # 起動時のカタログ自動取得は本物の HTTPS と実キャッシュを触るため、テストでは
 # 明示的に止める（取得・採用のロジック自体は test_vlm_catalog_update.py が
 # fetch_and_adopt を直接呼んで検証する）。
-os.environ.setdefault("IMAGETAGGER_DISABLE_CATALOG_AUTO_UPDATE", "1")
+os.environ["IMAGETAGGER_DISABLE_CATALOG_AUTO_UPDATE"] = "1"
 
 import app_settings
 import constants

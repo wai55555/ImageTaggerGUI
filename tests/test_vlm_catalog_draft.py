@@ -211,3 +211,41 @@ def test_draft_catalog_adds_unlisted_models_without_removing_existing(tmp_path):
     # 生成した下書きの binding は実在確認を通る（既存エントリの経路は
     # このテストの一覧に無いため、追加分だけを確認する）。
     assert T.verify_bindings({"profiles": added}, lists) == []
+
+
+def test_verify_bindings_rejects_a_non_array_model_list():
+    import build_vlm_catalog as T
+
+    catalog = {"profiles": [{"profile_id": "p", "bindings": {
+        "openrouter": {"model_id": "acme/vision-28b"}}}]}
+    problems = T.verify_bindings(catalog, {"openrouter": "acme/vision-28b-preview"})
+    assert len(problems) == 1 and "array of strings" in problems[0]
+
+
+def test_draft_catalog_uses_the_base_bindings_as_the_registered_set():
+    import build_vlm_catalog as T
+
+    base = {"version": 2, "profiles": [{
+        "profile_id": "p", "canonical_model_id": "known-model",
+        "bindings": {"gemini": {"model_id": "known-model"}},
+    }]}
+    candidate = T.draft_catalog(
+        base, {"gemini": ["known-model", "gemini-9.9-astra"]},
+        catalog_version="2027.1.1")
+    added = [p["canonical_model_id"] for p in candidate["profiles"]]
+    assert added == ["known-model", "gemini-9.9-astra"]
+
+
+def test_draft_catalog_does_not_duplicate_the_same_model_from_two_spellings():
+    import build_vlm_catalog as T
+
+    base = {"version": 2, "profiles": []}
+    lists = {
+        "anthropic": ["claude-sonnet-4-99"],
+        "openrouter": ["anthropic/claude-sonnet-4.99"],
+    }
+    candidate = T.draft_catalog(base, lists, catalog_version="2027.1.1")
+    drafts = [p for p in candidate["profiles"]
+              if p["canonical_model_id"] == "claude-sonnet-4-99"]
+    assert len(drafts) == 1
+    assert set(drafts[0]["bindings"]) == {"anthropic", "openrouter"}

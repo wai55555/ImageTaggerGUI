@@ -623,16 +623,19 @@ def test_failed_fetch_keeps_the_adopted_cache_or_the_bundled_catalog():
     assert CFG.resolve_model_profile(settings).profile_id == "gemma-4-26b-a4b-it"
 
 
-def test_worker_keeps_the_catalog_snapshot_it_started_with():
+def test_worker_keeps_the_catalog_snapshot_it_started_with(monkeypatch):
     """REQ-8: 採用は次の生成実行のスナップショットから（実行中の rt は変わらない）。"""
     from PySide6.QtCore import QCoreApplication
     QCoreApplication.instance() or QCoreApplication([])
+    import vlm_secrets
     from vlm_worker import VlmCaptionWorker
 
+    monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "FAKEKEY")
     settings = A.load_settings(A.get_default_config())
     settings.vlm.model_profile_id = "gemma-4-26b-a4b-it"
     rt = VlmCaptionWorker(settings, get_string=lambda *a, **k: a[-1] if a else "")._build_runtime()
     candidates_before = list(rt["candidates"].connection_ids)
+    assert candidates_before == ["builtin-gemini"]
 
     remote, _ = M.catalog_from_mapping(_catalog_dict(
         _profile("gemma-4-26b-a4b-it", capable=False),
@@ -770,8 +773,11 @@ def test_deleting_a_catalog_copy_does_not_recreate_it_next_startup(monkeypatch):
     finally:
         dlg.close()
     assert not any(d["profile_id"] == "user-copy" for d in CFG.load_user_profiles())
-    # 次回起動相当の整合処理でも複写し直さない。
-    CFG.reconcile_catalog_selection(settings)
+    # 次回起動相当: 保存済み設定を読み直し、その設定で整合処理しても複写し直さない。
+    assert A.save_config(settings) is True
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.selected_profile_snapshot == ""
+    CFG.reconcile_catalog_selection(reloaded.vlm)
     assert not any(d["profile_id"] == "user-copy" for d in CFG.load_user_profiles())
 
 
@@ -816,3 +822,127 @@ def test_saving_a_selection_updates_the_snapshot_for_a_later_adoption():
         assert CFG.ensure_catalog_copy(settings.vlm) == "claude-opus-4-5"
     finally:
         M.bundled_catalog = original
+
+
+def test_snapshot_preserves_binding_order_for_restore():
+    profile = M.VlmModelProfile(
+        profile_id="order-test", display_name="Order",
+        canonical_model_id="order-test",
+        bindings={
+            "nvidia": M.ModelBinding("nvidia", "vendor/order", vlm_capable=True),
+            "groq": M.ModelBinding("groq", "vendor/order", vlm_capable=True),
+        })
+    restored = CFG._parse_snapshot(CFG.snapshot_profile(profile))
+    assert list(restored.bindings) == ["nvidia", "groq"]
+
+
+def test_min_app_version_that_is_not_a_string_is_rejected():
+    raw = _catalog_dict(_profile("p"))
+    raw["min_app_version"] = 3
+    catalog, reason = M.catalog_from_mapping(raw, app_version=constants.APP_VERSION)
+    assert catalog is None and "min_app_version" in reason
+
+
+@pytest.mark.parametrize("version", ["2026.1_0", "2026.1.0-beta", "２０２６.1.1"])
+def test_catalog_version_components_must_be_digits(version):
+    raw = _catalog_dict(_profile("p"), version=version)
+    catalog, reason = M.catalog_from_mapping(raw, app_version=constants.APP_VERSION)
+    assert catalog is None and "catalog_version" in reason
+
+
+def test_oversized_response_is_rejected():
+    settings = _settings()
+    huge = b"x" * (U.MAX_CATALOG_BYTES + 1)
+    result = U.fetch_and_adopt(settings, http_get=lambda *a, **k: _Response(200, huge))
+    assert result.status == U.STATUS_INVALID
+    assert M.remote_catalog_layer() is None
+
+
+def test_https_redirected_to_http_is_rejected():
+    class Redirected(_Response):
+        url = "http://mirror.example/catalog.json"
+
+    settings = _settings()
+    result = U.fetch_and_adopt(
+        settings,
+        http_get=lambda *a, **k: Redirected(200, _payload(version="2027.8.1")))
+    assert result.status == U.STATUS_NETWORK_ERROR
+    assert M.remote_catalog_layer() is None
+
+
+def test_manual_check_can_use_an_unsaved_url_override():
+    settings = _settings(catalog_url="")
+    seen = {}
+
+    def fake_get(url, *, headers, timeout):
+        seen["url"] = url
+        return _Response(200, _payload(version="2027.9.1"))
+
+    result = U.fetch_and_adopt(
+        settings, http_get=fake_get,
+        url="https://unsaved.example/catalog.json")
+    assert result.status == U.STATUS_ADOPTED
+    assert seen["url"] == "https://unsaved.example/catalog.json"
+    # URL 自体は設定へ書き戻さない（永続化は保存操作のみ）。
+    assert settings.catalog_url == ""
+
+
+def test_known_vision_ids_ignore_unconfirmed_shipped_bindings():
+    remote, _ = M.catalog_from_mapping(_catalog_dict(
+        _profile("gemma-4-26b-a4b-it", capable=False,
+                 bindings={"gemini": {"model_id": "unconfirmed-model-id",
+                                       "vlm_capable": False}}),
+    ), app_version=constants.APP_VERSION)
+    M.set_remote_catalog_layer(remote)
+    assert "unconfirmed-model-id" not in M._known_vision_model_ids("gemini")
+
+
+def test_adoption_keeps_a_newer_previous_generation():
+    U.CACHE_PATH.write_text(
+        json.dumps(_catalog_dict(_profile("old-current"), version="2027.1.1")),
+        encoding="utf-8")
+    _write(U.PREVIOUS_PATH, _catalog_dict(_profile("newer-previous"), version="2027.5.1"))
+    settings = _settings()
+    result = U.fetch_and_adopt(
+        settings,
+        http_get=lambda *a, **k: _Response(200, _payload(version="2027.6.1")))
+    assert result.status == U.STATUS_ADOPTED
+    previous, _ = M.read_catalog_file(U.PREVIOUS_PATH, app_version=constants.APP_VERSION)
+    assert previous.catalog_version == "2027.5.1"
+
+
+def test_refetching_a_provider_replaces_its_draft_candidates():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    import vlm_settings_dialog as D
+    from vlm_model_list import ModelCatalogEntry
+
+    settings = A.load_settings(A.get_default_config())
+    dlg = D.VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        dlg._on_model_list("builtin-gemini", [
+            ModelCatalogEntry("gemini-9.9-old", True, True, "test")])
+        assert ("gemini", "gemini-9.9-old") in dlg._new_model_ids
+        dlg._on_model_list("builtin-gemini", [
+            ModelCatalogEntry("gemini-9.9-new", True, True, "test")])
+        assert ("gemini", "gemini-9.9-old") not in dlg._new_model_ids
+        assert ("gemini", "gemini-9.9-new") in dlg._new_model_ids
+    finally:
+        dlg.close()
+
+
+def test_opening_settings_does_not_pin_the_default_profile():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    settings = A.load_settings(A.get_default_config())
+    assert settings.vlm.model_profile_id == ""
+    dlg = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        # 表示は既定（カタログ順の先頭）だが、明示選択としては保存しない。
+        assert dlg.profile_combo.currentData() == "gemma-4-26b-a4b-it"
+        assert settings.vlm.model_profile_id == ""
+    finally:
+        dlg.close()
+    assert settings.vlm.model_profile_id == ""

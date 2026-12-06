@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -89,6 +90,13 @@ def fetch_provider_lists(providers=DEFAULT_PROVIDERS) -> tuple[dict[str, list[st
         if conn is None:
             errors[provider] = "no built-in connection for this provider"
             continue
+        if "{account_id}" in conn.base_url:
+            account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            if not account_id:
+                errors[provider] = (
+                    "cloudflare account id is not set (CLOUDFLARE_ACCOUNT_ID)")
+                continue
+            conn.base_url = conn.base_url.replace("{account_id}", account_id)
         key = get_secret(conn.auth.secret_ref) if conn.auth.type != "none" else None
         if conn.auth.type != "none" and not key:
             errors[provider] = "no API key"
@@ -133,6 +141,12 @@ def verify_bindings(catalog: dict, provider_lists: dict[str, list[str]]
                 problems.append(
                     f"{profile_id}/{provider}: no model list for provider {provider!r}")
                 continue
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                # 文字列に対する部分一致で検証が通らないようにする。
+                problems.append(
+                    f"{profile_id}/{provider}: the model list for {provider!r} "
+                    "is not an array of strings")
+                continue
             if model_id not in ids:
                 problems.append(
                     f"{profile_id}/{provider}: {model_id!r} is not in the provider list")
@@ -141,12 +155,32 @@ def verify_bindings(catalog: dict, provider_lists: dict[str, list[str]]
 
 # --- 下書き生成 --------------------------------------------------------------
 
+def _base_binding_ids(base: dict) -> dict[str, set[str]]:
+    """ベースカタログが既に収録している provider 別 model_id。"""
+    registered: dict[str, set[str]] = {}
+    for entry in base.get("profiles") or ():
+        if not isinstance(entry, dict):
+            continue
+        bindings = entry.get("bindings")
+        if not isinstance(bindings, dict):
+            continue
+        for provider, binding in bindings.items():
+            model_id = str((binding or {}).get("model_id", "")
+                           if isinstance(binding, dict) else "")
+            if provider and model_id:
+                registered.setdefault(str(provider), set()).add(model_id)
+    return registered
+
+
 def draft_catalog(base: dict, provider_lists: dict[str, list[str]], *,
                   catalog_version: str, updated_at: str = "",
                   min_app_version: str = "") -> dict:
-    """未収録の VLM ID からエントリ下書きを作り、既存カタログへ足す。"""
+    """未収録の VLM ID からエントリ下書きを作り、既存カタログへ足す。
+
+    「未収録」の基準は、アプリの静的リストではなく **この `base` カタログの
+    binding** とする（別のカタログを対象にする運用でも正しく差分を取るため）。
+    """
     from vlm_config import draft_profile_from_model_id
-    from vlm_models import new_vlm_model_ids
 
     profiles = list(base.get("profiles") or [])
     existing_ids = {str(p.get("profile_id", "")) for p in profiles if isinstance(p, dict)}
@@ -154,9 +188,20 @@ def draft_catalog(base: dict, provider_lists: dict[str, list[str]], *,
         str(p.get("canonical_model_id", "")).lower()
         for p in profiles if isinstance(p, dict)
     }
+    registered = _base_binding_ids(base)
+    # 同じ ID が複数の起点プロバイダーに現れても、一度下書きに使った binding は
+    # 再度起点にしない（表記違いの重複下書きを防ぐ）。
+    used: set[tuple[str, str]] = set()
     added = 0
     for provider, ids in provider_lists.items():
-        for model_id in new_vlm_model_ids(provider, ids):
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+            raise ValueError(
+                f"the model list for {provider!r} is not an array of strings")
+        for model_id in ids:
+            if model_id in registered.get(provider, set()):
+                continue
+            if (provider, model_id) in used:
+                continue
             draft = draft_profile_from_model_id(model_id, provider, provider_lists)
             if draft["profile_id"] in existing_ids:
                 continue
@@ -168,6 +213,9 @@ def draft_catalog(base: dict, provider_lists: dict[str, list[str]], *,
             })
             existing_ids.add(draft["profile_id"])
             canonical_ids.add(draft["canonical_model_id"].lower())
+            used.add((provider, model_id))
+            used.update((prov, str(b.get("model_id", "")))
+                        for prov, b in draft["bindings"].items())
             added += 1
     out = dict(base)
     out.update({
@@ -219,10 +267,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "draft":
         lists = json.loads(Path(args.lists).read_text(encoding="utf-8"))
         base = json.loads(Path(args.base).read_text(encoding="utf-8"))
-        candidate = draft_catalog(base, lists,
-                                  catalog_version=args.catalog_version,
-                                  updated_at=args.updated_at,
-                                  min_app_version=args.min_app_version)
+        try:
+            candidate = draft_catalog(base, lists,
+                                      catalog_version=args.catalog_version,
+                                      updated_at=args.updated_at,
+                                      min_app_version=args.min_app_version)
+        except ValueError as exc:
+            print(f"draft failed: {exc}", file=sys.stderr)
+            return 1
         Path(args.out).write_text(
             json.dumps(candidate, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"wrote {len(candidate['profiles'])} profiles -> {args.out}")

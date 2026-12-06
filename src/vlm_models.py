@@ -68,11 +68,21 @@ BUNDLED_CATALOG_RELPATH = Path("catalog") / "vlm_model_catalog.json"
 # 文字列比較では "2026.9.1" > "2026.12.1" になるため使わない。
 
 
+_CATALOG_VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+
+
 def parse_catalog_version(raw: object) -> tuple[int, ...] | None:
-    """カタログの版文字列を数値タプルへ。数値タプルにできない版は None。"""
+    """カタログの版文字列を数値タプルへ。数値タプルにできない版は None。
+
+    各成分は数字だけを許可する（``int("1_0")`` が 10 になる Python の許容や、
+    全角数字などを版として受け入れない）。比較は数値成分で行う。
+    """
     if not isinstance(raw, str) or not raw.strip():
         return None
-    return _parse_version(raw.strip())
+    text = raw.strip()
+    if _CATALOG_VERSION_RE.fullmatch(text) is None:
+        return None
+    return _parse_version(text)
 
 
 def _catalog_log(message: str) -> None:
@@ -226,7 +236,12 @@ def catalog_from_mapping(raw: object, *, source: str = "",
     catalog_version = _catalog_str(raw.get("catalog_version")).strip()
     if parse_catalog_version(catalog_version) is None:
         return None, f"catalog_version {catalog_version!r} is not a numeric version"
-    min_app_version = _catalog_str(raw.get("min_app_version")).strip()
+    raw_min_app_version = raw.get("min_app_version")
+    if raw_min_app_version is not None and not isinstance(raw_min_app_version, str):
+        # P-4 の「型違いは既定値」を最低版ゲートには適用しない。数値を既定（なし）に
+        # 落とすと、新しいアプリを要求するカタログを採用してしまう。
+        return None, "min_app_version is not a string"
+    min_app_version = (raw_min_app_version or "").strip()
     if min_app_version:
         required = parse_catalog_version(min_app_version)
         if required is None:
@@ -276,7 +291,7 @@ def read_catalog_file(path: Path, *, source: str = "",
     """JSON ファイルを読み、検証する。読めない／壊れている場合も例外を出さない。"""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
         return None, f"{type(exc).__name__}: {exc}"
     return catalog_from_mapping(raw, source=source or str(path),
                                 app_version=app_version)
@@ -852,7 +867,9 @@ def _known_vision_model_ids(provider_id: str) -> set[str]:
         binding = profile.binding_for(provider)
         if binding is None:
             continue
-        if binding.model_id:
+        # REQ-23: 未確認 binding を「既知の VLM ID」にしない。生成候補から外れる
+        # binding を、ピッカーの許可リスト経由で復活させないため。
+        if binding.model_id and binding.vlm_capable:
             ids.add(binding.model_id.strip().lower())
     return ids
 

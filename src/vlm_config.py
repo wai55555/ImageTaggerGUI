@@ -415,8 +415,9 @@ def profile_to_user_dict(profile: VlmModelProfile, *, origin: str = "") -> dict:
 
 def snapshot_profile(profile: VlmModelProfile) -> str:
     """選択中プロファイルの控え（アプリ設定側に保存する JSON 文字列）。"""
-    return json.dumps(profile_to_user_dict(profile), ensure_ascii=False,
-                      sort_keys=True)
+    # sort_keys は使わない。bindings の記載順は ordered_builtin_provider_ids が
+    # 共通部分の無いときに使うため、控えからの復元で実行先が変わってしまう。
+    return json.dumps(profile_to_user_dict(profile), ensure_ascii=False)
 
 
 def _parse_snapshot(raw: object) -> VlmModelProfile | None:
