@@ -1009,6 +1009,13 @@ def test_should_fetch_uses_ttl_when_only_the_bundled_catalog_exists():
     settings.catalog_last_success = (now - timedelta(hours=25)).isoformat()
     assert U.should_fetch(settings, now=now) is True
 
+    # 起動処理がリモート層なしで last_success を消してしまうと、TTL 内でも
+    # 毎回取得してしまう。キャッシュが無いだけなら保持する。
+    settings.catalog_last_success = (now - timedelta(hours=23)).isoformat()
+    U.load_startup_catalog(settings)
+    assert settings.catalog_last_success
+    assert U.should_fetch(settings, now=now) is False
+
 
 # --- REQ-6/REQ-7: total deadline and streaming size limit --------------------
 
@@ -1249,3 +1256,17 @@ def test_older_catalog_is_not_adopted_over_the_current_remote_layer():
 
     assert result.status == U.STATUS_NOT_NEWER
     assert M.remote_catalog_layer().catalog_version == "2027.5.1"
+
+
+def test_fetch_returns_skipped_when_cancelled_after_the_response():
+    settings = _settings()
+    stopped = {"value": False}
+
+    def fake_get(url, *, headers, timeout):
+        stopped["value"] = True
+        return _Response(200, _payload(version="2027.9.1"))
+
+    result = U.fetch_and_adopt(settings, http_get=fake_get,
+                               should_stop=lambda: stopped["value"])
+    assert result.status == U.STATUS_SKIPPED
+    assert not U.CACHE_PATH.exists()

@@ -168,12 +168,13 @@ def load_startup_catalog(vlm_settings) -> bool:
         break
     set_remote_catalog_layer(adopted)
     changed = False
-    # 検証子は「今採用しているキャッシュの版」にだけ有効。前回正常分や
-    # 同梱分で起動した場合は古い検証子を捨て、次回は条件なしで取得して
-    # 壊れた現行キャッシュを修復できるようにする。
+    # 検証子は「今採用している現行キャッシュの版」にだけ有効。前回正常分で
+    # 起動した場合や、検証子の版が採用中キャッシュと違う場合は捨て、次回は
+    # 条件なしで取得して壊れた現行キャッシュを修復できるようにする。
     validator_version = str(getattr(vlm_settings, "catalog_etag_version", "") or "")
-    if adopted is None or not adopted_from_cache or (
-            validator_version and validator_version != adopted.catalog_version):
+    if adopted is not None and (
+            not adopted_from_cache
+            or (validator_version and validator_version != adopted.catalog_version)):
         for field in ("catalog_etag", "catalog_last_modified",
                       "catalog_etag_version", "catalog_last_success"):
             if getattr(vlm_settings, field, ""):
@@ -360,7 +361,10 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
         return CatalogUpdateResult(STATUS_NETWORK_ERROR,
                                    f"catalog redirect is not https: {final_url}")
 
-    _check_abort(deadline=deadline, should_stop=should_stop)
+    try:
+        _check_abort(deadline=deadline, should_stop=should_stop)
+    except _FetchAborted as exc:
+        return CatalogUpdateResult(exc.status, exc.detail)
     status_code = int(getattr(response, "status_code", 0) or 0)
     if status_code == 304:
         if not sent_conditional:
@@ -389,7 +393,10 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
         write_debug_log(
             f"vlm catalog: response exceeds {MAX_CATALOG_BYTES} bytes; ignored")
         return CatalogUpdateResult(STATUS_INVALID, "response body is too large")
-    _check_abort(deadline=deadline, should_stop=should_stop)
+    try:
+        _check_abort(deadline=deadline, should_stop=should_stop)
+    except _FetchAborted as exc:
+        return CatalogUpdateResult(exc.status, exc.detail)
     try:
         raw = json.loads(payload.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
@@ -404,7 +411,10 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
     # 版の比較からキャッシュ昇格・実行時レイヤー更新までを同じロックで囲む。
     # 同時に走った古い取得が、新しい版を後から上書きするのを防ぐ。
     with _ADOPT_LOCK:
-        _check_abort(deadline=deadline, should_stop=should_stop)
+        try:
+            _check_abort(deadline=deadline, should_stop=should_stop)
+        except _FetchAborted as exc:
+            return CatalogUpdateResult(exc.status, exc.detail)
         if not catalog_is_newer(catalog, _local_catalog_versions()):
             detail = (f"catalog_version {catalog.catalog_version} is not newer than "
                       f"the local catalog")
