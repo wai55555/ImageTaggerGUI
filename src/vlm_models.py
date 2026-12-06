@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from constants import BASE_DIR, RESOURCE_DIR
+from update_checker import parse_version as _parse_version
 
 _TOKEN_SPLIT = re.compile(r"[/:@_.\-\s]+")
 # 日付様トークン（8桁の数字のみ）。canonical ID の日付（例: claude-opus-4-5-20251101）は
@@ -65,7 +66,6 @@ BUNDLED_CATALOG_RELPATH = Path("catalog") / "vlm_model_catalog.json"
 
 # カタログの版はドット区切りの数値タプルで比較する（update_checker と同方式）。
 # 文字列比較では "2026.9.1" > "2026.12.1" になるため使わない。
-from update_checker import parse_version as _parse_version  # noqa: E402
 
 
 def parse_catalog_version(raw: object) -> tuple[int, ...] | None:
@@ -81,7 +81,8 @@ def _catalog_log(message: str) -> None:
         from utils import write_debug_log
         write_debug_log(message)
     except Exception:  # noqa: BLE001 - logging must never break catalog loading
-        pass
+        # ログの失敗でカタログ読み込みを止めない。
+        return
 
 
 @dataclass(frozen=True)

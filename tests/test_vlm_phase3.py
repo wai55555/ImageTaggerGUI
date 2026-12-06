@@ -14,18 +14,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 # 全テストに autouse fixture で与える（REQ-1.1）。ここで import 時にモジュール定数を
 # 書き換えると、その値が pytest セッション全体へ漏れて順序依存の温床になる。
 
-from PySide6.QtWidgets import QApplication
 from PIL import Image
+from PySide6.QtWidgets import QApplication
 
 # QApplication (not QCoreApplication) so the settings-dialog test can build widgets
 # in the same process as the worker tests.
 _APP = QApplication.instance() or QApplication([])
 
+import vlm_config
+import vlm_models as M
+import vlm_secrets
 import vlm_transport as T
 from vlm_transport import RawHttpResponse
-import vlm_config
-import vlm_secrets
-import vlm_models as M
 
 
 def _ok_body(text):
@@ -34,8 +34,8 @@ def _ok_body(text):
 
 
 def _setup(tmpdir, existing_mode, placement, monkeypatch, existing_txt=None):
+
     import app_settings as A
-    import dataclasses
     s = A.load_settings(A.get_default_config())
     s.paths.input_dir = str(tmpdir)
     s.vlm.enabled = True
@@ -187,8 +187,9 @@ def test_settings_dialog_roundtrip(monkeypatch):
     import app_settings as A
     s = A.load_settings(A.get_default_config())
     T2 = lambda sec, key, **kw: key
-    from vlm_settings_dialog import VlmSettingsDialog
     from PySide6.QtCore import Qt
+
+    from vlm_settings_dialog import VlmSettingsDialog
     dlg = VlmSettingsDialog(s, T2)
     # REQ-18: 既定 ID は直書きせず、カタログ順で最初の選べるプロファイルになる。
     assert dlg.profile_combo.currentData() == "gemma-4-26b-a4b-it"
@@ -316,13 +317,13 @@ def test_settings_dialog_rejects_non_vlm_model():
 def test_custom_connection_persists_routes_and_executes(monkeypatch):
     """The custom dialog result must survive JSON reload and reach the executor."""
     import app_settings as A
+    import vlm_secrets
     from custom_connection_dialog import CustomConnectionDialog
     from vlm_connections import ConnectionKind
-    from vlm_router import select_candidates
-    from vlm_transport import VlmExecutor
     from vlm_image import PreparedImage
     from vlm_profiles import GenerationProfile
-    import vlm_secrets
+    from vlm_router import select_candidates
+    from vlm_transport import VlmExecutor
 
     stored_secret = {}
     monkeypatch.setattr(
@@ -390,11 +391,12 @@ def test_custom_connection_persists_routes_and_executes(monkeypatch):
 
 
 def test_external_http_requires_confirmation_before_fetch_or_save(monkeypatch):
-    from custom_connection_dialog import CustomConnectionDialog
     from PySide6.QtWidgets import QMessageBox
-    from vlm_connections import ConnectionKind
+
     import custom_connection_dialog as CCD
     import vlm_secrets
+    from custom_connection_dialog import CustomConnectionDialog
+    from vlm_connections import ConnectionKind
 
     answers = [
         QMessageBox.StandardButton.No,
@@ -787,8 +789,9 @@ def test_routes_width_stays_within_the_screen_and_scrolls_horizontally():
     「画面幅を超えたまま縮小もできず、右端の『診断』列に手が届かない」状態になる。
     画面に収まる分で打ち切り、切り詰めた時だけ横スクロールで到達させる。
     """
-    import app_settings as A
     from PySide6.QtCore import Qt
+
+    import app_settings as A
     from vlm_settings_dialog import VlmSettingsDialog
 
     app = QApplication.instance()
@@ -920,8 +923,9 @@ def test_cancel_repersists_regular_fields_after_immediate_confirmation(tmp_path,
 
 
 def test_deleted_selected_profile_is_not_restored_on_cancel(tmp_path, monkeypatch):
-    import app_settings as A
     from PySide6.QtWidgets import QMessageBox
+
+    import app_settings as A
     from vlm_settings_dialog import VlmSettingsDialog
 
     monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")

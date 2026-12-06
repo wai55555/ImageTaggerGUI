@@ -20,8 +20,12 @@ from urllib.parse import urlparse
 from constants import APP_VERSION, WRITABLE_BASE_DIR
 from utils import write_debug_log
 from vlm_models import (
-    VlmCatalog, bundled_catalog, catalog_from_mapping, catalog_is_newer,
-    read_catalog_file, set_remote_catalog_layer,
+    VlmCatalog,
+    bundled_catalog,
+    catalog_from_mapping,
+    catalog_is_newer,
+    read_catalog_file,
+    set_remote_catalog_layer,
 )
 
 # REQ-6/REQ-12: 配布先は同一リポジトリ内の1ファイル。設定で差し替え可能。

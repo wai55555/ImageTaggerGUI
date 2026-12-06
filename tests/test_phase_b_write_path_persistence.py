@@ -25,7 +25,6 @@ import tagging_core
 import text_io
 import undo_manager
 import utils
-import vlm_config
 import vlm_persistence
 import workers
 from tagging_core import (
@@ -34,7 +33,6 @@ from tagging_core import (
     TagPrediction,
     TagResult,
 )
-
 
 # ---------------------------------------------------------------------------
 # 共通ハーネス

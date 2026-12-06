@@ -21,7 +21,6 @@ import vlm_catalog_update as U
 import vlm_config as CFG
 import vlm_models as M
 
-
 # --- helpers -----------------------------------------------------------------
 
 def _catalog_dict(*profiles, version="2027.1.1", min_app="2.1.0", schema=2,
@@ -231,8 +230,8 @@ def test_catalog_copy_preserves_selection_and_origin_across_save():
     finally:
         vlm_models.bundled_catalog = original
     assert copied == "claude-opus-4-5"
-    reloaded = [d for d in CFG.load_user_profiles()
-                if d["profile_id"] == "claude-opus-4-5"][0]
+    reloaded = next(d for d in CFG.load_user_profiles()
+                    if d["profile_id"] == "claude-opus-4-5")
     assert reloaded["origin"] == M.CATALOG_COPY_ORIGIN
     assert reloaded["bindings"]["anthropic"]["vlm_capable"] is True
     # 解決結果は複写（カタログ外）になり、選択が維持される。
@@ -257,6 +256,7 @@ def test_catalog_copy_is_expired_when_the_profile_is_relisted():
 def test_origin_survives_the_editor_save_path(tmp_path):
     """複写の由来印は編集保存（未知キーを落とす経路）を跨いで保持される（REQ-16）。"""
     from PySide6.QtWidgets import QApplication
+
     from vlm_profile_editor import ProfileEditorDialog
     QApplication.instance() or QApplication([])
 
@@ -627,7 +627,6 @@ def test_worker_keeps_the_catalog_snapshot_it_started_with():
     """REQ-8: 採用は次の生成実行のスナップショットから（実行中の rt は変わらない）。"""
     from PySide6.QtCore import QCoreApplication
     QCoreApplication.instance() or QCoreApplication([])
-    import vlm_secrets
     from vlm_worker import VlmCaptionWorker
 
     settings = A.load_settings(A.get_default_config())
@@ -647,7 +646,6 @@ def test_worker_keeps_the_catalog_snapshot_it_started_with():
 
 
 def test_selected_profile_with_all_bindings_unconfirmed_shows_the_warning():
-    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
     QApplication.instance() or QApplication([])
     from locale_manager import LocaleManager

@@ -19,10 +19,9 @@ from PySide6.QtWidgets import QApplication
 
 _APP = QApplication.instance() or QApplication([])
 
-from PIL import Image
 
-import constants
 import app_settings as A
+import constants
 import utils
 import vlm_config
 import vlm_diagnostics as D
@@ -253,7 +252,6 @@ def test_req_f6_router_has_no_dead_image_capability_exclusion():
 
 def test_req_f7_candidate_order_follows_connections_not_bindings():
     """router 単体でも connections の並びを尊重する（呼び出し側の事前ソート不要）。"""
-    import dataclasses
 
     profile = M.GEMMA_4_26B_A4B_IT
     assert all(b.vlm_capable for b in profile.bindings.values())
@@ -271,7 +269,6 @@ def test_req_f7_candidate_order_follows_connections_not_bindings():
 
 def test_req_f7_worker_orders_candidates_by_connection_order(tmp_path, monkeypatch):
     """実行経路の候補順は connection_order（UI の経路順）で決まる。"""
-    import dataclasses
 
     from vlm_worker import VlmCaptionWorker
 
