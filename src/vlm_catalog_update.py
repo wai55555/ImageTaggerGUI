@@ -228,7 +228,13 @@ def _check_abort(*, deadline: float | None, should_stop) -> None:
 
 def _read_limited_body(response, *, deadline: float | None = None,
                        should_stop=None) -> bytes | None:
-    """応答本文を上限・総量締切・停止要求付きで読む。上限超過は None。"""
+    """応答本文を上限・総量締切・停止要求付きで読む。上限超過は None。
+
+    The normal `requests` response exposes `iter_content`, so the size/deadline/stop
+    checks run per chunk. A custom response without `iter_content` falls back to
+    `content`; if it also omits `Content-Length`, the body is materialized before the
+    size check. The production path never uses that fallback.
+    """
     iterator = getattr(response, "iter_content", None)
     if callable(iterator):
         chunks: list[bytes] = []
@@ -354,6 +360,11 @@ def fetch_and_adopt(vlm_settings, *, http_get=None,
 
     検証で不採用だった場合・通信失敗では最終取得成功時刻を更新しない。
     304（変更なし）は「取得成功」として時刻だけ更新する。設定の保存は呼び出し側。
+
+    `should_stop` is checked before, during and after the response. A blocking
+    transport may still take its connect/read timeout to return; callers must stop
+    the worker, close its session and detach/wait rather than assume the thread has
+    already exited. No cache or profile write happens after a stop is observed.
     """
     getter = http_get or _requests_get
     # 設定画面の「今すぐ確認」は、保存前の URL 欄の値を渡せる（永続化はしない）。

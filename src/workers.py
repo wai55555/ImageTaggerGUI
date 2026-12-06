@@ -847,6 +847,8 @@ class VlmCatalogUpdateWorker(QObject):
         self._stop_event.set()
         # Best effort: closing the session can break a blocked socket read so the
         # worker returns promptly instead of waiting for the full read timeout.
+        # It is not a guaranteed interrupt: fetch_and_adopt skips adoption/writes
+        # once the stop flag is seen, and callers detach the thread after stop.
         session = self._http_session
         if session is not None:
             try:
