@@ -1724,7 +1724,7 @@ class VlmSettingsDialog(QDialog):
                      # 手動確認で取得・採用した結果（キャッシュ・検証子・最終確認）は
                      # ダイアログを閉じても保持する（REQ-7）。
                      "catalog_last_success", "catalog_etag", "catalog_last_modified",
-                     "catalog_last_check"}
+                     "catalog_etag_version", "catalog_last_check"}
         ordered_profiles = vlm_config.all_profiles()
         valid_profile_ids = {p.profile_id for p in ordered_profiles}
         fallback_profile_id = self._vlm_before_dialog.model_profile_id
