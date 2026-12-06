@@ -633,11 +633,13 @@ def test_settings_dialog_keeps_unbound_route_discoverable():
             "claude-opus-4-5-20251101", "claude-sonnet-5", "claude-sonnet-4-6",
             "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001",
         ]
+        # The live list is authoritative: a model that is not in the fetched groq
+        # list must not become the route model even if the catalog knows it.
         row["model_edit"].setCurrentText("qwen/qwen3.8-27b")
         dlg._on_model_id_edited("builtin-groq")
         assert vlm_config.build_connection_map(
             s.vlm, vlm_config.resolve_model_profile(s.vlm)
-        )["builtin-groq"].model_id == "qwen/qwen3.8-27b"
+        )["builtin-groq"].model_id == "provider/new-vision"
     finally:
         if dlg is not None:
             dlg.close()
