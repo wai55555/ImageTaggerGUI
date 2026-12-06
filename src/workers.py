@@ -824,6 +824,38 @@ class UpdateCheckWorker(QObject):
         self.check_finished.emit(info)
 
 
+class VlmCatalogUpdateWorker(QObject):
+    """VLM モデルカタログの取得・検証・採用を GUI スレッドから外す薄いワーカー。
+
+    起動時の自動更新と設定画面の手動確認の両方で使う。失敗・不採用は例外を出さず
+    `finished(CatalogUpdateResult)` で1回だけ返す（REQ-10）。
+    """
+
+    finished = Signal(object)   # vlm_catalog_update.CatalogUpdateResult
+
+    def __init__(self, vlm_settings):
+        super().__init__()
+        self._vlm = vlm_settings
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def is_stopped(self) -> bool:
+        return self._stop_event.is_set()
+
+    @Slot()
+    def run(self):
+        import vlm_catalog_update
+        try:
+            result = vlm_catalog_update.fetch_and_adopt(self._vlm)
+        except Exception as exc:  # noqa: BLE001 - last-resort guard
+            write_debug_log(f"VlmCatalogUpdateWorker: unexpected {exc!r}")
+            result = vlm_catalog_update.CatalogUpdateResult(
+                vlm_catalog_update.STATUS_NETWORK_ERROR, repr(exc))
+        self.finished.emit(result)
+
+
 class TaggerThreadWorker(QObject):
     """Tagging Worker"""
     log_message = Signal(str, str)

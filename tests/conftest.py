@@ -44,11 +44,16 @@ if str(SRC_DIR) not in sys.path:
 # ブートストラップである conftest で 1 度だけ既定値を入れる（テストごとの
 # 差し替えではないので、他テストへ漏れる種類のグローバル変更ではない）。
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# 起動時のカタログ自動取得は本物の HTTPS と実キャッシュを触るため、テストでは
+# 明示的に止める（取得・採用のロジック自体は test_vlm_catalog_update.py が
+# fetch_and_adopt を直接呼んで検証する）。
+os.environ.setdefault("IMAGETAGGER_DISABLE_CATALOG_AUTO_UPDATE", "1")
 
 import app_settings
 import constants
 import tagging_core
 import utils
+import vlm_catalog_update
 import vlm_config
 
 _SESSION_TMP = Path(tempfile.mkdtemp(prefix="imagetaggergui-tests-"))
@@ -75,6 +80,11 @@ _SESSION_PATCHES: dict[object, dict[str, object]] = {
     vlm_config: {
         "VLM_CONNECTIONS_PATH": _SESSION_TMP / "vlm_connections.json",
         "VLM_PROFILES_PATH": _SESSION_TMP / "vlm_profiles.json",
+    },
+    # リモートカタログのキャッシュ（現行・前回正常分）も実環境を触らない。
+    vlm_catalog_update: {
+        "CACHE_PATH": _SESSION_TMP / "vlm_model_catalog.json",
+        "PREVIOUS_PATH": _SESSION_TMP / "vlm_model_catalog.previous.json",
     },
 }
 

@@ -1,0 +1,311 @@
+"""VLM モデルカタログのリモート更新（REQ-6〜REQ-12）。
+
+配布物は同一 GitHub リポジトリ内の `catalog/vlm_model_catalog.json` で、変更は
+通常の PR レビューを通す。取得は単一の HTTPS URL から条件付きリクエスト
+（ETag / Last-Modified）で行い、検証を通ったファイルだけをキャッシュへ昇格する。
+
+このモジュールは Qt 非依存。ネットワークとファイル入出力だけを担当し、UI への
+表示は設定画面のカタログ情報欄だけに留める（ポップアップは出さない。REQ-10）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from constants import APP_VERSION, WRITABLE_BASE_DIR
+from utils import write_debug_log
+from vlm_models import (
+    VlmCatalog, bundled_catalog, catalog_from_mapping, catalog_is_newer,
+    read_catalog_file, set_remote_catalog_layer,
+)
+
+# REQ-6/REQ-12: 配布先は同一リポジトリ内の1ファイル。設定で差し替え可能。
+DEFAULT_CATALOG_URL = (
+    "https://raw.githubusercontent.com/wai55555/ImageTaggerGUI/main/"
+    "catalog/vlm_model_catalog.json"
+)
+# REQ-7: 起動時のみ判定する TTL。
+CACHE_TTL = timedelta(hours=24)
+
+CACHE_PATH = WRITABLE_BASE_DIR / "vlm_model_catalog.json"
+PREVIOUS_PATH = WRITABLE_BASE_DIR / "vlm_model_catalog.previous.json"
+
+_CONNECT_TIMEOUT_S = 8.0
+_READ_TIMEOUT_S = 20.0
+
+# 設定画面に出す最終確認結果。保存するのはコードと詳細（翻訳は表示時）。
+STATUS_ADOPTED = "adopted"
+STATUS_UNCHANGED = "unchanged"          # 304 Not Modified
+STATUS_NOT_NEWER = "not_newer"          # 検証は通ったが catalog_version が手元以下
+STATUS_INVALID = "invalid"              # JSON 不正・スキーマ/版の不採用
+STATUS_NETWORK_ERROR = "network_error"
+STATUS_SKIPPED = "skipped"              # 自動更新オフ等で取得しなかった
+
+
+@dataclass(frozen=True)
+class CatalogUpdateResult:
+    status: str
+    detail: str = ""
+    catalog_version: str = ""
+    updated_at: str = ""
+    adopted: bool = False
+
+    def as_check_record(self) -> str:
+        return json.dumps({
+            "status": self.status,
+            "detail": self.detail,
+            "version": self.catalog_version,
+            "at": _now_iso(),
+        }, ensure_ascii=False)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def auto_fetch_allowed() -> bool:
+    """起動時の自動取得を許すか。
+
+    テスト・CI・完全オフライン検証では通信を出さないため、環境変数で明示的に
+    止められる（REQ-11 の「自動更新を切る」は設定側の catalog_auto_update）。
+    """
+    return os.environ.get("IMAGETAGGER_DISABLE_CATALOG_AUTO_UPDATE", "").strip().lower() \
+        not in ("1", "true", "yes")
+
+
+def catalog_url(vlm_settings) -> str:
+    return (str(getattr(vlm_settings, "catalog_url", "") or "").strip()
+            or DEFAULT_CATALOG_URL)
+
+
+def _parse_timestamp(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def should_fetch(vlm_settings, *, now: datetime | None = None) -> bool:
+    """起動時に自動取得を走らせるか（REQ-7/REQ-11）。
+
+    - 自動更新がオフなら常に False（手動確認だけが取得経路）
+    - 採用済みキャッシュが無ければ TTL に関わらず True
+    - 最終取得成功から TTL を超えていれば True（未来の時刻・壊れた値も取得対象）
+    長時間起動したままの再取得は行わない（判定は起動時の1回だけ）。
+    """
+    if not bool(getattr(vlm_settings, "catalog_auto_update", True)):
+        return False
+    from vlm_models import remote_catalog_layer
+    if remote_catalog_layer() is None:
+        return True
+    last = _parse_timestamp(getattr(vlm_settings, "catalog_last_success", ""))
+    if last is None:
+        return True
+    current = now or datetime.now(timezone.utc)
+    if last > current:  # 時計が戻された・手編集 → 未確認として取得する
+        return True
+    return current - last >= CACHE_TTL
+
+
+def load_startup_catalog(vlm_settings) -> bool:
+    """起動時にキャッシュ（無ければ前回正常分）を採用する（P-3 / REQ-9）。
+
+    戻り値は「設定を保存すべきか」（REQ-16 の控え更新など）。
+    """
+    bundled_version = bundled_catalog().catalog_version
+    adopted: VlmCatalog | None = None
+    for path, label in ((CACHE_PATH, "cache"), (PREVIOUS_PATH, "previous")):
+        catalog, reason = read_catalog_file(path, source=label,
+                                            app_version=APP_VERSION)
+        if catalog is None:
+            if path.is_file():
+                write_debug_log(
+                    f"vlm catalog: ignoring the {label} file: {reason}")
+            continue
+        # 同梱分より古い／同じキャッシュは採用しない（アプリ更新で新しい同梱
+        # カタログが入ったのに、古いキャッシュが上書きしてしまうため）。
+        if not catalog_is_newer(catalog, [bundled_version]):
+            write_debug_log(
+                f"vlm catalog: the {label} file (version {catalog.catalog_version}) "
+                f"is not newer than the bundled one ({bundled_version}); ignored")
+            continue
+        adopted = catalog
+        break
+    set_remote_catalog_layer(adopted)
+    if adopted is not None:
+        write_debug_log(
+            f"vlm catalog: using the cached catalog {adopted.catalog_version} "
+            f"({len(adopted.profiles)} profiles)")
+    # REQ-16: 起動時にも複写の失効・作成と選択中プロファイルの控え更新を行う。
+    import vlm_config
+    return vlm_config.reconcile_catalog_selection(vlm_settings)
+
+
+def _local_catalog_versions() -> list[str]:
+    """採用判定の「手元」版（REQ-4）。検証を通らないファイルは含めない。"""
+    versions = [bundled_catalog().catalog_version]
+    for path in (CACHE_PATH, PREVIOUS_PATH):
+        catalog, _reason = read_catalog_file(path, app_version=APP_VERSION)
+        if catalog is not None:
+            versions.append(catalog.catalog_version)
+    return versions
+
+
+def _requests_get(url: str, *, headers: dict, timeout: tuple[float, float]):
+    import requests
+
+    return requests.get(url, headers=headers, timeout=timeout)
+
+
+def _header(response, name: str) -> str:
+    headers = getattr(response, "headers", None) or {}
+    try:
+        value = headers.get(name)
+    except AttributeError:
+        value = None
+    if value is None:
+        lowered = {str(k).lower(): v for k, v in dict(headers).items()}
+        value = lowered.get(name.lower())
+    return str(value or "")
+
+
+def _write_atomic(path: Path, payload: bytes) -> bool:
+    """一時ファイル＋os.replace の原子的書き換え（REQ-9）。"""
+    tmp = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tmp.open("wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except OSError as exc:
+        write_debug_log(f"vlm catalog: cannot write {path.name}: {exc}")
+        return False
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _promote_cache(payload: bytes) -> bool:
+    """採用済みファイルを現行キャッシュへ昇格し、直前の版を1世代保持する。"""
+    if CACHE_PATH.is_file() and not _write_atomic(PREVIOUS_PATH, CACHE_PATH.read_bytes()):
+        write_debug_log("vlm catalog: could not keep the previous good catalog")
+        # 現行を上書きする前に前回正常分を作れなかった場合、現行が壊れたときの
+        # 最後の砦が無くなる。今回の取得は採用しない（既存キャッシュで継続）。
+        return False
+    return _write_atomic(CACHE_PATH, payload)
+
+
+def fetch_and_adopt(vlm_settings, *, http_get=None) -> CatalogUpdateResult:
+    """カタログを取得し、検証を通った新しい版だけを採用する（REQ-4/REQ-7/REQ-9）。
+
+    検証で不採用だった場合・通信失敗では最終取得成功時刻を更新しない。
+    304（変更なし）は「取得成功」として時刻だけ更新する。設定の保存は呼び出し側。
+    """
+    getter = http_get or _requests_get
+    url = catalog_url(vlm_settings)
+    headers = {"Accept": "application/json"}
+    etag = str(getattr(vlm_settings, "catalog_etag", "") or "").strip()
+    modified = str(getattr(vlm_settings, "catalog_last_modified", "") or "").strip()
+    if etag:
+        headers["If-None-Match"] = etag
+    if modified:
+        headers["If-Modified-Since"] = modified
+
+    try:
+        response = getter(url, headers=headers,
+                          timeout=(_CONNECT_TIMEOUT_S, _READ_TIMEOUT_S))
+    except Exception as exc:  # noqa: BLE001 - 失敗は既存キャッシュで継続
+        write_debug_log(f"vlm catalog: fetch failed: {type(exc).__name__}: {exc}")
+        return CatalogUpdateResult(STATUS_NETWORK_ERROR,
+                                   f"{type(exc).__name__}: {exc}")
+
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    if status_code == 304:
+        vlm_settings.catalog_last_success = _now_iso()
+        return CatalogUpdateResult(STATUS_UNCHANGED)
+    if status_code != 200:
+        detail = f"HTTP {status_code}"
+        write_debug_log(f"vlm catalog: fetch failed: {detail}")
+        return CatalogUpdateResult(STATUS_NETWORK_ERROR, detail)
+
+    payload = getattr(response, "content", b"") or b""
+    try:
+        raw = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        write_debug_log(f"vlm catalog: response is not valid JSON: {exc}")
+        return CatalogUpdateResult(STATUS_INVALID, f"{type(exc).__name__}: {exc}")
+
+    catalog, reason = catalog_from_mapping(raw, source=url, app_version=APP_VERSION)
+    if catalog is None:
+        write_debug_log(f"vlm catalog: response rejected: {reason}")
+        return CatalogUpdateResult(STATUS_INVALID, reason)
+
+    if not catalog_is_newer(catalog, _local_catalog_versions()):
+        detail = (f"catalog_version {catalog.catalog_version} is not newer than "
+                  f"the local catalog")
+        write_debug_log(f"vlm catalog: response not adopted: {detail}")
+        return CatalogUpdateResult(STATUS_NOT_NEWER, detail,
+                                   catalog.catalog_version, catalog.updated_at)
+
+    if not _promote_cache(payload):
+        return CatalogUpdateResult(STATUS_NETWORK_ERROR,
+                                   "could not write the catalog cache",
+                                   catalog.catalog_version, catalog.updated_at)
+
+    set_remote_catalog_layer(catalog)
+    vlm_settings.catalog_last_success = _now_iso()
+    vlm_settings.catalog_etag = _header(response, "ETag")
+    vlm_settings.catalog_last_modified = _header(response, "Last-Modified")
+    write_debug_log(
+        f"vlm catalog: adopted {catalog.catalog_version} "
+        f"({len(catalog.profiles)} profiles)")
+    # REQ-16: 採用後の合成結果で複写の失効・作成と控え更新を行う。
+    import vlm_config
+    vlm_config.reconcile_catalog_selection(vlm_settings)
+    return CatalogUpdateResult(STATUS_ADOPTED, "", catalog.catalog_version,
+                               catalog.updated_at, adopted=True)
+
+
+def catalog_info(vlm_settings) -> dict:
+    """設定画面のカタログ情報欄（版・更新日・最終確認結果）の材料。"""
+    from vlm_models import remote_catalog_layer
+    remote = remote_catalog_layer()
+    if remote is not None:
+        version, updated_at, source = (remote.catalog_version, remote.updated_at,
+                                       "remote")
+    else:
+        bundled = bundled_catalog()
+        version, updated_at, source = (bundled.catalog_version,
+                                       bundled.updated_at, "bundled")
+    return {
+        "version": version,
+        "updated_at": updated_at,
+        "source": source,
+        "last_check": parse_check_record(
+            getattr(vlm_settings, "catalog_last_check", "")),
+    }
+
+
+def parse_check_record(raw: object) -> dict:
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
