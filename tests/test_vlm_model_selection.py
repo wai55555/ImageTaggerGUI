@@ -806,3 +806,38 @@ def test_picker_does_not_accept_a_row_hidden_by_search() -> None:
         assert dlg.selected_model_id() == "gemini-a"
     finally:
         dlg.close()
+
+
+def test_fallback_ignores_another_routes_explicit_model_when_a_table_row_exists() -> None:
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    M.set_live_models("openrouter", [
+        M.LiveModel("google/gemma-4-26b-a4b-it:free"),
+        M.LiveModel("google/other-model"),
+    ])
+    s = _settings("builtin-gemini", "gemma-4-26b-a4b-it", "gemini,openrouter")
+    s.route_models = '{"builtin-openrouter": "google/other-model"}'
+    profile = vlm_config.selected_route_profile(s)
+    assert profile.binding_for("openrouter").model_id == (
+        "google/gemma-4-26b-a4b-it:free")
+
+
+def test_fallback_uses_exact_id_not_another_routes_model_without_a_table_row() -> None:
+    model = "future/vendor-vision-1"
+    M.set_live_models("gemini", [M.LiveModel(model)])
+    M.set_live_models("openrouter", [
+        M.LiveModel(model), M.LiveModel("future/vendor-other")])
+    s = _settings("builtin-gemini", model, "gemini,openrouter")
+    s.route_models = '{"builtin-openrouter": "future/vendor-other"}'
+    profile = vlm_config.selected_route_profile(s)
+    assert profile.binding_for("openrouter").model_id == model
+
+
+def test_route_model_is_used_when_that_connection_is_selected() -> None:
+    M.set_live_models("openrouter", [M.LiveModel("google/other-model")])
+    s = _settings("builtin-openrouter", "google/other-model",
+                  "gemini,openrouter")
+    s.route_models = '{"builtin-openrouter": "google/other-model"}'
+    assert vlm_config.selection_for_settings(s) == (
+        "builtin-openrouter", "google/other-model")
+    profile = vlm_config.selected_route_profile(s)
+    assert profile.binding_for("openrouter").model_id == "google/other-model"

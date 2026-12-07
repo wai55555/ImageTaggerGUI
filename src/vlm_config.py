@@ -342,15 +342,13 @@ def _profile_from_selection(connection_id: str, model_id: str,
     # REQ-11: use the frozen equivalence table when the selected model has a row.
     # Otherwise only the exact same model-id string is a fallback candidate.
     equivalents = equivalent_models(provider, model_id)
-    rows = route_model_map(vlm_settings)
     for other_provider in _connection_order(vlm_settings):
         if other_provider == provider:
             continue
-        route_cid = _builtin_connection_id(other_provider)
-        explicit = rows.get(route_cid, "") if route_cid else ""
-        if explicit:
-            candidate = explicit
-        elif equivalents:
+        # REQ-11: fallback is the equivalence-table id, or the exact same model-id
+        # string. A model explicitly chosen for another route is used only when that
+        # route itself is selected as primary.
+        if equivalents:
             candidate = equivalents.get(other_provider)
         else:
             candidate = model_id
