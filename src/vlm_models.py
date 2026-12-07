@@ -65,7 +65,11 @@ class ModelBinding:
 
 @dataclass(frozen=True)
 class VlmModelProfile:
-    """利用者が選ぶのはサービス名ではなくこのプロファイル（requirement FR-003）。"""
+    """Internal route descriptor for a selected connection + model.
+
+    It is not a user-selectable unit; the picker and settings store a connection
+    id and a live model id. This object only carries the routing bindings.
+    """
     profile_id: str
     display_name: str
     canonical_model_id: str
@@ -204,6 +208,13 @@ def load_saved_live_models() -> int:
                 _LIVE_MODELS[provider] = tuple(models)
                 _LIVE_PROVIDERS_LOADED.add(provider)
                 _LIVE_FETCHED_AT[provider] = str(data.get("fetched_at", "") or "")
+            try:
+                from utils import write_debug_log
+                write_debug_log(
+                    f"vlm_models: restored {provider} live list fetched_at="
+                    f"{_LIVE_FETCHED_AT.get(provider, 'unknown')}")
+            except Exception:
+                pass
             restored += 1
         except (OSError, ValueError, TypeError):
             continue
@@ -253,6 +264,12 @@ def clear_live_models(provider_id: str | None = None) -> None:
         _LIVE_MODELS.pop(provider, None)
         _LIVE_PROVIDERS_LOADED.discard(provider)
         _LIVE_FETCHED_AT.pop(provider, None)
+
+
+def live_models_fetched_at(provider_id: str) -> str:
+    """Return the saved/current fetch timestamp for a provider (may be empty)."""
+    with _LIVE_LOCK:
+        return _LIVE_FETCHED_AT.get((provider_id or "").strip().lower(), "")
 
 
 def live_models(provider_id: str) -> tuple[LiveModel, ...]:

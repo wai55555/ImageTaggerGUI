@@ -307,7 +307,8 @@ def _profile_from_selection(connection_id: str, model_id: str,
             candidate = model_id
         if not candidate:
             continue
-        listed = any(str(getattr(m, "model_id", m)).strip() == candidate
+        listed = any(vlm_models._live_model_key(getattr(m, "model_id", m))
+                     == vlm_models._live_model_key(candidate)
                      for m in vlm_models.live_models(other_provider))
         # An unfetched provider is unknown, not absent (H-1): keep the mapped id
         # as a runtime candidate. If its list is loaded and lacks the id, exclude it.
@@ -386,10 +387,19 @@ def selection_for_settings(vlm_settings) -> tuple[str, str] | None:
         if not conn_id:
             continue
         for live in vlm_models.live_models(provider):
-            capable, _ = vlm_models.classify_model_capability(provider, live.model_id)
-            if capable is not False:
+            if _live_entry_is_vlm(provider, live):
                 return conn_id, live.model_id
     return None
+
+
+def _live_entry_is_vlm(provider_id: str, live: vlm_models.LiveModel) -> bool:
+    """Use list metadata first, then static/heuristic capability."""
+    if (getattr(live, "supports_image_input", None) is False
+            or getattr(live, "supports_text_output", None) is False):
+        return False
+    capable, _source = vlm_models.classify_model_capability(
+        provider_id, live.model_id)
+    return capable is not False
 
 
 def _live_profile_for(provider_id: str, live: vlm_models.LiveModel) -> VlmModelProfile:
@@ -429,6 +439,8 @@ def available_profiles(vlm_settings) -> list[VlmModelProfile]:
         if not conn_id:
             continue
         for live in vlm_models.live_models(provider_id):
+            if not _live_entry_is_vlm(provider_id, live):
+                continue
             key = (conn_id, str(live.model_id).strip())
             if key in seen:
                 continue

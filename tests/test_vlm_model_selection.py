@@ -86,8 +86,62 @@ def test_fallback_without_equivalence_row_requires_identical_id() -> None:
 
 def test_equivalence_table_contains_all_former_binding_rows() -> None:
     from vlm_model_equivalents import MODEL_EQUIVALENT_GROUPS
-    assert len(MODEL_EQUIVALENT_GROUPS) == 19
-    assert sum(len(group) for group in MODEL_EQUIVALENT_GROUPS) == 57
+    expected = ((('cloudflare', '@cf/google/gemma-4-26b-a4b-it'),
+  ('gemini', 'gemma-4-26b-a4b-it'),
+  ('huggingface', 'google/gemma-4-26B-A4B-it'),
+  ('openrouter', 'google/gemma-4-26b-a4b-it:free'),
+  ('vercel', 'google/gemma-4-26b-a4b-it')),
+ (('gemini', 'gemma-4-31b-it'),
+  ('huggingface', 'google/gemma-4-31B-it'),
+  ('nvidia', 'google/gemma-4-31b-it'),
+  ('openrouter', 'google/gemma-4-31b-it:free'),
+  ('vercel', 'google/gemma-4-31b-it')),
+ (('groq', 'qwen/qwen3.8-27b'), ('openrouter', 'qwen/qwen3.8-27b')),
+ (('openrouter', 'qwen/qwen3.6-27b'),),
+ (('openai', 'gpt-5.6-sol'),
+  ('openrouter', 'openai/gpt-5.6-sol'),
+  ('vercel', 'openai/gpt-5.6-sol')),
+ (('openai', 'gpt-5.6-terra'),
+  ('openrouter', 'openai/gpt-5.6-terra'),
+  ('vercel', 'openai/gpt-5.6-terra')),
+ (('openai', 'gpt-5.6-luna'),
+  ('openrouter', 'openai/gpt-5.6-luna'),
+  ('vercel', 'openai/gpt-5.6-luna')),
+ (('anthropic', 'claude-fable-5-1'),
+  ('openrouter', 'anthropic/claude-fable-5.1'),
+  ('vercel', 'anthropic/claude-fable-5.1')),
+ (('anthropic', 'claude-fable-5'),
+  ('openrouter', 'anthropic/claude-fable-5'),
+  ('vercel', 'anthropic/claude-fable-5')),
+ (('anthropic', 'claude-opus-5'),
+  ('openrouter', 'anthropic/claude-opus-5'),
+  ('vercel', 'anthropic/claude-opus-5')),
+ (('anthropic', 'claude-opus-4-8'),
+  ('openrouter', 'anthropic/claude-opus-4.8'),
+  ('vercel', 'anthropic/claude-opus-4.8')),
+ (('anthropic', 'claude-opus-4-7'),
+  ('openrouter', 'anthropic/claude-opus-4.7'),
+  ('vercel', 'anthropic/claude-opus-4.7')),
+ (('anthropic', 'claude-opus-4-6'),
+  ('openrouter', 'anthropic/claude-opus-4.6'),
+  ('vercel', 'anthropic/claude-opus-4.6')),
+ (('anthropic', 'claude-opus-4-5-20251101'),
+  ('openrouter', 'anthropic/claude-opus-4.5'),
+  ('vercel', 'anthropic/claude-opus-4.5')),
+ (('anthropic', 'claude-sonnet-5'),
+  ('openrouter', 'anthropic/claude-sonnet-5'),
+  ('vercel', 'anthropic/claude-sonnet-5')),
+ (('anthropic', 'claude-sonnet-4-6'),
+  ('openrouter', 'anthropic/claude-sonnet-4.6'),
+  ('vercel', 'anthropic/claude-sonnet-4.6')),
+ (('anthropic', 'claude-sonnet-4-5-20250929'),
+  ('openrouter', 'anthropic/claude-sonnet-4.5'),
+  ('vercel', 'anthropic/claude-sonnet-4.5')),
+ (('anthropic', 'claude-haiku-4-5-20251001'),
+  ('openrouter', 'anthropic/claude-haiku-4.5'),
+  ('vercel', 'anthropic/claude-haiku-4.5')),
+ (('openrouter', 'x-ai/grok-4.6'), ('xai', 'grok-4.6')))
+    assert MODEL_EQUIVALENT_GROUPS == expected
 
 
 def test_live_list_is_saved_per_provider_and_restored() -> None:
@@ -174,19 +228,24 @@ def test_settings_picker_selects_connection_model_pair(monkeypatch) -> None:
 
     _app = QApplication.instance() or QApplication([])
     M.set_live_models("gemini", [
-        M.LiveModel("gemini-live-a"), M.LiveModel("gemini-live-b")])
+        M.LiveModel("gemini-a"), M.LiveModel("gemini-b")])
     s = app_settings.load_settings(app_settings.get_default_config())
     from vlm_settings_dialog import VlmSettingsDialog
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
         labels = [dlg.profile_combo.itemData(i)
                   for i in range(dlg.profile_combo.count())]
-        chosen = next(p for p in labels if "gemini-live-b" in p)
+        chosen = next(p for p in labels if "gemini-b" in p)
         dlg.profile_combo.setCurrentIndex(dlg.profile_combo.findData(chosen))
         dlg._on_profile_changed()
         assert dlg._vlm.model_connection_id == "builtin-gemini"
-        assert dlg._vlm.selected_model_id == "gemini-live-b"
+        assert dlg._vlm.selected_model_id == "gemini-b"
         assert dlg._vlm.model_profile_id == ""
+        dlg._on_save()
+        assert dlg._dialog_saved is True
+        reloaded = app_settings.load_settings(app_settings.load_config())
+        assert reloaded.vlm.model_connection_id == "builtin-gemini"
+        assert reloaded.vlm.selected_model_id == "gemini-b"
     finally:
         dlg.close()
 
@@ -279,3 +338,164 @@ def test_fallback_off_does_not_send_to_another_provider(monkeypatch) -> None:
     runtime = worker._build_runtime()
     assert runtime is not None
     assert runtime["candidates"].connection_ids == []
+
+
+def test_unfetched_provider_is_unknown_not_absent() -> None:
+    M.clear_live_models()
+    assert M.is_live_model("gemini", "anything") is True
+    M.set_live_models("gemini", [M.LiveModel("gemini-live")])
+    assert M.is_live_model("gemini", "anything") is False
+
+
+def test_router_excludes_unconfirmed_binding_and_reports_no_candidate() -> None:
+    from vlm_router import RouterPolicy, select_candidates
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    M.set_live_models("openrouter",
+                      [M.LiveModel("google/gemma-4-26b-a4b-it:free")])
+    profile = M.VlmModelProfile(
+        "r", "r", "m",
+        bindings={
+            "gemini": M.ModelBinding("gemini", "gemma-4-26b-a4b-it", False),
+            "openrouter": M.ModelBinding(
+                "openrouter", "google/gemma-4-26b-a4b-it:free", False),
+        })
+    s = _settings(order="gemini,openrouter")
+    conns = vlm_config.build_connection_map(s, profile)
+    result = select_candidates(
+        profile, conns, RouterPolicy(allow_provider_fallback=True),
+        has_auth={"builtin-gemini": True, "builtin-openrouter": True})
+    assert result.connection_ids == []
+    assert result.excluded == {
+        "builtin-gemini": "vlm_capable_unconfirmed",
+        "builtin-openrouter": "vlm_capable_unconfirmed",
+    }
+    assert result.rejected_reason == "no_verified_candidate"
+
+
+def test_router_builtin_fallback_keeps_connection_order() -> None:
+    from vlm_router import RouterPolicy, order_connections_by_provider, select_candidates
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    M.set_live_models("openrouter",
+                      [M.LiveModel("google/gemma-4-26b-a4b-it:free")])
+    profile = M.VlmModelProfile(
+        "r", "r", "m",
+        bindings={
+            "gemini": M.ModelBinding("gemini", "gemma-4-26b-a4b-it", True),
+            "openrouter": M.ModelBinding(
+                "openrouter", "google/gemma-4-26b-a4b-it:free", True),
+        })
+    s = _settings(order="openrouter,gemini")
+    conns = vlm_config.build_connection_map(s, profile)
+    conns = order_connections_by_provider(conns, ["openrouter", "gemini"])
+    result = select_candidates(
+        profile, conns, RouterPolicy(allow_provider_fallback=True),
+        has_auth={"builtin-gemini": True, "builtin-openrouter": True})
+    assert result.connection_ids == ["builtin-openrouter", "builtin-gemini"]
+
+
+def test_unlisted_selected_model_is_gray_in_the_dialog() -> None:
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QApplication
+    import app_settings
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    M.set_live_models("gemini", [M.LiveModel("gemini-other")])
+    s = app_settings.load_settings(app_settings.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-removed"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        index = next(i for i in range(dlg.profile_combo.count())
+                     if "gemini-removed" in dlg.profile_combo.itemData(i))
+        item = dlg.profile_combo.model().item(index)
+        assert item.foreground().color().name() == QColor("gray").name()
+    finally:
+        dlg.close()
+
+
+def test_default_skips_a_text_only_first_model() -> None:
+    M.set_live_models("gemini", [
+        M.LiveModel("gemini-text", supports_image_input=False),
+        M.LiveModel("gemini-vision", supports_image_input=True),
+    ])
+    assert vlm_config.selection_for_settings(_settings()) == (
+        "builtin-gemini", "gemini-vision")
+
+
+def test_equivalence_table_does_not_add_picker_choices() -> None:
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    s = _settings(order="gemini")
+    profiles = vlm_config.available_profiles(s)
+    assert len(profiles) == 1
+    assert "cloudflare" not in profiles[0].profile_id
+
+
+def test_fallback_accepts_a_bare_live_id_for_a_free_row() -> None:
+    # OpenRouter's live list can expose the bare id even though the frozen row's
+    # provider spelling carries :free.
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    M.set_live_models("openrouter", [M.LiveModel("google/gemma-4-26b-a4b-it")])
+    s = _settings("builtin-gemini", "gemma-4-26b-a4b-it", "gemini,openrouter")
+    profile = vlm_config.resolve_model_profile(s)
+    assert profile.binding_for("openrouter").model_id == (
+        "google/gemma-4-26b-a4b-it:free")
+
+
+def test_saved_list_timestamp_is_exposed_after_restore() -> None:
+    M.set_live_models("gemini", [M.LiveModel("gemini-a")])
+    stamp = M.live_models_fetched_at("gemini")
+    assert stamp
+    M.clear_live_models()
+    M.load_saved_live_models()
+    assert M.live_models_fetched_at("gemini") == stamp
+
+
+def test_model_change_and_save_keep_the_generation_profile() -> None:
+    from PySide6.QtWidgets import QApplication
+    import app_settings
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    M.set_live_models("gemini", [M.LiveModel("gemini-a"), M.LiveModel("gemini-b")])
+    s = app_settings.load_settings(app_settings.get_default_config())
+    s.vlm.generation_profile_id = "default-tags-en"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        chosen = next(dlg.profile_combo.itemData(i)
+                      for i in range(dlg.profile_combo.count())
+                      if "gemini-b" in dlg.profile_combo.itemData(i))
+        dlg.profile_combo.setCurrentIndex(dlg.profile_combo.findData(chosen))
+        dlg._on_profile_changed()
+        dlg._on_save()
+        reloaded = app_settings.load_settings(app_settings.load_config())
+        assert reloaded.vlm.model_connection_id == "builtin-gemini"
+        assert reloaded.vlm.selected_model_id == "gemini-b"
+        assert reloaded.vlm.generation_profile_id == "default-tags-en"
+    finally:
+        dlg.close()
+
+
+def test_worker_without_any_selectable_model_tells_the_user() -> None:
+    from types import SimpleNamespace
+    from vlm_worker import VlmCaptionWorker
+
+    M.clear_live_models()
+    worker = VlmCaptionWorker(
+        SimpleNamespace(vlm=_settings()),
+        get_string=lambda *a, **k: a[-1] if a else "")
+    logs = []
+    worker.log_message.connect(lambda message, color: logs.append((message, color)))
+    assert worker._build_runtime() is None
+    assert any("Error_No_Catalog_Profile" in message for message, _ in logs)
+
+
+def test_restored_list_logs_its_fetch_time(monkeypatch) -> None:
+    import utils
+    logs: list[str] = []
+    monkeypatch.setattr(utils, "write_debug_log",
+                        lambda message, *a, **k: logs.append(str(message)))
+    M.set_live_models("gemini", [M.LiveModel("gemini-a")])
+    M.clear_live_models()
+    assert M.load_saved_live_models() == 1
+    assert any("fetched_at=" in message for message in logs)
