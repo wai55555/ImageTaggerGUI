@@ -125,3 +125,25 @@ def test_broken_config_is_flagged_and_backed_up(monkeypatch, tmp_path):
     app_settings.load_config()
     assert app_settings.config_load_was_broken() is True
     assert list(tmp_path.glob("config.ini.broken-*.bak"))
+
+
+def test_cancel_does_not_overwrite_a_broken_config(monkeypatch, tmp_path):
+    from PySide6.QtWidgets import QApplication
+
+    import app_settings
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    config = tmp_path / "config.ini"
+    config.write_text("broken", encoding="utf-8")
+    monkeypatch.setattr(app_settings, "CONFIG_PATH", config)
+    app_settings.load_config()
+    assert app_settings.config_load_was_broken() is True
+    before = config.read_bytes()
+    settings = app_settings.load_settings(app_settings.get_default_config())
+    dlg = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        dlg._restore_unsaved_vlm()
+        assert config.read_bytes() == before
+    finally:
+        dlg.close()

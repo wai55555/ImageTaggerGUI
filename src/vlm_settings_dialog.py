@@ -190,6 +190,7 @@ class VlmSettingsDialog(QDialog):
         super().__init__(parent)
         self._settings = settings
         self._vlm = settings.vlm
+        self._config_load_broken = app_settings.config_load_was_broken()
         self._vlm_before_dialog = dataclasses.replace(self._vlm)
         self._dialog_saved = False
         self._immediate_settings_saved = False
@@ -1325,9 +1326,11 @@ class VlmSettingsDialog(QDialog):
                 setattr(self._vlm, field.name,
                         getattr(self._vlm_before_dialog, field.name))
         # A diagnostic/API-key callback or the main window's autosave may have
-        # written the in-memory dataclass while this modal dialog was open. Always
-        # put the restored snapshot back on disk so Cancel cannot leave edits behind.
-        if app_settings.save_config(self._settings):
+        # written the in-memory dataclass while this modal dialog was open. Put the
+        # restored snapshot back on disk, unless config.ini itself was unreadable:
+        # in that case keep the broken file (and its backup) untouched.
+        if (not self._config_load_broken
+                and app_settings.save_config(self._settings)):
             self._immediate_settings_saved = False
 
     def _persist_immediate_settings(self) -> bool:

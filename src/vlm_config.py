@@ -421,12 +421,22 @@ def set_route_model(vlm_settings, connection_id: str, model_id: str) -> None:
     vlm_settings.route_models = json.dumps(rows, ensure_ascii=False, sort_keys=True)
 
 
+def _override_is_vlm_candidate(provider_id: str, model_id: str) -> bool:
+    """Conservative capability check for a legacy override."""
+    if vlm_models.is_known_non_vision_model(provider_id, model_id):
+        return False
+    capable, _source = vlm_models.classify_model_capability(provider_id, model_id)
+    return capable is not False
+
+
 def migrate_legacy_model_overrides(vlm_settings) -> bool:
     """Move old `<profile>:<provider>` override entries into route model choices.
 
-    The old profile-keyed override namespace is no longer consulted. Entries whose
-    profile id is the saved legacy profile are moved to route_models; entries that
-    cannot be mapped remain untouched but have no runtime effect.
+    Entries whose profile id is the saved legacy profile and whose provider maps to
+    a built-in connection are moved if the id is not known to be text-only. Entries
+    that cannot be moved are left in the legacy settings. The legacy profile id is
+    cleared only when every legacy entry was migrated; otherwise the frozen binding
+    fallback remains available.
     """
     old_profile = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
     if not old_profile:
@@ -434,20 +444,19 @@ def migrate_legacy_model_overrides(vlm_settings) -> bool:
     overrides = (vlm_settings.model_id_override_map()
                  if hasattr(vlm_settings, "model_id_override_map") else {})
     migrated: list[str] = []
-    seen_legacy = False
+    unmigrated = 0
     for key, model_id in list(overrides.items()):
         pid, separator, provider = key.rpartition(":")
         if not separator or pid != old_profile:
             continue
-        seen_legacy = True
         connection_id = _builtin_connection_id(provider)
-        if connection_id and model_id.strip():
+        if (connection_id and model_id.strip()
+                and _override_is_vlm_candidate(provider, model_id)):
             set_route_model(vlm_settings, connection_id, model_id)
             migrated.append(key)
         else:
-            # No runtime route can consume this old profile-keyed entry.
-            overrides.pop(key, None)
-    if not seen_legacy:
+            unmigrated += 1
+    if not migrated:
         return False
     for key in migrated:
         overrides.pop(key, None)
@@ -455,23 +464,20 @@ def migrate_legacy_model_overrides(vlm_settings) -> bool:
         f"{k}={v}" for k, v in sorted(overrides.items()))
     if not str(getattr(vlm_settings, "model_connection_id", "") or "").strip():
         rows = route_model_map(vlm_settings)
-        for provider in _connection_order(vlm_settings):
+        enabled_order = [p.strip() for p in
+                         str(getattr(vlm_settings, "connection_order", "") or "").split(",")
+                         if p.strip()]
+        for provider in enabled_order:
             cid = _builtin_connection_id(provider)
             if cid and cid in rows:
                 vlm_settings.model_connection_id = cid
                 vlm_settings.selected_provider_id = provider
                 vlm_settings.selected_model_id = rows[cid]
                 break
-        if not str(getattr(vlm_settings, "model_connection_id", "") or "").strip():
-            for cid, model_id in rows.items():
-                provider = _builtin_connection_provider(cid)
-                if provider:
-                    vlm_settings.model_connection_id = cid
-                    vlm_settings.selected_provider_id = provider
-                    vlm_settings.selected_model_id = model_id
-                    break
-    # The legacy profile has been converted; do not run its binding migration later.
-    vlm_settings.model_profile_id = ""
+    if not unmigrated:
+        # Every legacy entry was consumed; the frozen profile fallback is no longer
+        # needed. With leftovers, keep it so those entries can still be resolved.
+        vlm_settings.model_profile_id = ""
     return True
 
 

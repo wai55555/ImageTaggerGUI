@@ -690,7 +690,7 @@ def test_recommended_tab_is_empty_on_open_when_no_route_is_enabled() -> None:
 
 
 def test_legacy_profile_model_override_migrates_to_route_model() -> None:
-    s = _settings()
+    s = _settings(order="xai")
     s.model_profile_id = "grok-4-6"
     s.model_id_overrides = "grok-4-6:xai=grok-4.6"
     assert vlm_config.migrate_legacy_model_overrides(s) is True
@@ -756,5 +756,53 @@ def test_saving_with_no_enabled_route_keeps_no_primary() -> None:
             SimpleNamespace(vlm=reloaded.vlm),
             get_string=lambda *a, **kw: a[-1] if a else "")
         assert worker._build_runtime() is None
+    finally:
+        dlg.close()
+
+
+def test_unmapped_legacy_override_stays_and_legacy_selection_remains() -> None:
+    s = _settings(order="xai")
+    s.model_profile_id = "grok-4-6"
+    s.model_id_overrides = "grok-4-6:ovhcloud=some-model"
+    assert vlm_config.migrate_legacy_model_overrides(s) is False
+    assert s.model_profile_id == "grok-4-6"
+    assert "ovhcloud=some-model" in s.model_id_overrides
+    assert vlm_config.selection_for_settings(s) == ("builtin-xai", "grok-4.6")
+
+
+def test_text_only_legacy_override_is_not_promoted() -> None:
+    s = _settings(order="xai")
+    s.model_profile_id = "grok-4-6"
+    s.model_id_overrides = "grok-4-6:xai=grok-3"
+    assert vlm_config.migrate_legacy_model_overrides(s) is False
+    assert vlm_config.route_model_map(s) == {}
+    assert s.model_connection_id == ""
+
+
+def test_legacy_override_does_not_promote_a_disabled_route() -> None:
+    s = _settings(order="gemini")
+    s.model_profile_id = "grok-4-6"
+    s.model_id_overrides = "grok-4-6:xai=grok-4.6"
+    assert vlm_config.migrate_legacy_model_overrides(s) is True
+    assert s.model_connection_id == ""
+    assert vlm_config.route_model_map(s) == {"builtin-xai": "grok-4.6"}
+
+
+def test_picker_does_not_accept_a_row_hidden_by_search() -> None:
+    from PySide6.QtWidgets import QApplication
+    from vlm_model_picker_dialog import VlmModelPickerDialog
+
+    _app = QApplication.instance() or QApplication([])
+    dlg = VlmModelPickerDialog(
+        "gemini", "gemini", [M.LiveModel("gemini-a"), M.LiveModel("gemini-b")],
+        "gemini-a", lambda sec, key, **kw: key)
+    try:
+        hidden = next(dlg.tree.topLevelItem(i)
+                      for i in range(dlg.tree.topLevelItemCount())
+                      if dlg.tree.topLevelItem(i).data(0, dlg.MODEL_ROLE) == "gemini-b")
+        dlg.tree.setCurrentItem(hidden)
+        dlg.search.setText("gemini-a")
+        dlg._accept_current()
+        assert dlg.selected_model_id() == "gemini-a"
     finally:
         dlg.close()

@@ -66,8 +66,10 @@ class VlmModelPickerDialog(QDialog):
         """Adopt the current row when OK/Enter is used (single click/keyboard)."""
         item = self.tree.currentItem()
         if item is not None:
+            parent = item.parent()
+            hidden = item.isHidden() or (parent is not None and parent.isHidden())
             model_id = str(item.data(0, self.MODEL_ROLE) or "").strip()
-            if model_id:
+            if model_id and not hidden:
                 self._chosen = model_id
         self.accept()
 
