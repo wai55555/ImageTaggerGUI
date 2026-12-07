@@ -245,6 +245,41 @@ def save_settings_transaction(connections: list[dict], *, config_path: Path,
     return False
 
 
+SEED_CUSTOM_CONNECTION_ID = "custom-local-test"
+SEED_CUSTOM_CONNECTION = {
+    "connection_id": SEED_CUSTOM_CONNECTION_ID,
+    "display_name": "local test",
+    "kind": "custom_local",
+    "protocol": "openai_chat_completions",
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model_id": "",
+    "enabled": True,
+    "auth": {"type": "none"},
+}
+
+
+def ensure_seed_custom_connection(vlm_settings) -> bool:
+    """Insert the one-time example custom connection (REQ-C1/C2).
+
+    Returns True when the settings flag changed or the connection file was written,
+    so the caller can persist config.ini. If any custom connection already exists,
+    only the marker is set; nothing is injected.
+    """
+    if bool(getattr(vlm_settings, "custom_connections_seeded", False)):
+        return False
+    existing = load_custom_connections()
+    # Do not overwrite a file that failed to parse; the user may still repair it.
+    if VLM_CONNECTIONS_PATH.name in load_problems():
+        return False
+    if not existing and save_custom_connections([dict(SEED_CUSTOM_CONNECTION)]):
+        vlm_settings.custom_connections_seeded = True
+        return True
+    if existing:
+        vlm_settings.custom_connections_seeded = True
+        return True
+    return False
+
+
 def new_connection_id(prefix: str = "custom") -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
 

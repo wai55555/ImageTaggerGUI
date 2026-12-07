@@ -256,6 +256,9 @@ class Vlm:
     execution_mode: str = "builtin_fallback"
     selected_connection_id: str = ""
     connection_order: str = DEFAULT_VLM_CONNECTION_ORDER
+    # One-time seed marker for the example custom connection. Once set, deleting
+    # the example never recreates it.
+    custom_connections_seeded: bool = False
     # Cloudflare Workers AI はアカウント ID を URL に含むため別途保持する。
     cloudflare_account_id: str = ""
     # 複数Workspace対象のAnthropic APIキーで必要。単一Workspaceキーなら空でよい。
@@ -682,6 +685,8 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
         execution_mode=g('execution_mode', d.execution_mode).strip().lower() or d.execution_mode,
         selected_connection_id=g('selected_connection_id', d.selected_connection_id),
         connection_order=g('connection_order', d.connection_order),
+        custom_connections_seeded=gb('custom_connections_seeded',
+                                     d.custom_connections_seeded),
         cloudflare_account_id=g('cloudflare_account_id', d.cloudflare_account_id).strip(),
         anthropic_workspace_id=g('anthropic_workspace_id', d.anthropic_workspace_id).strip(),
         language=g('language', d.language),

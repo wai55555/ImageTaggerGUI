@@ -140,6 +140,17 @@ def main():
     except Exception:
         pass
 
+    # Add the example custom connection once. The marker is saved so deleting it
+    # later does not recreate it (REQ-C1/C2).
+    try:
+        import app_settings
+        import vlm_config
+        startup_settings = app_settings.load_settings(app_settings.load_config())
+        if vlm_config.ensure_seed_custom_connection(startup_settings.vlm):
+            app_settings.save_config(startup_settings)
+    except Exception:
+        pass
+
     window = MainWindow()
     window.show()
 
