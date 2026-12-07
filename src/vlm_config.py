@@ -482,7 +482,8 @@ def has_saved_model_selection(vlm_settings) -> bool:
         or str(getattr(vlm_settings, "selected_model_id", "") or "").strip()
         or str(getattr(vlm_settings, "selected_provider_id", "") or "").strip()
         or str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
-        or bool(route_model_map(vlm_settings)))
+        or (bool(route_model_map(vlm_settings))
+            and bool(str(getattr(vlm_settings, "connection_order", "") or "").strip())))
 
 
 def selection_for_settings(vlm_settings) -> tuple[str, str] | None:
@@ -516,7 +517,10 @@ def selection_for_settings(vlm_settings) -> tuple[str, str] | None:
             or old_provider or model_id or conn_id):
         return None
     rows = route_model_map(vlm_settings)
-    for provider in _connection_order(vlm_settings):
+    enabled_order = [p.strip() for p in
+                     str(getattr(vlm_settings, "connection_order", "") or "").split(",")
+                     if p.strip()]
+    for provider in enabled_order:
         cid = _builtin_connection_id(provider)
         if cid and cid in rows:
             return cid, rows[cid]

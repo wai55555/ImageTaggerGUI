@@ -1250,10 +1250,8 @@ class VlmSettingsDialog(QDialog):
         enabled_providers = [self._route_rows[cid]["conn"].provider_id
                              for cid in self._route_order
                              if self._route_rows[cid]["enabled"].isChecked()]
-        if not custom_mode and not enabled_providers:
-            QMessageBox.warning(self, self._t("Vlm", "Settings_Routes"),
-                                self._t("Vlm", "Settings_Route_Select_Required"))
-            return
+        # An empty enabled set is a valid saved state: the dialog shows the
+        # recommended-tab empty message, and no route may remain primary.
 
         # REQ-5.3 / R7-10・R11-9: 検証が全て通るまで共有オブジェクトを変更しない。
         # 変更はすべてローカルの pending に溜め、保存成功時にだけ適用する。
@@ -1262,12 +1260,13 @@ class VlmSettingsDialog(QDialog):
             for cid in self._route_order
             if self._route_rows[cid]["model_edit"].currentText().strip()
         }
+        enabled_cids = [
+            cid for cid in self._route_order
+            if self._route_rows[cid]["enabled"].isChecked()]
         primary_cid = str(v.model_connection_id or "")
-        if primary_cid not in row_models:
-            primary_cid = next(
-                (cid for cid in self._route_order
-                 if cid in row_models and self._route_rows[cid]["enabled"].isChecked()),
-                "")
+        if (primary_cid not in row_models or primary_cid not in enabled_cids):
+            # A disabled route cannot remain the default generation route.
+            primary_cid = next((cid for cid in enabled_cids if cid in row_models), "")
         primary_model = row_models.get(primary_cid, "")
         pending = {
             # The legacy profile id is consumed only for migration; new saves use the
@@ -1290,8 +1289,7 @@ class VlmSettingsDialog(QDialog):
             "language": self.language_combo.currentData() or "en",
             "max_output_tokens": int(self.max_tokens.value()),
         }
-        if enabled_providers:
-            pending["connection_order"] = ",".join(enabled_providers)
+        pending["connection_order"] = ",".join(enabled_providers)
         # API キーは「APIキー登録」ボタン経由で即時保存されるので、ここでは扱わない。
 
         before = {name: getattr(v, name) for name in pending}

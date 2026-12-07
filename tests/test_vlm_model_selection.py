@@ -545,6 +545,7 @@ def test_dialog_has_no_profile_picker_and_route_rows_own_models() -> None:
     try:
         assert not hasattr(dlg, "profile_combo")
         dlg._set_route_model("builtin-openrouter", "google/model-b")
+        dlg._route_rows["builtin-openrouter"]["enabled"].setChecked(True)
         assert dlg._vlm.model_connection_id == "builtin-openrouter"
         assert dlg._vlm.selected_model_id == "google/model-b"
         dlg._on_save()
@@ -698,3 +699,53 @@ def test_legacy_profile_model_override_migrates_to_route_model() -> None:
     assert s.selected_model_id == "grok-4.6"
     assert s.model_profile_id == ""
     assert s.model_id_overrides == ""
+
+
+def test_saving_with_disabled_primary_promotes_the_first_enabled_route() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    import app_settings
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    M.set_live_models("gemini", [M.LiveModel("gemini-a")])
+    M.set_live_models("openrouter", [M.LiveModel("google/model-b")])
+    s = app_settings.load_settings(app_settings.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    s.vlm.connection_order = "gemini,openrouter"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._set_route_model("builtin-openrouter", "google/model-b")
+        dlg._route_rows["builtin-gemini"]["enabled"].setChecked(False)
+        dlg._on_save()
+        reloaded = app_settings.load_settings(app_settings.load_config())
+        assert reloaded.vlm.connection_order == "openrouter"
+        assert reloaded.vlm.model_connection_id == "builtin-openrouter"
+        assert reloaded.vlm.selected_model_id == "google/model-b"
+    finally:
+        dlg.close()
+
+
+def test_saving_with_no_enabled_route_keeps_no_primary() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    import app_settings
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    s = app_settings.load_settings(app_settings.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        for row in dlg._route_rows.values():
+            row["enabled"].setChecked(False)
+        dlg._on_save()
+        reloaded = app_settings.load_settings(app_settings.load_config())
+        assert reloaded.vlm.connection_order == ""
+        assert reloaded.vlm.model_connection_id == ""
+        assert reloaded.vlm.selected_model_id == ""
+        assert vlm_config.selection_for_settings(reloaded.vlm) is None
+    finally:
+        dlg.close()
