@@ -728,12 +728,17 @@ def test_saving_with_disabled_primary_promotes_the_first_enabled_route() -> None
 
 
 def test_saving_with_no_enabled_route_keeps_no_primary() -> None:
+    from types import SimpleNamespace
+
     from PySide6.QtWidgets import QApplication
 
     import app_settings
     from vlm_settings_dialog import VlmSettingsDialog
+    from vlm_worker import VlmCaptionWorker
 
     _app = QApplication.instance() or QApplication([])
+    # A restored live list must not act as a fallback after every route was disabled.
+    M.set_live_models("gemini", [M.LiveModel("gemini-a")])
     s = app_settings.load_settings(app_settings.get_default_config())
     s.vlm.model_connection_id = "builtin-gemini"
     s.vlm.selected_model_id = "gemini-a"
@@ -747,5 +752,9 @@ def test_saving_with_no_enabled_route_keeps_no_primary() -> None:
         assert reloaded.vlm.model_connection_id == ""
         assert reloaded.vlm.selected_model_id == ""
         assert vlm_config.selection_for_settings(reloaded.vlm) is None
+        worker = VlmCaptionWorker(
+            SimpleNamespace(vlm=reloaded.vlm),
+            get_string=lambda *a, **kw: a[-1] if a else "")
+        assert worker._build_runtime() is None
     finally:
         dlg.close()

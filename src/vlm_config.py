@@ -493,6 +493,11 @@ def selection_for_settings(vlm_settings) -> tuple[str, str] | None:
     old profile id (live-list match), then the first VLM-capable model in the first
     connection's live list. No hard-coded model id default exists.
     """
+    # An explicitly empty connection order means the user saved every route as
+    # disabled. Do not fall back to a live model in that state.
+    raw_order = str(getattr(vlm_settings, "connection_order", "") or "").strip()
+    if not raw_order:
+        return None
     conn_id = str(getattr(vlm_settings, "model_connection_id", "") or "").strip()
     model_id = str(getattr(vlm_settings, "selected_model_id", "") or "").strip()
     if conn_id and model_id:
