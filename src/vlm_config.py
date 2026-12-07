@@ -5,8 +5,6 @@ app_settings.py（既存設定の器）と vlm_* 群（機能本体）を疎結�
 """
 from __future__ import annotations
 
-import dataclasses
-import hashlib
 import json
 import os
 import time
@@ -14,13 +12,20 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
+import vlm_models
 from constants import WRITABLE_BASE_DIR as BASE_DIR
 from utils import write_debug_log
-from vlm_connections import VlmConnection, default_builtin_connections, normalize_model_id
+from vlm_connections import (
+    VlmConnection,
+    default_builtin_connections,
+    normalize_model_id,
+)
 from vlm_model_equivalents import LEGACY_PROFILE_BINDINGS, equivalent_models
-import vlm_models
 from vlm_models import (
-    ModelBinding, VlmModelProfile, is_vlm_model_id, register_discovered_vlm_ids,
+    ModelBinding,
+    VlmModelProfile,
+    is_vlm_model_id,
+    register_discovered_vlm_ids,
 )
 from vlm_profiles import GenerationProfile
 from vlm_router import RouterPolicy, parse_execution_mode

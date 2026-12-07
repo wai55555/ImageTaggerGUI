@@ -12,30 +12,49 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from typing import Callable
+from collections.abc import Callable
 
 from PySide6.QtCore import Qt, QThread, QTimer, Slot
-from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QInputDialog, QMessageBox, QPushButton, QRadioButton, QScrollArea, QSizePolicy,
-    QSpinBox, QVBoxLayout, QWidget,
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
 )
 
+import app_settings
 import vlm_config
 import vlm_connections
 import vlm_models
 import vlm_profiles
 import vlm_secrets
-import app_settings
-from utils import write_debug_log
 from custom_connection_dialog import CustomConnectionDialog
+from utils import write_debug_log
 from vlm_connections import ConnectionKind, VlmConnection
 from vlm_diagnostics import DiagStatus, format_report_lines, status_label
 from vlm_errors import VlmAttemptError, attempt_error_text
 from vlm_model_list import (
-    ModelCatalogEntry, catalog_entry_from_id, filter_vlm_catalog,
+    ModelCatalogEntry,
+    catalog_entry_from_id,
+    filter_vlm_catalog,
 )
 from vlm_prompt_preview import PromptPreviewRoute, build_prompt_preview
 from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
@@ -1329,4 +1348,4 @@ def _combo(pairs) -> QComboBox:
 
 def _select(combo: QComboBox, value) -> None:
     idx = combo.findData(str(value))
-    combo.setCurrentIndex(idx if idx >= 0 else 0)
+    combo.setCurrentIndex(max(idx, 0))

@@ -104,7 +104,7 @@ def test_invalid_entries_are_not_overwritten_by_seeding(monkeypatch, tmp_path):
 
 def test_seed_marker_round_trips_and_deletion_stays_deleted(monkeypatch, tmp_path):
     import app_settings
-    path = _isolate(monkeypatch, tmp_path)
+    _isolate(monkeypatch, tmp_path)
     config = tmp_path / "config.ini"
     monkeypatch.setattr(app_settings, "CONFIG_PATH", config)
     settings = app_settings.load_settings(app_settings.get_default_config())

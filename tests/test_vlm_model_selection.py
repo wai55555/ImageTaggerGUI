@@ -5,8 +5,6 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import vlm_config
@@ -178,6 +176,7 @@ def test_broken_saved_list_is_ignored_as_unfetched() -> None:
 
 def test_failed_fetch_does_not_overwrite_saved_list() -> None:
     from PySide6.QtWidgets import QApplication
+
     import app_settings
     from vlm_errors import VlmAttemptError, VlmErrorReason
     from vlm_settings_dialog import VlmSettingsDialog
@@ -224,6 +223,7 @@ def test_legacy_profile_without_a_binding_starts_unselected() -> None:
 
 def test_settings_picker_selects_connection_model_pair(monkeypatch) -> None:
     from PySide6.QtWidgets import QApplication
+
     import app_settings
 
     _app = QApplication.instance() or QApplication([])
@@ -276,6 +276,7 @@ def test_fallback_to_an_unfetched_provider_keeps_the_mapped_id() -> None:
 
 def test_empty_successful_list_is_cached_and_marks_selected_unlisted() -> None:
     from PySide6.QtWidgets import QApplication
+
     import app_settings
     from vlm_settings_dialog import VlmSettingsDialog
 
@@ -369,7 +370,11 @@ def test_router_excludes_unconfirmed_binding_and_reports_no_candidate() -> None:
 
 
 def test_router_builtin_fallback_keeps_connection_order() -> None:
-    from vlm_router import RouterPolicy, order_connections_by_provider, select_candidates
+    from vlm_router import (
+        RouterPolicy,
+        order_connections_by_provider,
+        select_candidates,
+    )
     M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
     M.set_live_models("openrouter",
                       [M.LiveModel("google/gemma-4-26b-a4b-it:free")])
@@ -392,6 +397,7 @@ def test_router_builtin_fallback_keeps_connection_order() -> None:
 def test_unlisted_selected_model_is_gray_in_the_picker() -> None:
     from PySide6.QtGui import QColor
     from PySide6.QtWidgets import QApplication
+
     from vlm_model_picker_dialog import VlmModelPickerDialog
 
     _app = QApplication.instance() or QApplication([])
@@ -446,6 +452,7 @@ def test_saved_list_timestamp_is_exposed_after_restore() -> None:
 
 def test_model_change_and_save_keep_the_generation_profile() -> None:
     from PySide6.QtWidgets import QApplication
+
     import app_settings
     from vlm_settings_dialog import VlmSettingsDialog
 
@@ -467,6 +474,7 @@ def test_model_change_and_save_keep_the_generation_profile() -> None:
 
 def test_worker_without_any_selectable_model_tells_the_user() -> None:
     from types import SimpleNamespace
+
     from vlm_worker import VlmCaptionWorker
 
     M.clear_live_models()
@@ -492,6 +500,7 @@ def test_restored_list_logs_its_fetch_time(monkeypatch) -> None:
 
 def test_picker_groups_router_prefixes_and_searches() -> None:
     from PySide6.QtWidgets import QApplication
+
     from vlm_model_picker_dialog import VlmModelPickerDialog
 
     _app = QApplication.instance() or QApplication([])
@@ -524,6 +533,7 @@ def test_picker_groups_router_prefixes_and_searches() -> None:
 
 def test_dialog_has_no_profile_picker_and_route_rows_own_models() -> None:
     from PySide6.QtWidgets import QApplication
+
     import app_settings
     from vlm_settings_dialog import VlmSettingsDialog
 
@@ -548,6 +558,7 @@ def test_dialog_has_no_profile_picker_and_route_rows_own_models() -> None:
 
 def test_picker_accepts_single_selection_without_double_click() -> None:
     from PySide6.QtWidgets import QApplication
+
     from vlm_model_picker_dialog import VlmModelPickerDialog
 
     _app = QApplication.instance() or QApplication([])
@@ -566,6 +577,7 @@ def test_picker_accepts_single_selection_without_double_click() -> None:
 
 def test_picker_top_row_uses_display_name_when_listed() -> None:
     from PySide6.QtWidgets import QApplication
+
     from vlm_model_picker_dialog import VlmModelPickerDialog
 
     _app = QApplication.instance() or QApplication([])
@@ -581,6 +593,7 @@ def test_picker_top_row_uses_display_name_when_listed() -> None:
 
 def test_picker_search_filters_groups_and_display_names() -> None:
     from PySide6.QtWidgets import QApplication
+
     from vlm_model_picker_dialog import VlmModelPickerDialog
 
     _app = QApplication.instance() or QApplication([])
@@ -610,6 +623,7 @@ def test_picker_search_filters_groups_and_display_names() -> None:
 
 def test_save_promotes_first_enabled_route_when_primary_is_empty() -> None:
     from PySide6.QtWidgets import QApplication
+
     import app_settings
     from vlm_settings_dialog import VlmSettingsDialog
 
@@ -636,6 +650,7 @@ def test_save_promotes_first_enabled_route_when_primary_is_empty() -> None:
 
 def test_cancel_restores_route_edits_on_disk_after_autosave() -> None:
     from PySide6.QtWidgets import QApplication
+
     import app_settings
     from vlm_settings_dialog import VlmSettingsDialog
 
@@ -657,6 +672,7 @@ def test_cancel_restores_route_edits_on_disk_after_autosave() -> None:
 
 def test_recommended_tab_is_empty_on_open_when_no_route_is_enabled() -> None:
     from PySide6.QtWidgets import QApplication
+
     import app_settings
     from vlm_settings_dialog import VlmSettingsDialog
 
