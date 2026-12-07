@@ -134,6 +134,16 @@ def test_failed_fetch_does_not_overwrite_saved_list() -> None:
     assert before != path.read_bytes()
 
 
+def test_prompt_profile_and_model_selection_are_independent() -> None:
+    M.set_live_models("gemini", [M.LiveModel("gemini-live")])
+    s = _settings("builtin-gemini", "gemini-live")
+    s.generation_profile_id = "default-tags-en"
+    assert vlm_config.selection_for_settings(s) == (
+        "builtin-gemini", "gemini-live")
+    s.selected_model_id = "gemini-other"
+    assert s.generation_profile_id == "default-tags-en"
+
+
 def test_legacy_profile_id_migrates_to_connection_and_model() -> None:
     M.clear_live_models()
     s = _settings(order="xai,openrouter")
@@ -145,6 +155,29 @@ def test_legacy_profile_without_a_binding_starts_unselected() -> None:
     s = _settings(order="gemini")
     s.model_profile_id = "unknown-legacy-profile"
     assert vlm_config.selection_for_settings(s) is None
+
+
+def test_settings_picker_selects_connection_model_pair(monkeypatch) -> None:
+    from PySide6.QtWidgets import QApplication
+    import app_settings
+
+    _app = QApplication.instance() or QApplication([])
+    M.set_live_models("gemini", [
+        M.LiveModel("gemini-live-a"), M.LiveModel("gemini-live-b")])
+    s = app_settings.load_settings(app_settings.get_default_config())
+    from vlm_settings_dialog import VlmSettingsDialog
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        labels = [dlg.profile_combo.itemData(i)
+                  for i in range(dlg.profile_combo.count())]
+        chosen = next(p for p in labels if "gemini-live-b" in p)
+        dlg.profile_combo.setCurrentIndex(dlg.profile_combo.findData(chosen))
+        dlg._on_profile_changed()
+        assert dlg._vlm.model_connection_id == "builtin-gemini"
+        assert dlg._vlm.selected_model_id == "gemini-live-b"
+        assert dlg._vlm.model_profile_id == ""
+    finally:
+        dlg.close()
 
 
 def test_equivalence_row_suppresses_exact_id_for_providers_outside_row() -> None:
