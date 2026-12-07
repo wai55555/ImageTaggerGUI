@@ -123,15 +123,26 @@ def test_broken_saved_list_is_ignored_as_unfetched() -> None:
 
 
 def test_failed_fetch_does_not_overwrite_saved_list() -> None:
+    from PySide6.QtWidgets import QApplication
+    import app_settings
+    from vlm_errors import VlmAttemptError, VlmErrorReason
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
     M.set_live_models("gemini", [M.LiveModel("gemini-live")])
     path = M.LIVE_MODEL_LISTS_DIR / "gemini.json"
     before = path.read_bytes()
-    # A fetch failure never calls set_live_models(); leaving the cache untouched
-    # must leave the last successful file byte-for-byte unchanged.
-    assert M.set_live_models("gemini", [M.LiveModel("gemini-new")]) is None
-    after = json.loads(path.read_text(encoding="utf-8"))
-    assert after["models"][0]["model_id"] == "gemini-new"
-    assert before != path.read_bytes()
+    before_memory = M.live_models("gemini")
+    settings = app_settings.load_settings(app_settings.get_default_config())
+    dialog = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        dialog._on_model_list(
+            "builtin-gemini",
+            VlmAttemptError(VlmErrorReason.TIMEOUT, None, "timeout"))
+        assert path.read_bytes() == before
+        assert M.live_models("gemini") == before_memory
+    finally:
+        dialog.close()
 
 
 def test_prompt_profile_and_model_selection_are_independent() -> None:
@@ -189,3 +200,82 @@ def test_equivalence_row_suppresses_exact_id_for_providers_outside_row() -> None
                   "gemini,openrouter")
     profile = vlm_config.resolve_model_profile(s)
     assert profile.binding_for("openrouter") is None
+
+
+def test_available_profiles_are_not_filtered_by_connection_order() -> None:
+    M.set_live_models("openrouter", [M.LiveModel("vendor/model")])
+    s = _settings(order="gemini")
+    assert any("vendor/model" in p.profile_id
+               for p in vlm_config.available_profiles(s))
+
+
+def test_fallback_to_an_unfetched_provider_keeps_the_mapped_id() -> None:
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    # openrouter has no fetched list in this test; it is unknown, not absent.
+    s = _settings("builtin-gemini", "gemma-4-26b-a4b-it",
+                  "gemini,openrouter")
+    profile = vlm_config.resolve_model_profile(s)
+    assert profile.binding_for("openrouter").model_id == (
+        "google/gemma-4-26b-a4b-it:free")
+
+
+def test_empty_successful_list_is_cached_and_marks_selected_unlisted() -> None:
+    from PySide6.QtWidgets import QApplication
+    import app_settings
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    M.set_live_models("gemini", [M.LiveModel("gemini-live")])
+    settings = app_settings.load_settings(app_settings.get_default_config())
+    settings.vlm.model_connection_id = "builtin-gemini"
+    settings.vlm.selected_model_id = "gemini-live"
+    dialog = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
+    try:
+        dialog._on_model_list("builtin-gemini", [])
+        assert M.live_models_loaded("gemini") is True
+        assert M.live_models("gemini") == ()
+        payload = json.loads((M.LIVE_MODEL_LISTS_DIR / "gemini.json").read_text(
+            encoding="utf-8"))
+        assert payload["models"] == []
+        assert settings.vlm.selected_model_id == "gemini-live"
+    finally:
+        dialog.close()
+
+
+def test_saved_file_with_an_invalid_row_is_not_registered() -> None:
+    M.LIVE_MODEL_LISTS_DIR.mkdir(parents=True, exist_ok=True)
+    (M.LIVE_MODEL_LISTS_DIR / "gemini.json").write_text(json.dumps({
+        "version": M.LIVE_MODEL_LISTS_VERSION,
+        "provider_id": "gemini",
+        "fetched_at": "2026-12-07T00:00:00+00:00",
+        "models": [{"model_id": "ok"}, {"model_id": ""}],
+    }), encoding="utf-8")
+    M.clear_live_models()
+    assert M.load_saved_live_models() == 0
+    assert M.live_models_loaded("gemini") is False
+
+
+def test_unresolved_legacy_profile_does_not_use_a_default_model() -> None:
+    M.set_live_models("gemini", [M.LiveModel("gemini-live")])
+    s = _settings()
+    s.model_profile_id = "removed-profile"
+    assert vlm_config.selection_for_settings(s) is None
+
+
+def test_fallback_off_does_not_send_to_another_provider(monkeypatch) -> None:
+    import vlm_secrets
+    from vlm_worker import VlmCaptionWorker
+
+    monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "key")
+    M.set_live_models("gemini", [M.LiveModel("gemini-other")])
+    M.set_live_models("openrouter",
+                      [M.LiveModel("google/gemma-4-26b-a4b-it:free")])
+    s = _settings("builtin-gemini", "gemma-4-26b-a4b-it",
+                  "gemini,openrouter")
+    s.provider_fallback = False
+    from types import SimpleNamespace
+    worker = VlmCaptionWorker(SimpleNamespace(vlm=s),
+                              get_string=lambda *a, **k: a[-1] if a else "")
+    runtime = worker._build_runtime()
+    assert runtime is not None
+    assert runtime["candidates"].connection_ids == []

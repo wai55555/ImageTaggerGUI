@@ -609,6 +609,14 @@ class VlmSettingsDialog(QDialog):
         profile_id = profile.profile_id if profile is not None else self._vlm.model_profile_id
         vlm_config.set_model_id_override(self._vlm, r["conn"].provider_id, text,
                                          profile_id=profile_id)
+        selected = vlm_config.selection_for_settings(self._vlm)
+        if selected is not None and selected[0] == cid:
+            # Editing the primary route is a model-selection change too; keep the
+            # picker, saved selection, and execution model on the same id.
+            self._vlm.model_connection_id = cid
+            self._vlm.selected_model_id = text
+            self._vlm.model_profile_id = ""
+            self._reload_profiles()
         if text:
             r["conn"].model_id = text   # 診断・キー登録がこの場で新IDを使えるように
             # このIDが「モデル一覧を取得」で拾ったVLM（出荷カタログに無いかもしれない）
@@ -644,6 +652,8 @@ class VlmSettingsDialog(QDialog):
         api_key = vlm_secrets.get_secret(conn.auth.secret_ref) if conn.auth.type != "none" else None
         self._set_route_status(r, self._t("Vlm", "Settings_Route_FetchModels_Busy"))
         self._ml_pending_cid = cid
+        self._ml_pending_account = str(
+            getattr(self._vlm, "cloudflare_account_id", "") or "")
         self._ml_thread = QThread(self)
         self._ml_worker = VlmModelListWorker(conn, api_key)
         self._ml_worker.moveToThread(self._ml_thread)
@@ -671,31 +681,39 @@ class VlmSettingsDialog(QDialog):
             return
 
         provider_id = r["conn"].provider_id
+        if (provider_id == "cloudflare"
+                and str(getattr(self._vlm, "cloudflare_account_id", "") or "")
+                != getattr(self, "_ml_pending_account", "")):
+            # The account changed while the request was in flight. Do not apply the
+            # old account's list to memory, disk, or this route.
+            self._set_route_status(r, self._t(
+                "Vlm", "Settings_Route_FetchModels_AccountChanged"))
+            return
         entries = [entry if isinstance(entry, ModelCatalogEntry)
                    else catalog_entry_from_id(provider_id, str(entry))
                    for entry in result]
         vlm_entries = filter_vlm_catalog(entries)
         vlm_ids = [entry.model_id for entry in vlm_entries]
-        if not vlm_ids:
-            # A syntactically valid but empty response is not evidence that every
-            # previously listed model disappeared. Keep the process cache and the
-            # current route untouched.
-            self._set_route_status(r, self._t(
-                "Vlm", "Settings_Route_FetchModels_NoMatch",
-                profile=(vlm_config.resolve_model_profile(self._vlm).display_name
-                         if vlm_config.resolve_model_profile(self._vlm) is not None
-                         else self._vlm.model_profile_id)))
-            return
-        # The live list is the source of truth for selectable models; the bundled
-        # catalog only supplies display/bundling metadata.
+        # A successful fetch is authoritative even when it contains no VLM rows.
+        # Save the empty list too, keep the selected id, and let the route/picker
+        # show it as unlisted.
         vlm_models.set_live_models(provider_id, vlm_entries)
-        vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
+        if vlm_ids:
+            vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
         r["model_ids"] = vlm_ids
         combo = r["model_edit"]
         combo.blockSignals(True)
         combo.clear()
         combo.addItems(vlm_ids)
         combo.blockSignals(False)
+        if not vlm_ids:
+            self._set_route_status(r, self._t(
+                "Vlm", "Settings_Route_FetchModels_NoMatch",
+                profile=(vlm_config.resolve_model_profile(self._vlm).display_name
+                         if vlm_config.resolve_model_profile(self._vlm) is not None
+                         else self._vlm.model_profile_id)))
+            self._reload_profiles()
+            return
 
         selected = vlm_config.selection_for_settings(self._vlm)
         chosen = ""
@@ -1252,6 +1270,7 @@ class VlmSettingsDialog(QDialog):
         if account_changed:
             # The previous account's model list is not evidence for the new account.
             vlm_models.clear_live_models("cloudflare")
+            vlm_models.remove_saved_live_models("cloudflare")
             self._reload_profiles(self._vlm.model_profile_id)
         self._persist_immediate_settings()
 
@@ -1399,16 +1418,18 @@ class VlmSettingsDialog(QDialog):
             "language": self.language_combo.currentData() or "en",
             "max_output_tokens": int(self.max_tokens.value()),
         }
+        saved_selection = vlm_config.has_saved_model_selection(v)
         pending_profile = vlm_config.resolve_model_profile(v)
-        if pending_profile is not None and pending_profile.bindings:
-            provider_id, binding = next(iter(pending_profile.bindings.items()))
-            pending["selected_provider_id"] = provider_id
-            pending["selected_model_id"] = binding.model_id
-            pending["model_connection_id"] = vlm_config._builtin_connection_id(provider_id)
-        elif not pending["model_profile_id"]:
-            pending["selected_provider_id"] = ""
-            pending["selected_model_id"] = ""
-            pending["model_connection_id"] = ""
+        if (self._profile_selection_changed or saved_selection):
+            if pending_profile is not None and pending_profile.bindings:
+                provider_id, binding = next(iter(pending_profile.bindings.items()))
+                pending["selected_provider_id"] = provider_id
+                pending["selected_model_id"] = binding.model_id
+                pending["model_connection_id"] = vlm_config._builtin_connection_id(provider_id)
+            else:
+                pending["selected_provider_id"] = ""
+                pending["selected_model_id"] = ""
+                pending["model_connection_id"] = ""
         if enabled_providers:
             pending["connection_order"] = ",".join(enabled_providers)
         # API キーは「APIキー登録」ボタン経由で即時保存されるので、ここでは扱わない。
@@ -1439,19 +1460,12 @@ class VlmSettingsDialog(QDialog):
         """
         self._restore_touched_secrets()
         immediate = {"cloudflare_account_id", "anthropic_workspace_id"}
-        ordered_profiles = vlm_config.available_profiles(self._vlm_before_dialog)
-        valid_profile_ids = {p.profile_id for p in ordered_profiles}
-        fallback_profile_id = self._vlm_before_dialog.model_profile_id
-        # 空は「未選択（REQ-18 の既定解決に任せる）」なので、先頭へ固定しない。
-        if fallback_profile_id and fallback_profile_id not in valid_profile_ids:
-            fallback_profile_id = next(
-                (p.profile_id for p in ordered_profiles), self._vlm.model_profile_id)
         for field in dataclasses.fields(self._vlm):
             if field.name not in immediate:
-                value = getattr(self._vlm_before_dialog, field.name)
-                if field.name == "model_profile_id":
-                    value = fallback_profile_id
-                setattr(self._vlm, field.name, value)
+                # Restore the exact pre-dialog snapshot, including a legacy
+                # model_profile_id. Migration happens on resolve/save, not here.
+                setattr(self._vlm, field.name,
+                        getattr(self._vlm_before_dialog, field.name))
         # A diagnostic/API-key callback may have saved the whole in-memory
         # dataclass while regular dialog edits were still pending. Re-save the
         # restored snapshot plus the intentionally retained immediate fields.

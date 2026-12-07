@@ -305,8 +305,13 @@ def _profile_from_selection(connection_id: str, model_id: str,
             candidate = equivalents.get(other_provider)
         else:
             candidate = model_id
-        if candidate and any(str(getattr(m, "model_id", m)).strip() == candidate
-                             for m in vlm_models.live_models(other_provider)):
+        if not candidate:
+            continue
+        listed = any(str(getattr(m, "model_id", m)).strip() == candidate
+                     for m in vlm_models.live_models(other_provider))
+        # An unfetched provider is unknown, not absent (H-1): keep the mapped id
+        # as a runtime candidate. If its list is loaded and lacks the id, exclude it.
+        if listed or not vlm_models.live_models_loaded(other_provider):
             bindings[other_provider] = ModelBinding(other_provider, candidate, True)
     display = vlm_models.live_model_display_name(provider, model_id)
     return VlmModelProfile(
@@ -321,9 +326,8 @@ def _profile_from_selection(connection_id: str, model_id: str,
 def _legacy_selection(vlm_settings) -> tuple[str, str] | None:
     """REQ-8: convert an old model_profile_id using the current live lists.
 
-    The bundled catalog is no longer shipped, so the old profile's canonical id is
-    the only reliable information. Match it against each connection's live list in
-    connection order. If nothing matches, start unselected rather than guessing.
+    The frozen binding rows are authoritative. If the old id has no row, start
+    unselected rather than guessing from a prefix/suffix match.
     """
     old = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
     if not old:
@@ -335,17 +339,16 @@ def _legacy_selection(vlm_settings) -> tuple[str, str] | None:
         conn_id = _builtin_connection_id(provider)
         if conn_id and provider in legacy_bindings:
             return conn_id, legacy_bindings[provider]
-    old_base = strip_provider_prefix(old).lower()
-    for provider in _connection_order(vlm_settings):
-        conn_id = _builtin_connection_id(provider)
-        if not conn_id:
-            continue
-        for live in vlm_models.live_models(provider):
-            model_id = str(getattr(live, "model_id", live)).strip()
-            if (model_id.lower() == old.lower()
-                    or strip_provider_prefix(model_id).lower() == old_base):
-                return conn_id, model_id
     return None
+
+
+def has_saved_model_selection(vlm_settings) -> bool:
+    """Whether any explicit/legacy selection was saved (not just a default)."""
+    return bool(
+        str(getattr(vlm_settings, "model_connection_id", "") or "").strip()
+        or str(getattr(vlm_settings, "selected_model_id", "") or "").strip()
+        or str(getattr(vlm_settings, "selected_provider_id", "") or "").strip()
+        or str(getattr(vlm_settings, "model_profile_id", "") or "").strip())
 
 
 def selection_for_settings(vlm_settings) -> tuple[str, str] | None:
@@ -373,6 +376,11 @@ def selection_for_settings(vlm_settings) -> tuple[str, str] | None:
     legacy = _legacy_selection(vlm_settings)
     if legacy is not None:
         return legacy
+    # A saved but unresolvable selection must start unselected, not silently
+    # substitute the first live model.
+    if (str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+            or old_provider or model_id or conn_id):
+        return None
     for provider in _connection_order(vlm_settings):
         conn_id = _builtin_connection_id(provider)
         if not conn_id:
@@ -411,7 +419,12 @@ def available_profiles(vlm_settings) -> list[VlmModelProfile]:
     """Live-list model choices. Kept for callers that still need a route descriptor."""
     out: list[VlmModelProfile] = []
     seen: set[tuple[str, str]] = set()
-    for provider_id in _connection_order(vlm_settings):
+    # connection_order decides the default and execution order, not which fetched
+    # providers are visible in the picker.
+    ordered = _connection_order(vlm_settings)
+    providers = ordered + [c.provider_id for c in default_builtin_connections()
+                           if c.provider_id not in ordered]
+    for provider_id in providers:
         conn_id = _builtin_connection_id(provider_id)
         if not conn_id:
             continue

@@ -152,6 +152,17 @@ def save_live_models(provider_id: str, models, fetched_at: str | None = None) ->
         return False
 
 
+def remove_saved_live_models(provider_id: str) -> None:
+    """Delete a provider's saved list (used when its account/scope changes)."""
+    provider = str(provider_id or "").strip().lower()
+    if not provider:
+        return
+    try:
+        (LIVE_MODEL_LISTS_DIR / _live_list_filename(provider)).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def load_saved_live_models() -> int:
     """Restore saved provider lists into the in-memory registry (REQ-S2).
 
@@ -173,9 +184,11 @@ def load_saved_live_models() -> int:
             if not provider or not isinstance(rows, list):
                 continue
             models: list[LiveModel] = []
+            invalid = False
             for row in rows:
                 if not isinstance(row, dict) or not str(row.get("model_id", "")).strip():
-                    continue
+                    invalid = True
+                    break
                 models.append(LiveModel(
                     model_id=str(row["model_id"]).strip(),
                     display_name=str(row.get("display_name", "") or ""),
@@ -183,6 +196,10 @@ def load_saved_live_models() -> int:
                     supports_text_output=row.get("supports_text_output"),
                     capability_source=str(row.get("capability_source", "") or ""),
                 ))
+            if invalid:
+                # One malformed row invalidates the provider file; treat it as
+                # not fetched rather than half-loading a corrupted list.
+                continue
             with _LIVE_LOCK:
                 _LIVE_MODELS[provider] = tuple(models)
                 _LIVE_PROVIDERS_LOADED.add(provider)
