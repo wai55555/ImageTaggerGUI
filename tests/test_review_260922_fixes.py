@@ -128,22 +128,6 @@ def test_close_event_waits_for_detached_threads():
 
 # --- [P1] override のモデルを変えたら検証済みを失効させる ---------------------------
 
-def test_changing_the_override_model_takes_effect_immediately():
-    """override のモデルを変えたら、次の合成では新しい ID が使われる。"""
-    import vlm_config as CFG
-
-    s = _vlm_settings()
-    profile = CFG.resolve_model_profile(s)
-    CFG.set_model_id_override(s, "openai", "gpt-5.6-sol", profile_id=s.model_profile_id)
-    bound = CFG.profile_with_override_bindings(s, profile).binding_for("openai")
-    assert bound.model_id == "gpt-5.6-sol"
-    assert bound.vlm_capable is True
-
-    CFG.set_model_id_override(s, "openai", "gpt-5.6-luna", profile_id=s.model_profile_id)
-    rebound = CFG.profile_with_override_bindings(s, profile).binding_for("openai")
-    assert rebound.model_id == "gpt-5.6-luna"
-
-
 def test_same_override_value_keeps_the_capability_state():
     """同じIDで上書きし直しただけなら、ライブ一覧の能力確認は消さない。"""
     import vlm_config as CFG
@@ -169,45 +153,6 @@ def test_clearing_the_override_drops_the_capability_state():
 
 
 # --- [P1] ライブ一覧で見つけた経路が再起動後も残る -----------------------------------
-
-def test_discovered_override_capability_survives_a_restart():
-    """出荷カタログに無いIDでも、保存しておけば再起動後に同じ判定になる。
-
-    これが無いと、再起動後は is_vlm_model_id() が False になり、利用者が明示的に
-    選んだ経路（connection_order=openai）が黙ってプロファイル既定の別経路群へ
-    差し替わっていた。
-    """
-    import vlm_config as CFG
-    import vlm_models as M
-
-    new_id = "future/vendor-vision-1"
-    s = _vlm_settings(connection_order="openai")
-    profile = CFG.resolve_model_profile(s)
-
-    saved = dict(M._DISCOVERED_VLM_MODEL_IDS)
-    try:
-        M._DISCOVERED_VLM_MODEL_IDS.clear()
-        # 「モデル一覧を取得」で拾い、override として保存した状態。
-        M.register_discovered_vlm_ids("openai", [new_id])
-        CFG.set_model_id_override(s, "openai", new_id, profile_id=s.model_profile_id)
-        CFG.mark_override_vlm_capable(s, "openai", new_id, profile_id=s.model_profile_id)
-        in_session = CFG.ordered_builtin_provider_ids(s, profile)
-        assert in_session == ["openai"], in_session
-
-        # 再起動を模す: プロセス内登録だけ消す。
-        M._DISCOVERED_VLM_MODEL_IDS.clear()
-        assert M.is_vlm_model_id(profile, "openai", new_id) is False
-        assert CFG.ordered_builtin_provider_ids(s, profile) != ["openai"]
-
-        # 起動時の復元を通すと、セッション中と同じ判定へ戻る。
-        assert CFG.restore_discovered_vlm_ids(s) == 1
-        assert M.is_vlm_model_id(profile, "openai", new_id) is True
-        assert CFG.ordered_builtin_provider_ids(s, profile) == ["openai"]
-        assert CFG.build_connection_map(s, profile)["builtin-openai"].enabled is True
-    finally:
-        M._DISCOVERED_VLM_MODEL_IDS.clear()
-        M._DISCOVERED_VLM_MODEL_IDS.update(saved)
-
 
 def test_startup_restores_discovered_ids():
     """起動時（_initialize_settings_and_locale）に復元を通していること。"""

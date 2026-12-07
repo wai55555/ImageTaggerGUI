@@ -44,23 +44,6 @@ def test_builtin_xai_connection_template() -> None:
     assert "xai" in vlm_config.KNOWN_BUILTIN_PROVIDERS
 
 
-def test_shipped_grok_profiles() -> None:
-    profiles = {p.profile_id: p for p in vlm_models.default_registry().all_profiles()}
-    # grok-4-3 was removed: an older model priced the same as grok-4-6
-    # (2026-09-22 user decision).
-    assert "grok-4-6" in profiles
-    assert "grok-4-3" not in profiles
-    g = profiles["grok-4-6"]
-    assert g.canonical_model_id == "grok-4.6"
-    assert g.binding_for("xai").model_id == "grok-4.6"
-    assert g.quantization == "provider_managed"
-    assert g.binding_for("xai").vlm_capable is True
-    # 内蔵経路は xai 直販と OpenRouter。並び順がフォールバックの既定順・経路欄の
-    # 表示順そのものなので、本家の xai が先で OpenRouter が次。
-    assert list(g.bindings) == ["xai", "openrouter"]
-    assert g.binding_for("openrouter").model_id == "x-ai/grok-4.6"
-
-
 def test_grok_capability_classification() -> None:
     for mid in ("grok-4.6", "grok-4.5", "grok-4.3", "grok-4-fast",
                 "grok-4.20-multi-agent-0309", "grok-2-vision-1212", "grok-vision-beta"):
@@ -140,14 +123,15 @@ def test_language_models_url_selection() -> None:
     assert captured["url"] == "https://api.x.ai/v1/language-models"
 
 
-def test_grok_profile_enables_only_xai_route() -> None:
+def test_grok_selection_enables_only_xai_route() -> None:
+    vlm_models.set_live_models("xai", [vlm_models.LiveModel("grok-4.6")])
     vs = Vlm()
-    vs.model_profile_id = "grok-4-6"
+    vs.model_connection_id = "builtin-xai"
+    vs.selected_model_id = "grok-4.6"
     mp = vlm_config.resolve_model_profile(vs)
     cm = vlm_config.build_connection_map(vs, mp)
     assert cm["builtin-xai"].enabled is True
     assert cm["builtin-xai"].model_id == "grok-4.6"
-    # Grok プロファイルは他プロバイダーの binding を持たないので他経路は無効化される
     assert cm["builtin-gemini"].enabled is False
     assert cm["builtin-openai"].enabled is False
 

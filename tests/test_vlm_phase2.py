@@ -881,8 +881,15 @@ def test_worker_batch_with_mock(tmp_path, monkeypatch):
     s.vlm.connection_order = "gemini,openrouter,cloudflare"
     s.vlm.provider_fallback = True
     import vlm_models as M, vlm_secrets, vlm_config
+    test_profile = M.VlmModelProfile(
+        "test-gemma", "Gemma test", "gemma-4-26b-a4b-it",
+        bindings={
+            "gemini": M.ModelBinding("gemini", "gemma-4-26b-a4b-it", True),
+            "openrouter": M.ModelBinding("openrouter", "google/gemma-4-26b-a4b-it:free", True),
+            "cloudflare": M.ModelBinding("cloudflare", "@cf/google/gemma-4-26b-a4b-it", True),
+        })
     monkeypatch.setattr(
-        vlm_config, "resolve_model_profile", lambda v: M.GEMMA_4_26B_A4B_IT)
+        vlm_config, "resolve_model_profile", lambda v: test_profile)
     monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "FAKEKEY")
 
     http_calls = []

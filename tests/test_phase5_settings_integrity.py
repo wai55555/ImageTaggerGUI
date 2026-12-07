@@ -98,50 +98,6 @@ def test_custom_connection_none_auth_drops_secret_ref():
 # ---------------------------------------------------------------------------
 
 
-def test_profile_editor_does_not_promote_unproven_binding():
-    from vlm_profile_editor import ProfileEditorDialog
-
-    _qt_app()
-    dialog = ProfileEditorDialog(_t, {
-        "profile_id": "p1", "display_name": "P", "canonical_model_id": "x",
-        "family": "keep-family", "aliases": ["a"],
-        "bindings": {"groq": {"model_id": "m", "vlm_capable": False}},
-    })
-    try:
-        dialog._on_save()
-        result = dialog.result_profile()
-        assert result["bindings"]["groq"]["vlm_capable"] is False
-        # R4-9: 表示していないキーを落とさない
-        assert result["family"] == "keep-family"
-        assert result["aliases"] == ["a"]
-    finally:
-        dialog.close()
-
-
-def test_profile_editor_keeps_bindings_of_providers_without_rows():
-    import vlm_profile_editor
-
-    _qt_app()
-    dialog = vlm_profile_editor.ProfileEditorDialog(_t, {
-        "profile_id": "p1", "display_name": "P", "canonical_model_id": "x",
-        "bindings": {
-            "groq": {"model_id": "m", "vlm_capable": True},
-            "unknown-provider": {"model_id": "u", "vlm_capable": True},
-        },
-    })
-    try:
-        dialog._on_save()
-        bindings = dialog.result_profile()["bindings"]
-        assert "unknown-provider" in bindings
-    finally:
-        dialog.close()
-
-
-# ---------------------------------------------------------------------------
-# REQ-5.3 / R7-10・R11-9: 検証が通るまで共有設定を変えない
-# ---------------------------------------------------------------------------
-
-
 def test_vlm_settings_validation_runs_before_mutating_settings(monkeypatch):
     import app_settings
     from vlm_settings_dialog import VlmSettingsDialog

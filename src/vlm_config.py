@@ -9,21 +9,18 @@ import dataclasses
 import hashlib
 import json
 import os
-import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
 from pathlib import Path
 
 from constants import WRITABLE_BASE_DIR as BASE_DIR
 from utils import write_debug_log
 from vlm_connections import VlmConnection, default_builtin_connections, normalize_model_id
+from vlm_model_equivalents import LEGACY_PROFILE_BINDINGS
 import vlm_models
 from vlm_models import (
-    ModelBinding, VlmModelProfile, VlmModelRegistry,
-    _numeric_tokens, _sig_tokens, default_registry, is_vlm_model_id,
-    register_discovered_vlm_ids,
+    ModelBinding, VlmModelProfile, is_vlm_model_id, register_discovered_vlm_ids,
 )
 from vlm_profiles import GenerationProfile
 from vlm_router import RouterPolicy, parse_execution_mode
@@ -252,302 +249,11 @@ def new_connection_id(prefix: str = "custom") -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
 
-# --- vlm_profiles.json（利用者が作る／編集するモデルプロファイル） -------------------
-# カタログは出荷側の配布物専用で、利用者の手元データとは混ぜない（REQ-13）。
-# VLM 能力は一覧で確認した `vlm_capable` を保存し、再起動後にもプロセス内
-# カタログへ依存しない。自動複写・由来印は持たない。
-
-# load → 変更 → save を跨いで保持する排他。ライブ一覧取得ワーカーと
-# 設定画面（プロファイル編集・削除）が同時に read-modify-write すると、後から
-# 古い一覧で保存した側が相手の追加を消す。atomic write だけでは防げない。
-_PROFILES_LOCK = threading.RLock()
-
-
-@contextmanager
-def user_profiles_transaction():
-    """Hold the profile-file lock across a read-modify-write sequence."""
-    with _PROFILES_LOCK:
-        yield
-
-
-def load_user_profiles() -> list[dict]:
-    with _PROFILES_LOCK:
-        return _load_user_profiles_unlocked()
-
-
-def _load_user_profiles_unlocked() -> list[dict]:
-    name = VLM_PROFILES_PATH.name
-    if not VLM_PROFILES_PATH.is_file():
-        _clear_problem(name)
-        return []
-    try:
-        with VLM_PROFILES_PATH.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError) as e:
-        _set_problem(name, f"{type(e).__name__}: {e}")
-        return []
-    if not isinstance(data, dict):
-        _set_problem(name, "top-level JSON is not an object")
-        return []
-    if not _json_version_ok(data, VLM_PROFILES_VERSION, name=name):
-        _set_problem(name, "unsupported version")
-        return []
-    profs = data.get("profiles")
-    if not isinstance(profs, list):
-        _set_problem(name, "profiles is not a list")
-        return []
-    _clear_problem(name)
-    return [p for p in profs if isinstance(p, dict) and p.get("profile_id")]
-
-
-def save_user_profiles(profiles: list[dict]) -> bool:
-    with _PROFILES_LOCK:
-        return _save_user_profiles_unlocked(profiles)
-
-
-def _save_user_profiles_unlocked(profiles: list[dict]) -> bool:
-    payload = {"version": VLM_PROFILES_VERSION, "profiles": profiles}
-    # REQ-4.2: 壊れている原本は上書き前に退避する（退避できなければ保存しない）。
-    if not _backup_unreadable(VLM_PROFILES_PATH, expected_version=VLM_PROFILES_VERSION,
-                              list_key="profiles"):
-        return False
-    tmp = VLM_PROFILES_PATH.with_name(f"{VLM_PROFILES_PATH.stem}.{uuid.uuid4().hex}.tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, VLM_PROFILES_PATH)
-        _clear_problem(VLM_PROFILES_PATH.name)
-        return True
-    except (OSError, TypeError, ValueError) as e:
-        write_debug_log(f"vlm_config: cannot write {VLM_PROFILES_PATH.name}: {e}")
-        return False
-    finally:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-
-
-def _profile_aliases(raw: object) -> list[str]:
-    """`aliases` を文字列の並びに正規化する（REQ-D10）。
-
-    手編集 JSON で `"aliases": "gemma-4-31b"` のように文字列が入ると、素の反復では
-    1文字ずつ alias として登録され、`resolve_alias()` が短い入力に誤一致しうる。
-    文字列は単一の alias として扱い、リスト／タプル以外の型は無視する。
-    """
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        return [stripped] if stripped else []
-    if not isinstance(raw, (list, tuple)):
-        return []
-    return [str(a) for a in raw if str(a).strip()]
-
-
-def _profile_from_dict(d: dict) -> VlmModelProfile | None:
-    pid = str(d.get("profile_id", "")).strip()
-    if not pid:
-        return None
-    bindings: dict[str, ModelBinding] = {}
-    raw_bindings = d.get("bindings")
-    if not isinstance(raw_bindings, dict):
-        return None
-    for prov, b in raw_bindings.items():
-        if not isinstance(b, dict):
-            continue
-        mid = str(b.get("model_id", "")).strip()
-        if not mid:
-            continue
-        bindings[prov] = ModelBinding(
-            provider_id=prov, model_id=mid,
-            # The immediately preceding format had already catalog-validated
-            # these bindings but did not persist the capability bit.
-            # Missing means the legacy catalog-validated format. Other values
-            # must be a literal JSON true; strings such as "false" are rejected.
-            vlm_capable=b.get("vlm_capable", True) is True,
-        )
-    if not bindings:
-        return None
-    status = str(d.get("status", "active") or "active")
-    if status not in {"active", "deprecated", "archived"}:
-        status = "active"
-    return VlmModelProfile(
-        profile_id=pid,
-        display_name=str(d.get("display_name", pid)),
-        canonical_model_id=str(d.get("canonical_model_id", pid)),
-        family=str(d.get("family", "")),
-        base_model=str(d.get("base_model", d.get("canonical_model_id", pid))),
-        quantization="unknown",
-        aliases=tuple(_profile_aliases(d.get("aliases"))),
-        bindings=bindings,
-        status=status,
-        successor_profile_id=str(d.get("successor_profile_id", "") or ""),
-    )
-
-
-def user_profile_objects() -> list[VlmModelProfile]:
-    return [p for p in (_profile_from_dict(d) for d in load_user_profiles()) if p is not None]
-
-
-def all_profiles() -> list[VlmModelProfile]:
-    """出荷プロファイル ＋ 利用者プロファイル（同じ profile_id なら利用者側で上書き）。
-
-    同梱カタログと利用者プロファイルを合成する。同一 profile_id は利用者側が
-    置き換えるが、並び順は初出位置を維持する（辞書の挙動に合わせる）。
-    """
-    shipped = default_registry().all_profiles()
-    users = user_profile_objects()
-    umap = {p.profile_id: p for p in users}
-    out = [umap.get(p.profile_id, p) for p in shipped]
-    seen = {p.profile_id for p in shipped}
-    out.extend(p for p in users if p.profile_id not in seen)
-    return out
-
-
-def is_user_profile(profile_id: str) -> bool:
-    return any(d.get("profile_id") == profile_id for d in load_user_profiles())
-
-
-def profile_to_user_dict(profile: VlmModelProfile) -> dict:
-    """VlmModelProfile を利用者プロファイル形式（version 1）の dict へ。"""
-    payload: dict = {
-        "profile_id": profile.profile_id,
-        "display_name": profile.display_name,
-        "canonical_model_id": profile.canonical_model_id,
-        "bindings": {
-            provider_id: {"model_id": binding.model_id,
-                          "vlm_capable": bool(binding.vlm_capable)}
-            for provider_id, binding in profile.bindings.items()
-        },
-    }
-    if profile.family:
-        payload["family"] = profile.family
-    if profile.base_model:
-        payload["base_model"] = profile.base_model
-    if profile.aliases:
-        payload["aliases"] = list(profile.aliases)
-    if profile.status and profile.status != "active":
-        payload["status"] = profile.status
-    if profile.successor_profile_id:
-        payload["successor_profile_id"] = profile.successor_profile_id
-    return payload
-
-
-def _live_profile_for(provider_id: str, live: vlm_models.LiveModel) -> VlmModelProfile:
-    """Build the selectable profile for one live model.
-
-    First prefer any profile with an exact provider/model binding (across the whole
-    catalog). Only if none exists, match canonical id/aliases. The live capability is
-    applied to the runtime copy; bundled/user files are never mutated.
-    """
-    model_low = live.model_id.strip().lower()
-    base_low = strip_provider_prefix(live.model_id).lower()
-    profiles = all_profiles()
-    for profile in profiles:
-        binding = profile.bindings.get(provider_id)
-        if binding is not None and binding.model_id.strip().lower() == model_low:
-            bindings = dict(profile.bindings)
-            bindings[provider_id] = ModelBinding(provider_id, live.model_id, True)
-            return dataclasses.replace(profile, bindings=bindings)
-    for profile in profiles:
-        names = {profile.canonical_model_id.lower(),
-                 *(alias.strip().lower() for alias in profile.aliases if alias.strip())}
-        if base_low and base_low in names:
-            bindings = dict(profile.bindings)
-            bindings[provider_id] = ModelBinding(provider_id, live.model_id, True)
-            return dataclasses.replace(profile, bindings=bindings)
-    display = vlm_models.live_model_display_name(provider_id, live.model_id)
-    slug = "".join(ch if ch.isalnum() else "-" for ch in model_low).strip("-")[:48]
-    digest = hashlib.sha256(f"{provider_id}:{model_low}".encode("utf-8")).hexdigest()[:6]
-    return VlmModelProfile(
-        profile_id=f"live-{provider_id}-{slug or 'model'}-{digest}",
-        display_name=display,
-        canonical_model_id=strip_provider_prefix(live.model_id) or live.model_id,
-        base_model=strip_provider_prefix(live.model_id) or live.model_id,
-        bindings={provider_id: ModelBinding(provider_id, live.model_id, True)},
-    )
-
-
-def _selected_live_profile(vlm_settings) -> VlmModelProfile | None:
-    """Build the saved provider/model selection when no catalog profile can."""
-    provider = str(getattr(vlm_settings, "selected_provider_id", "") or "").strip().lower()
-    model_id = str(getattr(vlm_settings, "selected_model_id", "") or "").strip()
-    if not provider or not model_id:
-        return None
-    return _live_profile_for(provider, vlm_models.LiveModel(model_id))
-
-
-def available_profiles(vlm_settings) -> list[VlmModelProfile]:
-    """Profiles selectable from the live model lists.
-
-    With no live list loaded yet, the bundled catalog bootstraps the picker. Once a
-    provider list is loaded, catalog profiles whose bindings are absent are hidden;
-    the saved selection stays visible so it can be shown as unlisted.
-    """
-    base = all_profiles()
-    if not vlm_models.any_live_models_loaded():
-        saved = _selected_live_profile(vlm_settings)
-        if saved is not None and not any(p.profile_id == saved.profile_id for p in base):
-            return [*base, saved]
-        return base
-    raw_selected = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
-    selected_profile = (VlmModelRegistry(base).resolve_alias(raw_selected)
-                        if raw_selected else None)
-    saved_live = _selected_live_profile(vlm_settings)
-    if selected_profile is None and saved_live is not None:
-        selected_profile = saved_live
-    selected = selected_profile.profile_id if selected_profile is not None else raw_selected
-    out: list[VlmModelProfile] = []
-    positions: dict[str, int] = {}
-
-    def add_or_merge(profile: VlmModelProfile) -> None:
-        existing_index = positions.get(profile.profile_id)
-        if existing_index is None:
-            positions[profile.profile_id] = len(out)
-            out.append(profile)
-            return
-        # A profile may have live bindings on several providers. Merge the runtime
-        # bindings instead of dropping the later provider.
-        existing = out[existing_index]
-        bindings = dict(existing.bindings)
-        bindings.update(profile.bindings)
-        out[existing_index] = dataclasses.replace(existing, bindings=bindings)
-
-    for profile in base:
-        state = vlm_models.profile_live_state(profile)
-        if profile.profile_id == selected or state is True:
-            add_or_merge(profile)
-    for provider_id in vlm_models.live_loaded_providers():
-        for live in vlm_models.live_models(provider_id):
-            add_or_merge(_live_profile_for(provider_id, live))
-    if saved_live is not None:
-        add_or_merge(saved_live)
-    return out
-
-
-def new_profile_id(display_name: str = "") -> str:
-    base = "".join(c if c.isalnum() else "-" for c in display_name.lower()).strip("-")
-    return f"user-{base[:24] or 'profile'}-{uuid.uuid4().hex[:6]}"
-
-
-# --- 未登録 ID からの下書き（REQ-19/REQ-20/REQ-21/REQ-22） --------------------------
-# 出荷カタログへの収録を待たずに新モデルへ追随する経路。下書きは利用者が
-# プロファイルエディタで保存して初めて利用者プロファイルになる（自動登録しない）。
-
-
 def strip_provider_prefix(model_id: str) -> str:
-    """プロバイダー接頭辞と修飾子を外した「素の ID」候補を返す（REQ-20）。
-
-    例: ``google/gemma-4-31b-it`` → ``gemma-4-31b-it``、
-    ``@cf/google/gemma-4-26b-a4b-it`` → ``gemma-4-26b-a4b-it``、
-    ``openai/gpt-5.6-sol:free`` → ``gpt-5.6-sol``。
-    """
+    """Drop provider prefixes/modifiers, returning the model's bare id."""
     raw = str(model_id or "").strip()
     if not raw:
         return ""
-    # 修飾子（:free / :batch 等）はモデル名ではない。
     raw = raw.split(":", 1)[0].strip()
     while raw.lower().startswith("@cf/"):
         raw = raw[len("@cf/"):]
@@ -556,59 +262,168 @@ def strip_provider_prefix(model_id: str) -> str:
     return raw.strip()
 
 
-def _strict_same_model(canonical: str, candidate: str) -> bool:
-    """下書き専用の厳格照合（既存 match_model_id は流用しない。REQ-20）。
-
-    サイズを表す数値トークンの完全一致を要求し、かつ有意トークン集合も一致する
-    場合だけ同一とみなす。迷うもの（部分一致・別サイズ・日付付き表記の揺れ）は
-    束ねない。束ねの誤りは切替設定オンのとき誤ったモデルを呼びうるため。
-    """
-    a = _sig_tokens(canonical)
-    b = _sig_tokens(candidate)
-    if not a or not b:
-        return False
-    if _numeric_tokens(a) != _numeric_tokens(b):
-        return False
-    return a == b
+def _builtin_connection_provider(connection_id: str) -> str:
+    """Return the provider id for a built-in connection id (or "")."""
+    raw = str(connection_id or "").strip()
+    for conn in default_builtin_connections():
+        if conn.connection_id == raw:
+            return conn.provider_id
+    return ""
 
 
-def draft_profile_from_model_id(model_id: str, provider_id: str,
-                                catalogs: dict[str, list[str]] | None = None
-                                ) -> dict:
-    """利用者が選んだ ID からプロファイル下書き（利用者プロファイル形式）を作る。
+def _builtin_connection_id(provider_id: str) -> str:
+    raw = str(provider_id or "").strip().lower()
+    for conn in default_builtin_connections():
+        if conn.provider_id == raw:
+            return conn.connection_id
+    return ""
 
-    `catalogs` は「プロバイダー ID → 取得済み VLM ID 一覧」。他プロバイダーに
-    厳格照合で一意に一致する ID があれば binding 候補として束ねる。曖昧（複数一致）
-    なら束ねない。保存はプロファイルエディタ側の利用者操作（REQ-21）。
-    """
-    selected = str(model_id or "").strip()
-    provider = str(provider_id or "").strip()
-    canonical = strip_provider_prefix(selected) or selected
-    bindings: dict[str, dict] = {}
-    if provider and selected:
-        bindings[provider] = {"model_id": selected, "vlm_capable": True}
-    for other_provider, ids in (catalogs or {}).items():
-        other = str(other_provider or "").strip()
-        if not other or other == provider:
-            continue
-        matches = []
-        for candidate in ids or ():
-            base = strip_provider_prefix(str(candidate))
-            if base and _strict_same_model(canonical, base):
-                matches.append(str(candidate))
-        # 迷うものは束ねない: 一意に決まったときだけ binding にする。
-        if len(matches) == 1:
-            bindings[other] = {"model_id": matches[0], "vlm_capable": True}
-    return {
-        "profile_id": new_profile_id(canonical),
-        "display_name": canonical,
-        "canonical_model_id": canonical,
-        "bindings": bindings,
-        "quantization": "unknown",
+
+def _connection_order(vlm_settings) -> list[str]:
+    raw = str(getattr(vlm_settings, "connection_order", "") or "")
+    order = [p.strip() for p in raw.split(",") if p.strip()]
+    return order or [c.provider_id for c in default_builtin_connections()]
+
+
+def _profile_from_selection(connection_id: str, model_id: str,
+                            vlm_settings) -> VlmModelProfile | None:
+    """Build the internal route descriptor for connection + model id (REQ-4/11)."""
+    provider = _builtin_connection_provider(connection_id)
+    model_id = str(model_id or "").strip()
+    if not provider or not model_id:
+        return None
+    bindings: dict[str, ModelBinding] = {
+        provider: ModelBinding(provider, model_id, True),
     }
+    # Phase A keeps only exact model-id fallback candidates.
+    for other_provider in _connection_order(vlm_settings):
+        if other_provider == provider:
+            continue
+        if any(str(getattr(m, "model_id", m)).strip() == model_id
+               for m in vlm_models.live_models(other_provider)):
+            bindings[other_provider] = ModelBinding(other_provider, model_id, True)
+    display = vlm_models.live_model_display_name(provider, model_id)
+    return VlmModelProfile(
+        profile_id=f"selected:{connection_id}:{model_id}",
+        display_name=display,
+        canonical_model_id=strip_provider_prefix(model_id) or model_id,
+        base_model=strip_provider_prefix(model_id) or model_id,
+        bindings=bindings,
+    )
 
 
-# --- 実行時オブジェクトの組み立て -------------------------------------------------
+def _legacy_selection(vlm_settings) -> tuple[str, str] | None:
+    """REQ-8: convert an old model_profile_id using the current live lists.
+
+    The bundled catalog is no longer shipped, so the old profile's canonical id is
+    the only reliable information. Match it against each connection's live list in
+    connection order. If nothing matches, start unselected rather than guessing.
+    """
+    old = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+    if not old:
+        return None
+    # REQ-8: use the old profile's binding row for the first connection in the
+    # saved order. The frozen table is migration data only, never a picker source.
+    legacy_bindings = dict(LEGACY_PROFILE_BINDINGS.get(old, ()))
+    for provider in _connection_order(vlm_settings):
+        conn_id = _builtin_connection_id(provider)
+        if conn_id and provider in legacy_bindings:
+            return conn_id, legacy_bindings[provider]
+    old_base = strip_provider_prefix(old).lower()
+    for provider in _connection_order(vlm_settings):
+        conn_id = _builtin_connection_id(provider)
+        if not conn_id:
+            continue
+        for live in vlm_models.live_models(provider):
+            model_id = str(getattr(live, "model_id", live)).strip()
+            if (model_id.lower() == old.lower()
+                    or strip_provider_prefix(model_id).lower() == old_base):
+                return conn_id, model_id
+    return None
+
+
+def selection_for_settings(vlm_settings) -> tuple[str, str] | None:
+    """Resolve the saved connection + model id (REQ-4/6/8).
+
+    Priority: explicit connection/model, previous provider/model fields (migration),
+    old profile id (live-list match), then the first VLM-capable model in the first
+    connection's live list. No hard-coded model id default exists.
+    """
+    conn_id = str(getattr(vlm_settings, "model_connection_id", "") or "").strip()
+    model_id = str(getattr(vlm_settings, "selected_model_id", "") or "").strip()
+    if conn_id and model_id:
+        if _builtin_connection_provider(conn_id):
+            return conn_id, model_id
+        # A saved provider id from the earlier live-only implementation is accepted.
+        mapped = _builtin_connection_id(conn_id)
+        if mapped:
+            return mapped, model_id
+    # H-3 fields (selected_provider_id/selected_model_id) are the previous shape.
+    old_provider = str(getattr(vlm_settings, "selected_provider_id", "") or "").strip()
+    if old_provider and model_id:
+        mapped = _builtin_connection_id(old_provider)
+        if mapped:
+            return mapped, model_id
+    legacy = _legacy_selection(vlm_settings)
+    if legacy is not None:
+        return legacy
+    for provider in _connection_order(vlm_settings):
+        conn_id = _builtin_connection_id(provider)
+        if not conn_id:
+            continue
+        for live in vlm_models.live_models(provider):
+            capable, _ = vlm_models.classify_model_capability(provider, live.model_id)
+            if capable is not False:
+                return conn_id, live.model_id
+    return None
+
+
+def _live_profile_for(provider_id: str, live: vlm_models.LiveModel) -> VlmModelProfile:
+    """Build a selectable route descriptor for one live model."""
+    conn_id = _builtin_connection_id(provider_id)
+    profile = _profile_from_selection(conn_id, live.model_id, _EMPTY_SETTINGS)
+    if profile is not None:
+        return profile
+    display = vlm_models.live_model_display_name(provider_id, live.model_id)
+    return VlmModelProfile(
+        profile_id=f"live-{provider_id}-{live.model_id}",
+        display_name=display,
+        canonical_model_id=strip_provider_prefix(live.model_id) or live.model_id,
+        base_model=strip_provider_prefix(live.model_id) or live.model_id,
+        bindings={provider_id: ModelBinding(provider_id, live.model_id, True)},
+    )
+
+
+class _EmptySettings:
+    connection_order = ""
+
+
+_EMPTY_SETTINGS = _EmptySettings()
+
+
+def available_profiles(vlm_settings) -> list[VlmModelProfile]:
+    """Live-list model choices. Kept for callers that still need a route descriptor."""
+    out: list[VlmModelProfile] = []
+    seen: set[tuple[str, str]] = set()
+    for provider_id in _connection_order(vlm_settings):
+        conn_id = _builtin_connection_id(provider_id)
+        if not conn_id:
+            continue
+        for live in vlm_models.live_models(provider_id):
+            key = (conn_id, str(live.model_id).strip())
+            if key in seen:
+                continue
+            seen.add(key)
+            profile = _profile_from_selection(conn_id, key[1], vlm_settings)
+            if profile is not None:
+                out.append(profile)
+    selected = selection_for_settings(vlm_settings)
+    if selected is not None:
+        profile = _profile_from_selection(selected[0], selected[1], vlm_settings)
+        if profile is not None and all(p.profile_id != profile.profile_id for p in out):
+            out.insert(0, profile)
+    return out
+
 
 def build_connection_map(vlm_settings, model_profile=None) -> dict[str, VlmConnection]:
     """内蔵接続 + vlm_connections.json のカスタム接続を connection_id 辞書で返す。
@@ -720,57 +535,26 @@ def build_router_policy(vlm_settings) -> RouterPolicy:
     )
 
 
-def default_model_profile(profiles: list[VlmModelProfile] | None = None
-                          ) -> VlmModelProfile | None:
-    """REQ-18: 合成後レジストリの並び順で最初の「選べる」プロファイル。
-
-    `active` かつ `vlm_capable` が真の binding を1つ以上持つもの。無ければ None
-    （「未選択」状態）。
-    """
-    candidates = profiles if profiles is not None else all_profiles()
-    if vlm_models.any_live_models_loaded():
-        # Use the order in which the live APIs returned models, not bundled-catalog
-        # order or alphabetical provider order.
-        for provider_id, model_id in vlm_models.live_model_order():
-            low = model_id.strip().lower()
-            for profile in candidates:
-                binding = profile.bindings.get(provider_id)
-                if (binding is not None
-                        and binding.model_id.strip().lower() == low
-                        and profile.has_capable_binding()):
-                    return profile
-    for profile in candidates:
-        if (profile.has_capable_binding()
-                and vlm_models.profile_live_state(profile) is not False):
-            return profile
-    return None
+def default_model_profile(**_) -> VlmModelProfile | None:
+    """First VLM-capable model in connection order, or None (REQ-6)."""
+    class _S:
+        model_profile_id = ""
+        model_connection_id = ""
+        selected_provider_id = ""
+        selected_model_id = ""
+        connection_order = ""
+    selected = selection_for_settings(_S())
+    if selected is None:
+        return None
+    return _profile_from_selection(selected[0], selected[1], _S())
 
 
 def resolve_model_profile(vlm_settings):
-    """選択中プロファイルを合成結果から解決する（REQ-18 の既定解決を含む）。
-
-    - profile_id 完全一致
-    - 正規 ID / alias / binding の実 ID での照合（現行の resolve_alias 互換）
-    - どれも無ければ既定プロファイル、それも無ければ None（未選択）
-    """
-    profiles = available_profiles(vlm_settings)
-    by_id = {p.profile_id: p for p in profiles}
-    wanted = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
-    profile = by_id.get(wanted) if wanted else None
-    if profile is None and wanted:
-        profile = VlmModelRegistry(profiles).resolve_alias(wanted)
-    if profile is None and wanted:
-        # A live-only selection may be unavailable until the provider list is
-        # fetched. Reconstruct it from the saved provider/model id so a restart
-        # does not lose the choice; if neither side resolves, stay unavailable
-        # instead of substituting another model.
-        saved_live = _selected_live_profile(vlm_settings)
-        if saved_live is not None:
-            return saved_live
+    """Resolve the saved connection + model id to the internal route descriptor."""
+    selected = selection_for_settings(vlm_settings)
+    if selected is None:
         return None
-    if profile is None:
-        profile = default_model_profile(profiles)
-    return profile
+    return _profile_from_selection(selected[0], selected[1], vlm_settings)
 
 
 def _binding_token(profile_id: str, provider_id: str) -> str:

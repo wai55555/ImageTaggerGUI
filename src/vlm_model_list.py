@@ -62,6 +62,7 @@ class ModelCatalogEntry:
     """モデル一覧の1行と、キャプション用途に必要な能力判定。"""
 
     model_id: str
+    display_name: str = ""
     supports_image_input: bool | None = None
     supports_text_output: bool | None = None
     capability_source: str = ""
@@ -139,7 +140,14 @@ def _entry_from_row(provider_id: str, model_id: str, row: dict) -> ModelCatalogE
     # metadata に画像入力があっても、description/task が画像生成・安全性モデルと
     # 明示する場合は caption VLM として扱わない（is_vlm=False を優先）。
     image_input = (("image" in inputs) and is_vlm is not False) if inputs is not None else is_vlm
-    return ModelCatalogEntry(model_id=model_id, supports_image_input=image_input,
+    display = str(row.get("display_name") or row.get("displayName")
+                  or row.get("name") or "").strip()
+    if display.startswith("models/"):
+        display = display[len("models/"):]
+    if display == model_id:
+        display = ""
+    return ModelCatalogEntry(model_id=model_id, display_name=display,
+                             supports_image_input=image_input,
                              supports_text_output=text_output,
                              capability_source=source)
 

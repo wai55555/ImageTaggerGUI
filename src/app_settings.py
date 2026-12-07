@@ -244,9 +244,11 @@ class Vlm:
     # True のとき、選択中のローカルモデルの代わりにネットワーク VLM で生成する。
     # 出力の形式（標準文 / モデル学習用長文 / 短いタグ）は VLM プロンプトモードで選ぶ。
     enabled: bool = False
+    # Legacy model-profile selection, read only for one-time migration (REQ-8).
     model_profile_id: str = ""
-    # REQ-10: last explicit provider/model selection, kept separately so a live-only
-    # model can be resolved after a restart even when the catalog has no profile.
+    # REQ-4: the actual model selection is connection id + live model id.
+    model_connection_id: str = ""
+    # Previous live-only shape, read only for migration.
     selected_provider_id: str = ""
     selected_model_id: str = ""
     generation_profile_id: str = "default-caption-en"
@@ -359,7 +361,8 @@ def get_default_config() -> configparser.ConfigParser:
         'Caption': {'task': 'MORE_DETAILED_CAPTION', 'placement': 'OVERWRITE'},
         'Vlm': {
             'enabled': 'False',
-            'model_profile_id': '', 'selected_provider_id': '', 'selected_model_id': '',
+            'model_profile_id': '', 'model_connection_id': '', 'selected_provider_id': '',
+            'selected_model_id': '',
             'generation_profile_id': 'default-caption-en',
             'execution_mode': 'builtin_fallback', 'selected_connection_id': '',
             'connection_order': DEFAULT_VLM_CONNECTION_ORDER,
@@ -672,6 +675,7 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
     return Vlm(
         enabled=gb('enabled', d.enabled),
         model_profile_id=g('model_profile_id', d.model_profile_id),
+        model_connection_id=g('model_connection_id', d.model_connection_id).strip(),
         selected_provider_id=g('selected_provider_id', d.selected_provider_id).strip(),
         selected_model_id=g('selected_model_id', d.selected_model_id).strip(),
         generation_profile_id=g('generation_profile_id', d.generation_profile_id),

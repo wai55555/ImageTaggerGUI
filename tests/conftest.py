@@ -196,9 +196,10 @@ def real_state(_session_isolation):
 
 
 @pytest.fixture(autouse=True)
-def _isolated_vlm_live_models():
+def _isolated_vlm_live_models(tmp_path, monkeypatch):
     """Live provider lists are process-global; never leak them across tests."""
     import vlm_models
+    monkeypatch.setattr(vlm_models, "LIVE_MODEL_LISTS_DIR", tmp_path / "vlm_model_lists")
     vlm_models.clear_live_models()
     yield
     vlm_models.clear_live_models()

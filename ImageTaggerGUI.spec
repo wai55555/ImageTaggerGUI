@@ -88,26 +88,13 @@ _model_datas += [
 _gpu_components = os.path.join(_project_root, 'gpu_components.json')
 _gpu_datas = [(_gpu_components, '.')] if os.path.isfile(_gpu_components) else []
 
-# REQ-5: the bundled catalog JSON is required for a working release. A directory
-# glob is not enough: if the JSON itself is missing, a fresh offline install would
-# have no shipped profiles at all. Fail the build here and add the file explicitly.
-_catalog_json = os.path.join(_project_root, 'catalog', 'vlm_model_catalog.json')
-if not os.path.isfile(_catalog_json):
-    raise SystemExit(
-        'ImageTaggerGUI.spec: catalog/vlm_model_catalog.json is missing from the project root')
-
 a = Analysis(
     [os.path.join(_source_dir, 'image_tagger_gui.py')],
     pathex=[_source_dir],
     binaries=[],
     datas=[(os.path.join(_project_root, 'icons'), 'icons'),
            (os.path.join(_project_root, 'lang'), 'lang'),
-           # REQ-5/REQ-6: the shipped VLM model catalog. It lives under
-           # RESOURCE_DIR/catalog in a frozen build and is read at startup; a
-           # missing file must never break startup (the loader falls back to the
-           # previous good/remote cache), but a release must still ship it.
-           (os.path.join(_project_root, 'catalog'), 'catalog'),
-           (_catalog_json, 'catalog')] + _model_datas + _gpu_datas,
+           ] + _model_datas + _gpu_datas,
     hiddenimports=[
         'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets',
         # keyring はバックエンドを entry point 経由で探すため、凍結ビルドでは

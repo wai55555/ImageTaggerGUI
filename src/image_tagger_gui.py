@@ -132,6 +132,14 @@ def main():
     if os_prefers_dark(app, platform_palette):
         apply_dark_palette(app)
 
+    # Restore the last successfully fetched provider lists before constructing the
+    # window, so the model picker starts from the previous lists (REQ-S2).
+    try:
+        import vlm_models
+        vlm_models.load_saved_live_models()
+    except Exception:
+        pass
+
     window = MainWindow()
     window.show()
 

@@ -55,8 +55,15 @@ def _setup(tmpdir, existing_mode, placement, monkeypatch, existing_txt=None):
     if existing_txt is not None:
         (tmpdir / "i0.txt").write_text(existing_txt, encoding="utf-8")
 
+    test_profile = M.VlmModelProfile(
+        "test-gemma", "Gemma test", "gemma-4-26b-a4b-it",
+        bindings={
+            "gemini": M.ModelBinding("gemini", "gemma-4-26b-a4b-it", True),
+            "openrouter": M.ModelBinding("openrouter", "google/gemma-4-26b-a4b-it:free", True),
+            "cloudflare": M.ModelBinding("cloudflare", "@cf/google/gemma-4-26b-a4b-it", True),
+        })
     monkeypatch.setattr(
-        vlm_config, "resolve_model_profile", lambda v: M.GEMMA_4_26B_A4B_IT)
+        vlm_config, "resolve_model_profile", lambda v: test_profile)
     monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "FAKEKEY")
     return s
 
@@ -182,214 +189,6 @@ def test_all_connections_excluded_logs_exhaustion_once(monkeypatch):
     print(f"  all-excluded -> single exhaustion message (image_failed lines: {len(image_failed)}): OK")
 
 
-def test_settings_dialog_roundtrip(monkeypatch):
-    app = _APP
-    import app_settings as A
-    s = A.load_settings(A.get_default_config())
-    T2 = lambda sec, key, **kw: key
-    from PySide6.QtCore import Qt
-
-    from vlm_settings_dialog import VlmSettingsDialog
-    dlg = VlmSettingsDialog(s, T2)
-    # REQ-18: 既定 ID は直書きせず、カタログ順で最初の選べるプロファイルになる。
-    assert dlg.profile_combo.currentData() == "gemma-4-26b-a4b-it"
-    assert [dlg._route_rows[cid]["conn"].provider_id for cid in dlg._route_order[:5]] == [
-        "gemini", "openrouter", "cloudflare", "groq", "nvidia"]
-    assert dlg._route_rows["builtin-cloudflare"]["name"].text() == "Cloudflare"
-    for row in dlg._route_rows.values():
-        assert row["status"].width() == 180
-        assert row["name"].alignment() & Qt.AlignmentFlag.AlignLeft
-    dlg._custom_connections.append({
-        "connection_id": "test-custom", "display_name": "Test custom",
-        "kind": "custom_local", "protocol": "openai_chat_completions",
-        "base_url": "http://127.0.0.1:1234/v1", "model_id": "local-vlm",
-        "auth": {"type": "none"},
-    })
-    dlg._refresh_custom_list()
-    dlg.mode_custom.setChecked(True)
-    dlg.max_tokens.setValue(1500)
-    assert dlg.language_combo.currentData() == "en" and not dlg.language_combo.isEnabled()
-    assert not hasattr(dlg, "cf_account_edit")
-    assert dlg._route_rows["builtin-huggingface"]["enabled"].isChecked() is False
-    for cid in ("builtin-vercel", "builtin-openai", "builtin-anthropic"):
-        assert dlg._route_rows[cid]["enabled"].isChecked() is False
-    assert "builtin-ovhcloud" not in dlg._route_rows
-    dlg._on_cloudflare_verified("fedcba9876543210fedcba9876543210")
-    assert dlg.fallback_check.isChecked() is False       # default off
-    dlg.fallback_check.setChecked(True)
-    dlg._on_save()
-    assert s.vlm.execution_mode == "custom_single"
-    assert s.vlm.max_output_tokens == 1500
-    assert not hasattr(s.vlm, "free_only")
-    assert s.vlm.cloudflare_account_id == "fedcba9876543210fedcba9876543210"
-    # Account-id confirmation is a models-list GET only and never verifies a binding.
-    assert not hasattr(s.vlm, "verified_set")
-    assert s.vlm.language == "en"
-    assert s.vlm.provider_fallback is True
-    dlg._on_anthropic_workspace_saved("wrkspc_test123")
-    assert s.vlm.anthropic_workspace_id == "wrkspc_test123"
-    assert A.load_settings(A.load_config()).vlm.anthropic_workspace_id == "wrkspc_test123"
-
-    import vlm_config
-    assert vlm_config.build_router_policy(s.vlm).allow_provider_fallback is True
-    s.vlm.provider_fallback = False
-    assert vlm_config.build_router_policy(s.vlm).allow_provider_fallback is False
-
-    # Pin profile-aware resolution for the catalog assertions without leaking it to
-    # later tests.
-    monkeypatch.setattr(
-        vlm_config, "resolve_model_profile",
-        lambda v: next(
-            (p for p in vlm_config.all_profiles()
-             if p.profile_id == v.model_profile_id), None))
-    gpt_i = dlg.profile_combo.findData("openai-gpt-5.6-luna")
-    dlg.profile_combo.setCurrentIndex(gpt_i)
-    assert dlg._route_rows["builtin-openai"]["model_edit"].currentText() == "gpt-5.6-luna"
-    assert dlg._route_rows["builtin-openai"]["conn"].protocol == "openai_responses"
-    assert dlg._route_rows["builtin-openai"]["enabled"].isChecked() is True
-    for pid, model_id in (
-        ("openai-gpt-5.6-sol", "gpt-5.6-sol"),
-        ("openai-gpt-5.6-terra", "gpt-5.6-terra"),
-    ):
-        idx = dlg.profile_combo.findData(pid)
-        assert idx >= 0
-        dlg.profile_combo.setCurrentIndex(idx)
-        assert dlg._route_rows["builtin-openai"]["model_edit"].currentText() == model_id
-    claude_i = dlg.profile_combo.findData("claude-haiku-4-5")
-    dlg.profile_combo.setCurrentIndex(claude_i)
-    assert dlg._route_rows["builtin-anthropic"]["model_edit"].currentText() == \
-        "claude-haiku-4-5-20251001"
-    assert dlg._route_rows["builtin-anthropic"]["conn"].protocol == "anthropic_messages"
-    assert dlg._route_rows["builtin-anthropic"]["enabled"].isChecked() is True
-    for pid, model_id in (
-        ("claude-fable-5-1", "claude-fable-5-1"),
-        ("claude-fable-5", "claude-fable-5"),
-        ("claude-opus-5", "claude-opus-5"),
-        ("claude-opus-4-8", "claude-opus-4-8"),
-        ("claude-opus-4-7", "claude-opus-4-7"),
-        ("claude-opus-4-6", "claude-opus-4-6"),
-        ("claude-opus-4-5", "claude-opus-4-5-20251101"),
-        ("claude-sonnet-5", "claude-sonnet-5"),
-        ("claude-sonnet-4-6", "claude-sonnet-4-6"),
-        ("claude-sonnet-4-5", "claude-sonnet-4-5-20250929"),
-    ):
-        idx = dlg.profile_combo.findData(pid)
-        assert idx >= 0
-        dlg.profile_combo.setCurrentIndex(idx)
-        assert dlg._route_rows["builtin-anthropic"]["model_edit"].currentText() == model_id
-    print("  settings dialog round-trip (incl. provider_fallback <-> allow_provider_fallback): OK")
-
-
-def test_settings_dialog_rejects_non_vlm_model():
-    import app_settings as A
-    from vlm_settings_dialog import VlmSettingsDialog
-
-    s = A.load_settings(A.get_default_config())
-    s.vlm.model_profile_id = "qwen3.8-27b"
-    old_resolver = vlm_config.resolve_model_profile
-    vlm_config.resolve_model_profile = lambda v: next(
-        (p for p in vlm_config.all_profiles() if p.profile_id == v.model_profile_id), None)
-    dlg = None
-    try:
-        dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
-        row = dlg._route_rows["builtin-groq"]
-        assert row["enabled"].isEnabled()
-
-        row["model_edit"].setCurrentText("groq/compound-mini")
-        dlg._on_model_id_edited("builtin-groq")
-        # Reverts to the route's actual bound model_id (fixed 2026-09-22 to
-        # include the required "qwen/" prefix - confirmed live against Groq's
-        # real catalog).
-        assert row["model_edit"].currentText() == "qwen/qwen3.8-27b"
-        assert "qwen3.8-27b:groq" not in s.vlm.model_id_override_map()
-
-        dlg._on_model_list("builtin-groq", [
-            "groq/compound-mini", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile",
-        ])
-        assert row["model_ids"] == ["qwen/qwen3.8-27b"]
-    finally:
-        if dlg is not None:
-            dlg.close()
-        vlm_config.resolve_model_profile = old_resolver
-    print("  settings dialog rejects non-VLM model IDs and filters model list: OK")
-
-
-def test_custom_connection_persists_routes_and_executes(monkeypatch):
-    """The custom dialog result must survive JSON reload and reach the executor."""
-    import app_settings as A
-    import vlm_secrets
-    from custom_connection_dialog import CustomConnectionDialog
-    from vlm_connections import ConnectionKind
-    from vlm_image import PreparedImage
-    from vlm_profiles import GenerationProfile
-    from vlm_router import select_candidates
-    from vlm_transport import VlmExecutor
-
-    stored_secret = {}
-    monkeypatch.setattr(
-        vlm_secrets, "set_secret",
-        lambda ref, value, **kwargs: (stored_secret.__setitem__(ref, value) or True))
-    dialog = CustomConnectionDialog(lambda sec, key, **kw: key)
-    dialog.name_edit.setText("Local OpenAI-compatible VLM")
-    dialog.locality_combo.setCurrentIndex(dialog.locality_combo.findData("local"))
-    dialog.protocol_combo.setCurrentIndex(
-        dialog.protocol_combo.findData("openai_chat_completions"))
-    dialog.base_url_edit.setText("http://127.0.0.1:1234/v1")
-    dialog.model_edit.setCurrentText("local-gemma-vision")
-    dialog.auth_type_combo.setCurrentIndex(dialog.auth_type_combo.findData("bearer"))
-    dialog.api_key_edit.setText("LOCALKEY")
-    dialog._on_save()
-    raw = dialog.result_connection()
-    assert raw is not None
-    assert raw["kind"] == "custom_local"
-    assert raw["auth"]["type"] == "bearer"
-    assert "api_key" not in raw
-    assert stored_secret[raw["auth"]["secret_ref"]] == "LOCALKEY"
-    assert vlm_config.save_custom_connections([raw]) is True
-
-    loaded = vlm_config.load_custom_connections()
-    assert loaded == [raw]
-    settings = A.load_settings(A.get_default_config())
-    settings.vlm.execution_mode = "custom_single"
-    settings.vlm.selected_connection_id = raw["connection_id"]
-    connections = vlm_config.build_connection_map(settings.vlm, M.GEMMA_4_31B_IT)
-    conn = connections[raw["connection_id"]]
-    assert conn.kind is ConnectionKind.CUSTOM_LOCAL
-    assert conn.model_id == "local-gemma-vision"
-
-    policy = vlm_config.build_router_policy(settings.vlm)
-    candidates = select_candidates(
-        M.GEMMA_4_31B_IT, connections, policy,
-        has_auth={raw["connection_id"]: True})
-    assert candidates.connection_ids == [raw["connection_id"]]
-
-    seen = {}
-    old_execute = T.execute_http
-
-    def _execute(req, **kwargs):
-        seen["request"] = req
-        return RawHttpResponse(200, {}, _ok_body("local caption"), "")
-
-    T.execute_http = _execute
-    try:
-        result = VlmExecutor(
-            connections, lambda ref: stored_secret.get(ref)).caption_one({
-            "image": PreparedImage(b"\xff\xd8\xff", "image/jpeg"),
-            "profile": GenerationProfile(),
-            "system_prompt": "system",
-            "user_prompt": "user",
-        }, candidates.connection_ids)
-    finally:
-        T.execute_http = old_execute
-    assert result.ok and result.text == "local caption"
-    assert seen["request"].method == "POST"
-    assert seen["request"].url == "http://127.0.0.1:1234/v1/chat/completions"
-    assert seen["request"].headers["Authorization"] == "Bearer LOCALKEY"
-    assert seen["request"].json_body["model"] == "local-gemma-vision"
-    assert isinstance(seen["request"].json_body["messages"][1]["content"], list)
-    print("  custom connection: dialog -> JSON reload -> local route -> executor: OK")
-
-
 def test_external_http_requires_confirmation_before_fetch_or_save(monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
@@ -496,32 +295,6 @@ def test_settings_close_is_deferred_without_waiting_for_diagnostics():
     assert dialog._diag_thread is None
 
 
-def test_custom_connection_model_list_keeps_only_vlm_models():
-    from custom_connection_dialog import CustomConnectionDialog
-    from vlm_model_list import ModelCatalogEntry
-
-    dialog = CustomConnectionDialog(lambda sec, key, **kw: key)
-    try:
-        dialog.model_edit.setCurrentText("old-model")
-        dialog._on_model_list("custom-model-list", [
-            ModelCatalogEntry("local-text", False, True, "test"),
-            ModelCatalogEntry("local-vlm", True, True, "test"),
-        ])
-        assert [dialog.model_edit.itemText(i) for i in range(dialog.model_edit.count())] == ["local-vlm"]
-        # REQ-5.8 / R13-1: 手入力されたモデル ID を一覧の先頭で黙って差し替えない。
-        assert dialog.model_edit.currentText() == "old-model"
-
-        # 未入力なら従来どおり先頭（＝最初の VLM）を選ぶ。
-        dialog.model_edit.setCurrentText("")
-        dialog._on_model_list("custom-model-list", [
-            ModelCatalogEntry("local-vlm", True, True, "test"),
-        ])
-        assert dialog.model_edit.currentText() == "local-vlm"
-    finally:
-        dialog.close()
-    print("  custom connection model list filters non-VLM entries: OK")
-
-
 def test_lightweight_confirmation_does_not_mark_binding_verified():
     """A lightweight API-key check only does a models-list GET - it never sends a
     request to the profile's actual bound model_id, so it cannot prove that model
@@ -548,105 +321,6 @@ def test_lightweight_confirmation_does_not_mark_binding_verified():
     print("  lightweight/account-id confirmation alone does not mark a binding verified: OK")
 
 
-def test_settings_dialog_keeps_unbound_route_discoverable():
-    import app_settings as A
-    from vlm_settings_dialog import VlmSettingsDialog
-
-    s = A.load_settings(A.get_default_config())
-    s.vlm.model_profile_id = "gemma-4-26b-a4b-it"
-    old_resolver = vlm_config.resolve_model_profile
-    vlm_config.resolve_model_profile = lambda v: next(
-        (p for p in vlm_config.all_profiles() if p.profile_id == v.model_profile_id), None)
-    dlg = None
-    try:
-        dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
-        row = dlg._route_rows["builtin-groq"]
-        assert not row["enabled"].isEnabled()
-        assert row["model_edit"].isEnabled()
-        assert row["list_btn"].isEnabled()
-        assert row["diag_btn"].isEnabled()
-
-        # A user who manually types/selects a real VLM model id for an unbound
-        # route must be able to check it immediately (not stay stuck grayed out
-        # until the dialog is reopened) - this is what a user reported after using
-        # "Fetch models" on OpenRouter and picking a listed id that stayed
-        # unchecked.
-        row["model_edit"].setCurrentText("qwen/qwen3.8-27b")
-        dlg._on_model_id_edited("builtin-groq")
-        assert row["enabled"].isEnabled()
-        assert row["has_override"] is True
-        # clearing the override back out must re-disable it.
-        row["model_edit"].setCurrentText("")
-        dlg._on_model_id_edited("builtin-groq")
-        assert not row["enabled"].isEnabled()
-        for cid, other_provider in (
-            ("builtin-nvidia", "nvidia"),
-            ("builtin-openai", "openai"),
-            ("builtin-anthropic", "anthropic"),
-        ):
-            other = dlg._route_rows[cid]
-            assert other["conn"].provider_id == other_provider
-            assert not other["enabled"].isEnabled()
-            assert other["model_edit"].isEnabled()
-            assert other["list_btn"].isEnabled()
-            assert other["register"].isEnabled()
-            assert other["diag_btn"].isEnabled()
-
-        dlg._on_model_list("builtin-groq", [
-            "groq/compound-mini", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile",
-        ])
-        assert row["model_ids"] == ["qwen/qwen3.8-27b"]
-        # qwen/qwen3.8-27b is already a shipped binding for this provider -> no
-        # "new model detected" notice should appear.
-        assert "Settings_Route_NewModelsDetected" not in row["status"].toolTip()
-        from vlm_model_list import ModelCatalogEntry
-        dlg._on_model_list("builtin-groq", [
-            ModelCatalogEntry("provider/new-vision", True, True, "live metadata"),
-            ModelCatalogEntry("provider/text-only", False, True, "live metadata"),
-        ])
-        assert row["model_ids"] == ["provider/new-vision"]
-        # "provider/new-vision" is not in the shipped catalog for groq -> flagged,
-        # but not auto-selected/added (the combo selection assertions below still
-        # require an explicit setCurrentText further down).
-        assert "Settings_Route_NewModelsDetected" in row["status"].toolTip()
-        row["model_edit"].setCurrentText("provider/new-vision")
-        dlg._on_model_id_edited("builtin-groq")
-        assert vlm_config.build_connection_map(
-            s.vlm, vlm_config.resolve_model_profile(s.vlm)
-        )["builtin-groq"].model_id == "provider/new-vision"
-        dlg._on_model_list("builtin-openai", [
-            "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "text-only-model",
-        ])
-        assert dlg._route_rows["builtin-openai"]["model_ids"] == [
-            "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"
-        ]
-        dlg._on_model_list("builtin-anthropic", [
-            "claude-fable-5-1", "claude-fable-5", "claude-opus-5",
-            "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
-            "claude-opus-4-5-20251101", "claude-sonnet-5", "claude-sonnet-4-6",
-            "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001",
-            "text-only-model",
-        ])
-        assert dlg._route_rows["builtin-anthropic"]["model_ids"] == [
-            "claude-fable-5-1", "claude-fable-5", "claude-opus-5",
-            "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
-            "claude-opus-4-5-20251101", "claude-sonnet-5", "claude-sonnet-4-6",
-            "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001",
-        ]
-        # The live list is authoritative: a model that is not in the fetched groq
-        # list must not become the route model even if the catalog knows it.
-        row["model_edit"].setCurrentText("qwen/qwen3.8-27b")
-        dlg._on_model_id_edited("builtin-groq")
-        assert vlm_config.build_connection_map(
-            s.vlm, vlm_config.resolve_model_profile(s.vlm)
-        )["builtin-groq"].model_id == "provider/new-vision"
-    finally:
-        if dlg is not None:
-            dlg.close()
-        vlm_config.resolve_model_profile = old_resolver
-    print("  unbound route remains available for VLM discovery and diagnosis: OK")
-
-
 def test_routes_recommended_tab_shows_profile_native_provider():
     """260922_vlm_fallback_ui_candidate_c_plan.md: the "recommended" view must not
     hard-code Gemini - it shows whatever ordered_builtin_provider_ids() resolves
@@ -668,36 +342,6 @@ def test_routes_recommended_tab_shows_profile_native_provider():
     finally:
         dlg.close()
     print("  recommended tab shows only the default profile's native provider (Gemini): OK")
-
-
-def test_routes_recommended_tab_follows_profile_switch():
-    """Switching the Caption profile combo to a Claude profile must move the
-    recommended tab's visible routes to Anthropic (+ its OpenRouter and Vercel
-    alias routes), not leave it stuck on Gemini - this reuses the existing
-    ordered_builtin_provider_ids()/_on_profile_changed() wiring, no new
-    per-profile logic. Since connection_order (default: just "gemini") has zero
-    overlap with claude-opus-5's own bindings, the existing fallback in
-    ordered_builtin_provider_ids() switches to *all* of that profile's bound
-    providers, not only the first one - this is pre-existing, intentional
-    behavior (a newly selected profile becomes fully usable right away), not
-    something this UI change introduces. The row order is the binding order:
-    Anthropic itself first, then OpenRouter, then Vercel."""
-    import app_settings as A
-    from vlm_settings_dialog import VlmSettingsDialog
-
-    s = A.load_settings(A.get_default_config())
-    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
-    try:
-        idx = dlg.profile_combo.findData("claude-opus-5")
-        assert idx >= 0
-        dlg.profile_combo.setCurrentIndex(idx)
-        assert dlg._visible_route_cids() == [
-            "builtin-anthropic", "builtin-openrouter", "builtin-vercel"]
-        assert dlg._route_rows["builtin-anthropic"]["name"].isHidden() is False
-        assert dlg._route_rows["builtin-gemini"]["name"].isHidden() is True
-    finally:
-        dlg.close()
-    print("  recommended tab follows profile switch (Gemini -> Anthropic): OK")
 
 
 def test_routes_recommended_tab_empty_for_bindingless_profile():
@@ -846,40 +490,6 @@ def test_routes_recommended_tab_updates_when_checkbox_toggled():
     print("  unchecking the only recommended route switches to the empty message live: OK")
 
 
-def test_routes_recommended_tab_shows_checked_override_only_route():
-    """A route with no binding for the current profile but an explicit,
-    user-chosen model id override (set via "Fetch models" + picking an id, see
-    test_settings_dialog_keeps_unbound_route_discoverable) must appear in the
-    recommended tab once checked, not stay invisible forever just because it
-    has no binding. Reported by a user: checking OpenRouter after choosing a
-    model id via "fetch models" never made it show up under "recommended"."""
-    import app_settings as A
-    from vlm_settings_dialog import VlmSettingsDialog
-
-    s = A.load_settings(A.get_default_config())
-    s.vlm.model_profile_id = "gemma-4-26b-a4b-it"
-    old_resolver = vlm_config.resolve_model_profile
-    vlm_config.resolve_model_profile = lambda v: next(
-        (p for p in vlm_config.all_profiles() if p.profile_id == v.model_profile_id), None)
-    dlg = None
-    try:
-        dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
-        row = dlg._route_rows["builtin-groq"]
-        assert not row["has_binding"]
-        row["model_edit"].setCurrentText("qwen/qwen3.8-27b")
-        dlg._on_model_id_edited("builtin-groq")
-        assert row["enabled"].isEnabled()
-        assert "builtin-groq" not in dlg._visible_route_cids()  # not checked yet
-        row["enabled"].setChecked(True)
-        assert "builtin-groq" in dlg._visible_route_cids()
-        assert row["name"].isHidden() is False
-    finally:
-        if dlg is not None:
-            dlg.close()
-        vlm_config.resolve_model_profile = old_resolver
-    print("  recommended tab shows a checked override-only route: OK")
-
-
 def test_settings_transaction_rolls_back_both_files(tmp_path, monkeypatch):
     connections_path = tmp_path / "vlm_connections.json"
     config_path = tmp_path / "config.ini"
@@ -924,66 +534,3 @@ def test_cancel_repersists_regular_fields_after_immediate_confirmation(tmp_path,
         dialog.close()
 
 
-def test_deleted_selected_profile_is_not_restored_on_cancel(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
-
-    import app_settings as A
-    from vlm_settings_dialog import VlmSettingsDialog
-
-    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
-    monkeypatch.setattr(vlm_config, "VLM_PROFILES_PATH", tmp_path / "vlm_profiles.json")
-    assert vlm_config.save_user_profiles([{
-        "profile_id": "user-delete-me", "display_name": "Delete me",
-        "canonical_model_id": "vendor/custom-vlm",
-        "bindings": {"groq": {"model_id": "vendor/custom-vlm", "vlm_capable": True}},
-    }])
-    settings = A.load_settings(A.get_default_config())
-    settings.vlm.model_profile_id = "user-delete-me"
-    assert A.save_config(settings)
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
-    dialog = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
-    try:
-        dialog._del_profile()
-        assert not vlm_config.is_user_profile("user-delete-me")
-        assert settings.vlm.model_profile_id != "user-delete-me"
-        dialog._restore_unsaved_vlm()
-        assert settings.vlm.model_profile_id != "user-delete-me"
-        assert A.load_settings(A.load_config()).vlm.model_profile_id != "user-delete-me"
-    finally:
-        dialog.close()
-
-
-def test_profile_editor_preserves_legacy_catalog_validated_binding():
-    from vlm_profile_editor import ProfileEditorDialog
-
-    dialog = ProfileEditorDialog(lambda sec, key, **kw: key, {
-        "profile_id": "user-legacy", "display_name": "Legacy",
-        "canonical_model_id": "vendor/custom-vlm",
-        "bindings": {"groq": {"model_id": "vendor/custom-vlm"}},
-    })
-    dialog._on_save()
-    result = dialog.result_profile()
-    assert result is not None
-    assert result["bindings"]["groq"] == {
-        "model_id": "vendor/custom-vlm", "vlm_capable": True}
-
-
-def test_cancel_uses_first_ordered_profile_for_missing_snapshot():
-    import app_settings as A
-    from vlm_settings_dialog import VlmSettingsDialog
-
-    settings = A.load_settings(A.get_default_config())
-    dialog = VlmSettingsDialog(settings, lambda sec, key, **kw: key)
-    try:
-        expected = vlm_config.all_profiles()[0].profile_id
-        dialog._vlm_before_dialog.model_profile_id = "missing-profile"
-        settings.vlm.model_profile_id = "also-missing"
-        dialog._restore_unsaved_vlm()
-        assert settings.vlm.model_profile_id == expected
-    finally:
-        dialog.close()
-
-
-if __name__ == "__main__":
-    import pytest
-    raise SystemExit(pytest.main([__file__, "-q"]))
