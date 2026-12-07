@@ -26,7 +26,7 @@ _get_string: GetString = default_get_string_fallback
 DEFAULT_WINDOW_GEOMETRY = "986x976+50+50"
 # REQ-18: 既定プロファイル ID の直書きは持たない。未選択（空）で起動し、
 # 合成後レジストリの並び順から「最初の active かつ vlm_capable な binding を持つ
-# プロファイル」を解決する（vlm_config.resolve_model_profile）。
+# プロファイル」を解決する（vlm_config.selected_route_profile）。
 DEFAULT_VLM_CONNECTION_ORDER = "gemini"
 
 # PixAI v0.9 の character しきい値の単一の正本（R18-4 / REQ-D4）。
@@ -248,6 +248,8 @@ class Vlm:
     model_profile_id: str = ""
     # REQ-4: the actual model selection is connection id + live model id.
     model_connection_id: str = ""
+    # JSON object: connection id -> selected model id for each route row.
+    route_models: str = ""
     # Previous live-only shape, read only for migration.
     selected_provider_id: str = ""
     selected_model_id: str = ""
@@ -364,7 +366,8 @@ def get_default_config() -> configparser.ConfigParser:
         'Caption': {'task': 'MORE_DETAILED_CAPTION', 'placement': 'OVERWRITE'},
         'Vlm': {
             'enabled': 'False',
-            'model_profile_id': '', 'model_connection_id': '', 'selected_provider_id': '',
+            'model_profile_id': '', 'model_connection_id': '', 'route_models': '',
+            'selected_provider_id': '',
             'selected_model_id': '',
             'generation_profile_id': 'default-caption-en',
             'execution_mode': 'builtin_fallback', 'selected_connection_id': '',
@@ -679,6 +682,7 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
         enabled=gb('enabled', d.enabled),
         model_profile_id=g('model_profile_id', d.model_profile_id),
         model_connection_id=g('model_connection_id', d.model_connection_id).strip(),
+        route_models=g('route_models', d.route_models),
         selected_provider_id=g('selected_provider_id', d.selected_provider_id).strip(),
         selected_model_id=g('selected_model_id', d.selected_model_id).strip(),
         generation_profile_id=g('generation_profile_id', d.generation_profile_id),

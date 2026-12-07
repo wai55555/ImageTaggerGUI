@@ -889,7 +889,7 @@ def test_worker_batch_with_mock(tmp_path, monkeypatch):
             "cloudflare": M.ModelBinding("cloudflare", "@cf/google/gemma-4-26b-a4b-it", True),
         })
     monkeypatch.setattr(
-        vlm_config, "resolve_model_profile", lambda v: test_profile)
+        vlm_config, "selected_route_profile", lambda v: test_profile)
     monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "FAKEKEY")
 
     http_calls = []

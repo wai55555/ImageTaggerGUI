@@ -128,7 +128,7 @@ def test_grok_selection_enables_only_xai_route() -> None:
     vs = Vlm()
     vs.model_connection_id = "builtin-xai"
     vs.selected_model_id = "grok-4.6"
-    mp = vlm_config.resolve_model_profile(vs)
+    mp = vlm_config.selected_route_profile(vs)
     cm = vlm_config.build_connection_map(vs, mp)
     assert cm["builtin-xai"].enabled is True
     assert cm["builtin-xai"].model_id == "grok-4.6"

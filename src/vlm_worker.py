@@ -148,7 +148,7 @@ class VlmCaptionWorker(QObject):
         vlm = self._settings.vlm
         gen_profile = vlm_config.build_generation_profile(vlm)
         policy = vlm_config.build_router_policy(vlm)
-        model_profile = vlm_config.resolve_model_profile(vlm)
+        model_profile = vlm_config.selected_route_profile(vlm)
         custom_mode = policy.execution_mode is ExecutionMode.CUSTOM_SINGLE
         if model_profile is None and not custom_mode:
             # REQ-18: 「選べるプロファイルが1つも無い」と「選択中の ID が見つからない」
@@ -168,15 +168,7 @@ class VlmCaptionWorker(QObject):
         # connection_order から外された provider は候補から完全に除外する（足し戻さない）。
         if policy.execution_mode is ExecutionMode.BUILTIN_FALLBACK:
             order = vlm_config.ordered_builtin_provider_ids(vlm, model_profile)
-            # 設定画面でチェックできた「binding は無いが検証済み override がある」
-            # 経路も候補に含める。素の binding だけで絞ると、利用者がモデル一覧から
-            # 実在IDを選んでチェックした経路が一度も試されない（260922 PR#27）。
-            effective = vlm_config.profile_with_override_bindings(vlm, model_profile)
-            ordered_bindings = {pid: effective.bindings[pid]
-                                for pid in order if pid in effective.bindings}
-            model_profile = dataclasses.replace(model_profile, bindings=ordered_bindings)
-            # REQ-F7: 候補順は router が connections の並びから決める。利用者が並べた
-            # 経路順を connections 側にも載せ、bindings の挿入順に依存させない。
+            # REQ-F7: candidate order follows the rows the user arranged.
             connections = order_connections_by_provider(connections, order)
 
         has_auth = {}

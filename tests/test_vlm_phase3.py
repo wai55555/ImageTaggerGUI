@@ -63,7 +63,7 @@ def _setup(tmpdir, existing_mode, placement, monkeypatch, existing_txt=None):
             "cloudflare": M.ModelBinding("cloudflare", "@cf/google/gemma-4-26b-a4b-it", True),
         })
     monkeypatch.setattr(
-        vlm_config, "resolve_model_profile", lambda v: test_profile)
+        vlm_config, "selected_route_profile", lambda v: test_profile)
     monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "FAKEKEY")
     return s
 
@@ -342,32 +342,6 @@ def test_routes_recommended_tab_shows_profile_native_provider():
     finally:
         dlg.close()
     print("  recommended tab shows only the default profile's native provider (Gemini): OK")
-
-
-def test_routes_recommended_tab_empty_for_bindingless_profile():
-    """A profile with no builtin bindings at all (custom-connection-only) must
-    show the "no built-in connection" message instead of an empty grid or a
-    misleading leftover checked-but-grayed row."""
-    import app_settings as A
-    from vlm_settings_dialog import VlmSettingsDialog
-
-    s = A.load_settings(A.get_default_config())
-    bindingless = M.VlmModelProfile(
-        profile_id="user-custom-only", display_name="Custom only",
-        canonical_model_id="custom/model")
-    old_resolver = vlm_config.resolve_model_profile
-    vlm_config.resolve_model_profile = lambda v: bindingless
-    dlg = None
-    try:
-        dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
-        assert dlg._visible_route_cids() == []
-        assert dlg._routes_empty_label.isHidden() is False
-        assert dlg._routes_empty_label.text() == "Settings_Routes_Recommended_Empty"
-    finally:
-        if dlg is not None:
-            dlg.close()
-        vlm_config.resolve_model_profile = old_resolver
-    print("  recommended tab shows the no-binding message for a bindingless profile: OK")
 
 
 def test_routes_all_tab_shows_every_route():

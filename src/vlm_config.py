@@ -333,10 +333,15 @@ def _profile_from_selection(connection_id: str, model_id: str,
     # REQ-11: use the frozen equivalence table when the selected model has a row.
     # Otherwise only the exact same model-id string is a fallback candidate.
     equivalents = equivalent_models(provider, model_id)
+    rows = route_model_map(vlm_settings)
     for other_provider in _connection_order(vlm_settings):
         if other_provider == provider:
             continue
-        if equivalents:
+        route_cid = _builtin_connection_id(other_provider)
+        explicit = rows.get(route_cid, "") if route_cid else ""
+        if explicit:
+            candidate = explicit
+        elif equivalents:
             candidate = equivalents.get(other_provider)
         else:
             candidate = model_id
@@ -378,13 +383,43 @@ def _legacy_selection(vlm_settings) -> tuple[str, str] | None:
     return None
 
 
+def route_model_map(vlm_settings) -> dict[str, str]:
+    """Return the per-route selected model ids (connection id -> model id)."""
+    raw = str(getattr(vlm_settings, "route_models", "") or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in data.items()
+            if str(k).strip() and str(v).strip()}
+
+
+def set_route_model(vlm_settings, connection_id: str, model_id: str) -> None:
+    """Persist one route row's model id; an empty model id removes the row."""
+    cid = str(connection_id or "").strip()
+    if not cid:
+        return
+    rows = route_model_map(vlm_settings)
+    mid = str(model_id or "").strip()
+    if mid:
+        rows[cid] = mid
+    else:
+        rows.pop(cid, None)
+    vlm_settings.route_models = json.dumps(rows, ensure_ascii=False, sort_keys=True)
+
+
 def has_saved_model_selection(vlm_settings) -> bool:
     """Whether any explicit/legacy selection was saved (not just a default)."""
     return bool(
         str(getattr(vlm_settings, "model_connection_id", "") or "").strip()
         or str(getattr(vlm_settings, "selected_model_id", "") or "").strip()
         or str(getattr(vlm_settings, "selected_provider_id", "") or "").strip()
-        or str(getattr(vlm_settings, "model_profile_id", "") or "").strip())
+        or str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+        or bool(route_model_map(vlm_settings)))
 
 
 def selection_for_settings(vlm_settings) -> tuple[str, str] | None:
@@ -417,6 +452,11 @@ def selection_for_settings(vlm_settings) -> tuple[str, str] | None:
     if (str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
             or old_provider or model_id or conn_id):
         return None
+    rows = route_model_map(vlm_settings)
+    for provider in _connection_order(vlm_settings):
+        cid = _builtin_connection_id(provider)
+        if cid and cid in rows:
+            return cid, rows[cid]
     for provider in _connection_order(vlm_settings):
         conn_id = _builtin_connection_id(provider)
         if not conn_id:
@@ -601,21 +641,7 @@ def build_router_policy(vlm_settings) -> RouterPolicy:
     )
 
 
-def default_model_profile(**_) -> VlmModelProfile | None:
-    """First VLM-capable model in connection order, or None (REQ-6)."""
-    class _S:
-        model_profile_id = ""
-        model_connection_id = ""
-        selected_provider_id = ""
-        selected_model_id = ""
-        connection_order = ""
-    selected = selection_for_settings(_S())
-    if selected is None:
-        return None
-    return _profile_from_selection(selected[0], selected[1], _S())
-
-
-def resolve_model_profile(vlm_settings):
+def selected_route_profile(vlm_settings):
     """Resolve the saved connection + model id to the internal route descriptor."""
     selected = selection_for_settings(vlm_settings)
     if selected is None:
@@ -744,7 +770,7 @@ def profile_with_override_bindings(vlm_settings, model_profile):
 
     経路の順序決定（ordered_builtin_provider_ids）と実行時の候補選定
     （VlmCaptionWorker._build_runtime）の両方がこれを通す。設定画面の
-    「binding が無い経路」表示自体は resolve_model_profile の素のプロファイルを
+    「binding が無い経路」表示自体は selected_route_profile の素のプロファイルを
     使い続ける（灰色表示と「同一モデル保証は無い」ツールチップを残すため）。
     """
     if model_profile is None:
@@ -791,10 +817,6 @@ def ordered_builtin_provider_ids(vlm_settings, model_profile=None) -> list[str]:
             seen.add(p)
             out.append(p)
     if model_profile is not None:
-        # 検証済み override を binding 扱いに含める。含めないと、設定画面で
-        # チェックできた override 経路がここで落ち、保存→再開で勝手にチェックが
-        # 外れ、実行時も候補にすら入らない。
-        model_profile = profile_with_override_bindings(vlm_settings, model_profile)
         profile_order = [pid for pid in model_profile.bindings if pid in known]
         if profile_order:
             if not any(pid in profile_order for pid in out):

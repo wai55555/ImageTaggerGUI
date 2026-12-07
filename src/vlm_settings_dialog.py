@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import Callable
 
 from PySide6.QtCore import Qt, QThread, QTimer, Slot
@@ -55,7 +56,8 @@ _PROMPT_MODE_KEYS = ["standard", "dataset_long", "short_tags"]
 
 # フォールバック経路グリッドの列。up/down は1セルに横並びで入れる。
 (_ROUTE_COL_UPDOWN, _ROUTE_COL_ENABLED, _ROUTE_COL_NAME, _ROUTE_COL_MODEL,
- _ROUTE_COL_LIST, _ROUTE_COL_REGISTER, _ROUTE_COL_STATUS, _ROUTE_COL_DIAG) = range(8)
+ _ROUTE_COL_PICK, _ROUTE_COL_LIST, _ROUTE_COL_REGISTER, _ROUTE_COL_STATUS,
+ _ROUTE_COL_DIAG) = range(9)
 
 # 「おすすめ / すべて表示」切替ボタンをタブ風に見せるQSS。palette(highlight)/palette(mid)は
 # OSのテーマ(ダーク/ライト)へ自動追従するため、決め打ちの色コードは使わない。
@@ -225,19 +227,6 @@ class VlmSettingsDialog(QDialog):
     def _build(self) -> None:
         root = QVBoxLayout(self)
 
-        prof = QGroupBox(self._t("Vlm", "Settings_Profile"))
-        pf = QFormLayout(prof)
-        prow = QHBoxLayout()
-        self.profile_combo = QComboBox()
-        prow.addWidget(self.profile_combo, 1)
-        pf.addRow(self._t("Vlm", "Settings_Model_Connection"), prow)
-        self.profile_canon_label = QLabel()
-        self.profile_canon_label.setStyleSheet("color: gray;")
-        self.profile_canon_label.setWordWrap(True)
-        pf.addRow("", self.profile_canon_label)
-        root.addWidget(prof)
-        self._reload_profiles()
-
         mode = QGroupBox(self._t("Vlm", "Settings_Exec_Mode"))
         mv = QVBoxLayout(mode)
         self.mode_builtin = QRadioButton(self._t("Vlm", "Settings_Mode_Builtin"))
@@ -305,19 +294,11 @@ class VlmSettingsDialog(QDialog):
         self._routes_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._routes_scroll.setWidget(routes_content)
         rv.addWidget(self._routes_scroll)
-        # REQ-18: 選択中プロファイルの全 binding が未確認（vlm_capable が真でない）
-        # 場合、選択は維持したまま生成できない。黙って失敗させず理由を出す。
-        self.profile_route_warning = QLabel()
-        self.profile_route_warning.setStyleSheet("color: #b45f06;")
-        self.profile_route_warning.setWordWrap(True)
-        self.profile_route_warning.setVisible(False)
-        rv.addWidget(self.profile_route_warning)
         self._routes_empty_label = QLabel()
         self._routes_empty_label.setStyleSheet("color: gray;")
         self._routes_empty_label.setWordWrap(True)
         self._routes_empty_label.setVisible(False)
         rv.addWidget(self._routes_empty_label)
-        self.profile_combo.currentIndexChanged.connect(self._on_profile_changed)
         # REQ-23: 同一性判定を廃止し、判定なしの単純切替だけを設定で選べるようにする。
         # 既定オフ（切替先が有料経路だと課金されうるため）。説明文に課金の可能性を明記する。
         self.fallback_check = QCheckBox(self._t("Vlm", "Settings_Provider_Fallback"))
@@ -402,20 +383,19 @@ class VlmSettingsDialog(QDialog):
         # プロバイダー名は全行の左端をそろえる。Cloudflareの表示名は短い固定名にする。
         name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         model_combo = QComboBox()
-        model_combo.setEditable(True)
-        model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        # The searchable list is opened by pick_btn. This combo only holds the
+        # currently selected id; it must not be a flat all-models combo.
+        model_combo.setEditable(False)
         model_combo.setMinimumWidth(190)
-        model_combo.lineEdit().setPlaceholderText(self._t("Vlm", "Settings_Route_ModelId"))
         model_combo.setToolTip(self._t("Vlm", "Settings_Route_ModelId_Tooltip"))
         if conn.model_id:
             model_combo.addItem(conn.model_id)
             model_combo.setCurrentText(conn.model_id)
         else:
-            model_combo.setCurrentText("")
-        model_combo.lineEdit().editingFinished.connect(
-            lambda cid=conn.connection_id: self._on_model_id_edited(cid))
-        model_combo.activated.connect(
-            lambda _i, cid=conn.connection_id: self._on_model_id_edited(cid))
+            model_combo.addItem("")
+        pick_btn = QPushButton(self._t("Vlm", "Settings_Route_PickModel"))
+        pick_btn.setToolTip(self._t("Vlm", "Settings_Route_PickModel_Tooltip"))
+        pick_btn.clicked.connect(lambda _=False, cid=conn.connection_id: self._open_model_picker(cid))
         list_btn = QPushButton(self._t("Vlm", "Settings_Route_FetchModels"))
         list_btn.setToolTip(self._t("Vlm", "Settings_Route_FetchModels_Tooltip"))
         list_btn.clicked.connect(lambda _=False, cid=conn.connection_id: self._fetch_models(cid))
@@ -434,7 +414,8 @@ class VlmSettingsDialog(QDialog):
         diag_btn.clicked.connect(lambda _=False, cid=conn.connection_id: self._diagnose_one(cid))
         return {
             "updown": updown, "up": up, "down": down, "name": name,
-            "enabled": enabled, "model_edit": model_combo, "list_btn": list_btn,
+            "enabled": enabled, "model_edit": model_combo, "pick_btn": pick_btn,
+            "list_btn": list_btn,
             "register": register_btn,
             "status": status, "diag_btn": diag_btn,
             "secret_ref": _BUILTIN_SECRET_REF.get(conn.connection_id, conn.auth.secret_ref),
@@ -444,198 +425,103 @@ class VlmSettingsDialog(QDialog):
     _ROUTE_CELLS = (
         ("updown", _ROUTE_COL_UPDOWN), ("enabled", _ROUTE_COL_ENABLED),
         ("name", _ROUTE_COL_NAME), ("model_edit", _ROUTE_COL_MODEL),
-        ("list_btn", _ROUTE_COL_LIST), ("register", _ROUTE_COL_REGISTER),
+        ("pick_btn", _ROUTE_COL_PICK), ("list_btn", _ROUTE_COL_LIST),
+        ("register", _ROUTE_COL_REGISTER),
         ("status", _ROUTE_COL_STATUS), ("diag_btn", _ROUTE_COL_DIAG),
     )
 
+    def _route_model(self, cid: str) -> str:
+        rows = vlm_config.route_model_map(self._vlm)
+        if cid in rows:
+            return rows[cid]
+        if cid == self._vlm.model_connection_id:
+            return str(self._vlm.selected_model_id or "").strip()
+        return ""
+
+    def _set_route_model(self, cid: str, model_id: str) -> None:
+        r = self._route_rows.get(cid)
+        if r is None:
+            return
+        model_id = str(model_id or "").strip()
+        vlm_config.set_route_model(self._vlm, cid, model_id)
+        combo = r["model_edit"]
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(model_id)
+        combo.setCurrentText(model_id)
+        combo.blockSignals(False)
+        r["conn"].model_id = model_id
+        primary = str(self._vlm.model_connection_id or "")
+        if model_id and (not primary or primary == cid):
+            self._vlm.model_connection_id = cid
+            self._vlm.selected_model_id = model_id
+            self._vlm.selected_provider_id = r["conn"].provider_id
+            self._vlm.model_profile_id = ""
+        elif primary == cid and not model_id:
+            self._vlm.selected_model_id = ""
+            self._vlm.selected_provider_id = ""
+        self._refresh_route_status(cid)
+        self._relayout_routes()
+
+    def _open_model_picker(self, cid: str) -> None:
+        r = self._route_rows.get(cid)
+        if r is None:
+            return
+        provider = r["conn"].provider_id
+        models = list(vlm_models.live_models(provider))
+        selected = self._route_model(cid)
+        if not models and not selected:
+            QMessageBox.information(
+                self, self._t("Vlm", "Settings_Routes"),
+                self._t("Vlm", "Settings_Route_PickModel_NoList"))
+            return
+        from vlm_model_picker_dialog import VlmModelPickerDialog
+        dlg = VlmModelPickerDialog(
+            r["conn"].display_name, provider, models, selected, self._t, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._set_route_model(cid, dlg.selected_model_id())
+
     def _rebuild_routes(self) -> None:
-        """内蔵経路の行を作り直す。全プロバイダーを出し、選択プロファイルに binding が
-        あるものはその model_id を、無いものは空欄（＝ここに実 ID を入れて接続を試す）。"""
+        """Build one row per built-in connection. The row owns its model choice."""
         for r in self._route_rows.values():
-            for key in ("updown", "enabled", "name", "model_edit", "list_btn",
-                        "register", "status", "diag_btn"):
+            for key in ("updown", "enabled", "name", "model_edit", "pick_btn",
+                        "list_btn", "register", "status", "diag_btn"):
                 w = r[key]
                 w.setParent(None)
                 w.deleteLater()
         self._route_rows.clear()
         self._route_order.clear()
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        if hasattr(self, "profile_canon_label"):
-            self.profile_canon_label.setText(
-                self._t("Vlm", "Settings_Profile_Canonical",
-                        id=profile.canonical_model_id) if profile is not None else "")
-        if hasattr(self, "profile_route_warning"):
-            capable = profile is not None and profile.has_capable_binding()
-            self.profile_route_warning.setVisible(not capable)
-            if not capable:
-                self.profile_route_warning.setText(self._t(
-                    "Vlm", "Settings_Profile_No_Capable_Route",
-                    profile=(profile.display_name if profile is not None
-                             else self._vlm.model_profile_id)))
-        conns = [c for c in vlm_config.build_connection_map(self._vlm, profile).values()
+        conns = [c for c in vlm_config.build_connection_map(self._vlm, None).values()
                  if c.kind is ConnectionKind.BUILTIN]
-        order = vlm_config.ordered_builtin_provider_ids(self._vlm, profile)
-        conns.sort(key=lambda c: order.index(c.provider_id) if c.provider_id in order else 99)
-        overrides = self._vlm.model_id_override_map()
+        order = self._vlm.order_list() or [c.provider_id for c in conns]
+        conns.sort(key=lambda c: order.index(c.provider_id)
+                   if c.provider_id in order else 99)
         for conn in conns:
+            mid = self._route_model(conn.connection_id)
+            conn.model_id = mid
             row = self._make_route_row(conn)
-            # このプロファイルに binding が無い経路でも、APIキー登録後に公式のVLM一覧を
-            # 探索・診断できるようにする。bindingがない経路は同一モデルの自動フォール
-            # バックには入れないため、実行対象チェックは既定で無効化する。
-            has_binding = profile is None or profile.binding_for(conn.provider_id) is not None
-            row["has_binding"] = has_binding
-            # ただし「モデル一覧を取得」で明示的にモデルIDを選び、手動上書きとして
-            # 保存済みの経路は例外。同一モデルの保証は無くなる(=フォールバックの
-            # 自動選定ロジックには乗らない)が、それを承知の上で利用者が能動的に
-            # 選んだ経路なのでチェック自体は押せるようにする(過去にOpenRouter等、
-            # モデル一覧に実在するIDを選んでもグレーアウトのままチェックできない
-            # という報告があった)。
-            has_override = bool(
-                profile is not None
-                and overrides.get(f"{profile.profile_id}:{conn.provider_id}"))
-            row["has_override"] = has_override
-            if not has_binding:
-                row["name"].setStyleSheet("color: gray;")
-                row["name"].setToolTip(self._t(
-                    "Vlm", "Settings_Route_No_Binding_Override"
-                    if has_override else "Settings_Route_No_Binding"))
-                row["enabled"].setEnabled(has_override)
+            row["has_binding"] = True
+            row["has_override"] = False
+            row["model_ids"] = [m.model_id for m in vlm_models.live_models(conn.provider_id)]
             self._route_rows[conn.connection_id] = row
             self._route_order.append(conn.connection_id)
         self._apply_route_states()
-        # 「おすすめ」タブ表示中にチェックを外すと、その行は表示条件を満たさなくなり
-        # 消える(空メッセージへ切り替わる)。_apply_route_states() の初期チェック設定が
-        # 終わった後に配線し、初期化中の余分な再レイアウトを避ける。
         for r in self._route_rows.values():
             r["enabled"].toggled.connect(lambda _checked: self._relayout_routes())
         self._relayout_routes()
 
     def _apply_route_states(self) -> None:
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        order = set(vlm_config.ordered_builtin_provider_ids(self._vlm, profile))
+        order = set(self._vlm.order_list())
         for cid, r in self._route_rows.items():
-            provider = r["conn"].provider_id
-            r["enabled"].setChecked(provider in order)
+            r["enabled"].setChecked(r["conn"].provider_id in order)
             self._refresh_route_status(cid)
 
-    def _remember_selected_binding(self, profile) -> None:
-        if profile is not None and profile.bindings:
-            provider_id, binding = next(iter(profile.bindings.items()))
-            self._vlm.selected_provider_id = provider_id
-            self._vlm.selected_model_id = binding.model_id
-            self._vlm.model_connection_id = vlm_config._builtin_connection_id(provider_id)
-        else:
-            self._vlm.selected_provider_id = ""
-            self._vlm.selected_model_id = ""
-            self._vlm.model_connection_id = ""
-
-    def _on_profile_changed(self) -> None:
-        pid = self.profile_combo.currentData()
-        if not pid or pid == self._vlm.model_profile_id:
-            return
-        profile = next((p for p in vlm_config.available_profiles(self._vlm)
-                        if p.profile_id == pid), None)
-        if profile is None:
-            profile = vlm_config.resolve_model_profile(self._vlm)
-        if profile is None:
-            return
-        self._profile_selection_changed = True
-        # Clear the legacy profile id once the user has selected a connection+model.
-        self._vlm.model_profile_id = ""
-        self._remember_selected_binding(profile)
-        self._rebuild_routes()
-
-    def _style_profile_item(self, index: int, profile) -> None:
-        model = self.profile_combo.model()
-        item = model.item(index)
-        if item is None:
-            return
-        provider_id = next(iter(profile.bindings), "")
-        loaded = vlm_models.live_models_loaded(provider_id)
-        listed = vlm_models.is_live_model(provider_id,
-                                          profile.bindings[provider_id].model_id
-                                          if provider_id else "")
-        if loaded and not listed:
-            item.setText(self._t("Vlm", "Settings_Model_Unlisted",
-                                 name=self._profile_label(profile)))
-            item.setToolTip(self._t("Vlm", "Settings_Model_Unlisted_Tip"))
-            item.setForeground(QBrush(QColor("gray")))
-
-    def _profile_label(self, profile) -> str:
-        conn_id = ""
-        provider_id = next(iter(profile.bindings), "")
-        if provider_id:
-            conn_id = vlm_config._builtin_connection_id(provider_id)
-        name = self._t("Vlm", "Settings_Model_Connection_Item",
-                       connection=conn_id, model=profile.display_name)
-        return name
-
-    def _reload_profiles(self, select_id: str | None = None) -> None:
-        profiles = vlm_config.available_profiles(self._vlm)
-        selected = vlm_config.selection_for_settings(self._vlm)
-        want_profile = vlm_config.resolve_model_profile(self._vlm)
-        want = select_id or (want_profile.profile_id if want_profile is not None else "")
-        if want_profile is not None and not any(
-                p.profile_id == want_profile.profile_id for p in profiles):
-            profiles.insert(0, want_profile)
-        self.profile_combo.blockSignals(True)
-        self.profile_combo.clear()
-        for p in profiles:
-            self.profile_combo.addItem(self._profile_label(p), p.profile_id)
-            self._style_profile_item(self.profile_combo.count() - 1, p)
-        i = self.profile_combo.findData(want)
-        if i < 0 and selected is not None:
-            i = 0
-        self.profile_combo.setCurrentIndex(i if i >= 0 else 0)
-        self.profile_combo.blockSignals(False)
-
-    def _on_model_id_edited(self, cid: str) -> None:
-        r = self._route_rows.get(cid)
-        if r is None:
-            return
-        text = r["model_edit"].currentText().strip()
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        if text and not vlm_models.is_vlm_model_id(profile, r["conn"].provider_id, text):
-            # 手入力でも非VLM／別プロファイルのモデルを採用しない。build_connection_map
-            # が使う現在の安全なIDへ表示を戻し、既存の有効なoverrideは保持する。
-            combo = r["model_edit"]
-            combo.blockSignals(True)
-            combo.setCurrentText(r["conn"].model_id)
-            combo.blockSignals(False)
-            self._set_route_status(r, self._t(
-                "Vlm", "Settings_Route_ModelId_NotVlm",
-                profile=(profile.display_name if profile else self._vlm.model_profile_id)))
-            return
-        profile_id = profile.profile_id if profile is not None else self._vlm.model_profile_id
-        vlm_config.set_model_id_override(self._vlm, r["conn"].provider_id, text,
-                                         profile_id=profile_id)
-        selected = vlm_config.selection_for_settings(self._vlm)
-        if selected is not None and selected[0] == cid:
-            # Editing the primary route is a model-selection change too; keep the
-            # picker, saved selection, and execution model on the same id.
-            self._vlm.model_connection_id = cid
-            self._vlm.selected_model_id = text
-            self._vlm.model_profile_id = ""
-            self._reload_profiles()
-        if text:
-            r["conn"].model_id = text   # 診断・キー登録がこの場で新IDを使えるように
-            # このIDが「モデル一覧を取得」で拾ったVLM（出荷カタログに無いかもしれない）
-            # なら、能力判定を再起動後も引き継げるよう保存する。プロセス内登録
-            # （register_discovered_vlm_ids）だけでは再起動後に非VLM扱いへ戻り、
-            # 利用者が選んだ経路が黙って別経路へ差し替わっていた。
-            if text in (r.get("model_ids") or ()):
-                vlm_config.mark_override_vlm_capable(
-                    self._vlm, r["conn"].provider_id, text,
-                    profile_id=profile_id)
-        # bindingが無い経路でも、有効なオーバーライドを設定した直後ならチェックを
-        # 押せるようにする(次にダイアログを開き直すまで待たせない)。
-        if not r.get("has_binding", True):
-            has_override = bool(text)
-            r["has_override"] = has_override
-            r["enabled"].setEnabled(has_override)
-            r["name"].setToolTip(self._t(
-                "Vlm", "Settings_Route_No_Binding_Override"
-                if has_override else "Settings_Route_No_Binding"))
+    def _connection_for(self, cid: str):
+        conn_map = vlm_config.build_connection_map(self._vlm, None)
+        conn = conn_map.get(cid)
+        if conn is not None:
+            conn.model_id = self._route_model(cid)
+        return conn
 
     # --- モデル一覧の取得 -------------------------------------------------------
     def _fetch_models(self, cid: str) -> None:
@@ -644,9 +530,7 @@ class VlmSettingsDialog(QDialog):
         r = self._route_rows.get(cid)
         if r is None:
             return
-        conn_map = vlm_config.build_connection_map(
-            self._vlm, vlm_config.resolve_model_profile(self._vlm))
-        conn = conn_map.get(cid)
+        conn = self._connection_for(cid)
         if conn is None:
             return
         api_key = vlm_secrets.get_secret(conn.auth.secret_ref) if conn.auth.type != "none" else None
@@ -701,33 +585,24 @@ class VlmSettingsDialog(QDialog):
         if vlm_ids:
             vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
         r["model_ids"] = vlm_ids
+        if not vlm_ids:
+            self._set_route_status(r, self._t(
+                "Vlm", "Settings_Route_FetchModels_NoMatch"))
+            return
+        # Keep the row's current choice (even if it is now unlisted). The picker
+        # owns the searchable list; do not flatten every id into this combo.
+        current = self._route_model(cid)
         combo = r["model_edit"]
         combo.blockSignals(True)
         combo.clear()
-        combo.addItems(vlm_ids)
-        combo.blockSignals(False)
-        if not vlm_ids:
-            self._set_route_status(r, self._t(
-                "Vlm", "Settings_Route_FetchModels_NoMatch",
-                profile=(vlm_config.resolve_model_profile(self._vlm).display_name
-                         if vlm_config.resolve_model_profile(self._vlm) is not None
-                         else self._vlm.model_profile_id)))
-            self._reload_profiles()
-            return
-
-        selected = vlm_config.selection_for_settings(self._vlm)
-        chosen = ""
-        if selected is not None and selected[0] == r["conn"].connection_id:
-            chosen = selected[1] if selected[1] in vlm_ids else ""
-        combo.blockSignals(True)
-        combo.setCurrentText(chosen or (vlm_ids[0] if vlm_ids else ""))
+        combo.addItem(current)
+        combo.setCurrentText(current)
         combo.blockSignals(False)
         status = self._t("Vlm", "Settings_Route_FetchModels_Ok", n=len(vlm_ids))
-        if chosen:
+        if current:
             status += " — " + self._t("Vlm", "Settings_Route_FetchModels_Exact",
-                                      id=chosen)
+                                      id=current)
         self._set_route_status(r, status)
-        self._reload_profiles()
 
     def _ml_cleanup(self) -> None:
         if getattr(self, "_ml_worker", None) is not None:
@@ -753,9 +628,7 @@ class VlmSettingsDialog(QDialog):
         if self._routes_view_mode == "all":
             return list(self._route_order)
         return [cid for cid in self._route_order
-                if self._route_rows[cid]["enabled"].isChecked()
-                and (self._route_rows[cid].get("has_binding", True)
-                     or self._route_rows[cid].get("has_override", False))]
+                if self._route_rows[cid]["enabled"].isChecked()]
 
     def _set_routes_view_mode(self, mode: str) -> None:
         self._routes_view_mode = mode
@@ -940,15 +813,6 @@ class VlmSettingsDialog(QDialog):
 
     # --- load / save ---
     def _load(self) -> None:
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        want = profile.profile_id if profile is not None else ""
-        idx = self.profile_combo.findData(want)
-        self.profile_combo.blockSignals(True)
-        self.profile_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self.profile_combo.blockSignals(False)
-        # REQ-16/REQ-18: 保存値が未選択（空）のときにコンボ先頭をそのまま共有設定へ
-        # 書き込まない。既定は resolve_model_profile / default_model_profile が解決し、
-        # 「利用者が明示的に選んだ」状態にはしない（キャンセル時も空のまま）。
         self._rebuild_routes()
 
         self.mode_builtin.setChecked(self._vlm.execution_mode != "custom_single")
@@ -1034,17 +898,10 @@ class VlmSettingsDialog(QDialog):
         r = self._route_rows[cid]
         st = vlm_secrets.secret_status(r["secret_ref"]) if r["secret_ref"] else "missing"
         text = self._t("Vlm", f"Settings_Key_Status_{st}")
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        profile_id = profile.profile_id if profile is not None else self._vlm.model_profile_id
-        token = f"{profile_id}:{r['conn'].provider_id}"
-        binding = profile.binding_for(r["conn"].provider_id) if profile is not None else None
-        if binding is not None and not binding.vlm_capable:
-            # REQ-23: 未確認 binding は生成候補から除外される。
-            text += "  " + self._t("Vlm", "Settings_Route_Unconfirmed")
-        override = self._vlm.model_id_override_map().get(token)
-        if override and not vlm_models.is_vlm_model_id(profile, r["conn"].provider_id, override):
-            text += "  " + self._t("Vlm", "Settings_Route_ModelId_NotVlm",
-                                     profile=(profile.display_name if profile else self._vlm.model_profile_id))
+        model_id = self._route_model(cid)
+        if model_id and not vlm_models.is_vlm_model_id(
+                None, r["conn"].provider_id, model_id):
+            text += "  " + self._t("Vlm", "Settings_Route_ModelId_NotVlm")
         self._set_route_status(r, text)
 
     @staticmethod
@@ -1193,9 +1050,7 @@ class VlmSettingsDialog(QDialog):
         # 通信は UI スレッドで行わない（NFR-002）。ボタンを無効化してワーカーへ。
         if getattr(self, "_diag_thread", None) is not None:
             return
-        conn_map = vlm_config.build_connection_map(
-            self._vlm, vlm_config.resolve_model_profile(self._vlm))
-        conn = conn_map.get(cid)
+        conn = self._connection_for(cid)
         if conn is None:
             return
         api_key = vlm_secrets.get_secret(conn.auth.secret_ref) if conn.auth.type != "none" else None
@@ -1227,9 +1082,7 @@ class VlmSettingsDialog(QDialog):
 
     def _open_api_key_dialog(self, cid: str) -> None:
         from api_key_dialog import ApiKeyDialog
-        conn_map = vlm_config.build_connection_map(
-            self._vlm, vlm_config.resolve_model_profile(self._vlm))
-        conn = conn_map.get(cid)
+        conn = self._connection_for(cid)
         r = self._route_rows.get(cid)
         if conn is None or r is None:
             return
@@ -1271,7 +1124,7 @@ class VlmSettingsDialog(QDialog):
             # The previous account's model list is not evidence for the new account.
             vlm_models.clear_live_models("cloudflare")
             vlm_models.remove_saved_live_models("cloudflare")
-            self._reload_profiles(self._vlm.model_profile_id)
+            self._rebuild_routes()
         self._persist_immediate_settings()
 
     def _on_anthropic_workspace_saved(self, workspace_id: str) -> None:
@@ -1399,13 +1252,27 @@ class VlmSettingsDialog(QDialog):
 
         # REQ-5.3 / R7-10・R11-9: 検証が全て通るまで共有オブジェクトを変更しない。
         # 変更はすべてローカルの pending に溜め、保存成功時にだけ適用する。
+        row_models = {
+            cid: self._route_rows[cid]["model_edit"].currentText().strip()
+            for cid in self._route_order
+            if self._route_rows[cid]["model_edit"].currentText().strip()
+        }
+        primary_cid = str(v.model_connection_id or "")
+        if primary_cid not in row_models:
+            primary_cid = next(
+                (cid for cid in self._route_order
+                 if cid in row_models and self._route_rows[cid]["enabled"].isChecked()),
+                "")
+        primary_model = row_models.get(primary_cid, "")
         pending = {
             # The legacy profile id is consumed only for migration; new saves use the
             # connection + model fields below.
             "model_profile_id": "",
-            "selected_provider_id": v.selected_provider_id,
-            "selected_model_id": v.selected_model_id,
-            "model_connection_id": v.model_connection_id,
+            "selected_provider_id": (
+                self._route_rows[primary_cid]["conn"].provider_id if primary_cid else ""),
+            "selected_model_id": primary_model,
+            "model_connection_id": primary_cid,
+            "route_models": json.dumps(row_models, ensure_ascii=False, sort_keys=True),
             "execution_mode": "custom_single" if custom_mode else "builtin_fallback",
             "selected_connection_id": (
                 (selected_custom_id or "") if custom_mode else v.selected_connection_id),
@@ -1418,18 +1285,6 @@ class VlmSettingsDialog(QDialog):
             "language": self.language_combo.currentData() or "en",
             "max_output_tokens": int(self.max_tokens.value()),
         }
-        saved_selection = vlm_config.has_saved_model_selection(v)
-        pending_profile = vlm_config.resolve_model_profile(v)
-        if (self._profile_selection_changed or saved_selection):
-            if pending_profile is not None and pending_profile.bindings:
-                provider_id, binding = next(iter(pending_profile.bindings.items()))
-                pending["selected_provider_id"] = provider_id
-                pending["selected_model_id"] = binding.model_id
-                pending["model_connection_id"] = vlm_config._builtin_connection_id(provider_id)
-            else:
-                pending["selected_provider_id"] = ""
-                pending["selected_model_id"] = ""
-                pending["model_connection_id"] = ""
         if enabled_providers:
             pending["connection_order"] = ",".join(enabled_providers)
         # API キーは「APIキー登録」ボタン経由で即時保存されるので、ここでは扱わない。
