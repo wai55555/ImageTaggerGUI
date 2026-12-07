@@ -17,7 +17,7 @@ from pathlib import Path
 from constants import WRITABLE_BASE_DIR as BASE_DIR
 from utils import write_debug_log
 from vlm_connections import VlmConnection, default_builtin_connections, normalize_model_id
-from vlm_model_equivalents import LEGACY_PROFILE_BINDINGS
+from vlm_model_equivalents import LEGACY_PROFILE_BINDINGS, equivalent_models
 import vlm_models
 from vlm_models import (
     ModelBinding, VlmModelProfile, is_vlm_model_id, register_discovered_vlm_ids,
@@ -295,13 +295,19 @@ def _profile_from_selection(connection_id: str, model_id: str,
     bindings: dict[str, ModelBinding] = {
         provider: ModelBinding(provider, model_id, True),
     }
-    # Phase A keeps only exact model-id fallback candidates.
+    # REQ-11: use the frozen equivalence table when the selected model has a row.
+    # Otherwise only the exact same model-id string is a fallback candidate.
+    equivalents = equivalent_models(provider, model_id)
     for other_provider in _connection_order(vlm_settings):
         if other_provider == provider:
             continue
-        if any(str(getattr(m, "model_id", m)).strip() == model_id
-               for m in vlm_models.live_models(other_provider)):
-            bindings[other_provider] = ModelBinding(other_provider, model_id, True)
+        if equivalents:
+            candidate = equivalents.get(other_provider)
+        else:
+            candidate = model_id
+        if candidate and any(str(getattr(m, "model_id", m)).strip() == candidate
+                             for m in vlm_models.live_models(other_provider)):
+            bindings[other_provider] = ModelBinding(other_provider, candidate, True)
     display = vlm_models.live_model_display_name(provider, model_id)
     return VlmModelProfile(
         profile_id=f"selected:{connection_id}:{model_id}",

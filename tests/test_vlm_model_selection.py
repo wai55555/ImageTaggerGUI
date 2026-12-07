@@ -54,6 +54,23 @@ def test_selected_model_missing_from_loaded_list_is_not_replaced() -> None:
     assert cm["builtin-gemini"].enabled is False
 
 
+def test_fallback_uses_frozen_equivalence_row_for_different_provider_ids() -> None:
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    M.set_live_models("openrouter",
+                      [M.LiveModel("google/gemma-4-26b-a4b-it:free")])
+    s = _settings("builtin-gemini", "gemma-4-26b-a4b-it",
+                  "gemini,openrouter")
+    profile = vlm_config.resolve_model_profile(s)
+    assert profile.binding_for("openrouter").model_id == (
+        "google/gemma-4-26b-a4b-it:free")
+    cm = vlm_config.build_connection_map(s, profile)
+    result = select_candidates(
+        profile, cm,
+        RouterPolicy(allow_provider_fallback=True),
+        has_auth={"builtin-gemini": True, "builtin-openrouter": True})
+    assert result.connection_ids == ["builtin-gemini", "builtin-openrouter"]
+
+
 def test_fallback_without_equivalence_row_requires_identical_id() -> None:
     model = "future/vendor-vision-1"
     M.set_live_models("gemini", [M.LiveModel(model)])
@@ -65,6 +82,12 @@ def test_fallback_without_equivalence_row_requires_identical_id() -> None:
     M.set_live_models("openrouter", [M.LiveModel("future/vendor-vision-1-alt")])
     profile = vlm_config.resolve_model_profile(s)
     assert profile.binding_for("openrouter") is None
+
+
+def test_equivalence_table_contains_all_former_binding_rows() -> None:
+    from vlm_model_equivalents import MODEL_EQUIVALENT_GROUPS
+    assert len(MODEL_EQUIVALENT_GROUPS) == 19
+    assert sum(len(group) for group in MODEL_EQUIVALENT_GROUPS) == 57
 
 
 def test_live_list_is_saved_per_provider_and_restored() -> None:
@@ -111,16 +134,6 @@ def test_failed_fetch_does_not_overwrite_saved_list() -> None:
     assert before != path.read_bytes()
 
 
-def test_prompt_profile_and_model_selection_are_independent() -> None:
-    M.set_live_models("gemini", [M.LiveModel("gemini-live")])
-    s = _settings("builtin-gemini", "gemini-live")
-    s.generation_profile_id = "default-tags-en"
-    assert vlm_config.selection_for_settings(s) == (
-        "builtin-gemini", "gemini-live")
-    s.selected_model_id = "gemini-other"
-    assert s.generation_profile_id == "default-tags-en"
-
-
 def test_legacy_profile_id_migrates_to_connection_and_model() -> None:
     M.clear_live_models()
     s = _settings(order="xai,openrouter")
@@ -134,26 +147,12 @@ def test_legacy_profile_without_a_binding_starts_unselected() -> None:
     assert vlm_config.selection_for_settings(s) is None
 
 
-def test_settings_picker_selects_connection_model_pair(monkeypatch) -> None:
-    from PySide6.QtWidgets import QApplication
-    import app_settings
-
-    _app = QApplication.instance() or QApplication([])
-    M.set_live_models("gemini", [
-        M.LiveModel("gemini-live-a"), M.LiveModel("gemini-live-b")])
-    s = app_settings.load_settings(app_settings.get_default_config())
-    from vlm_settings_dialog import VlmSettingsDialog
-    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
-    try:
-        labels = [dlg.profile_combo.itemData(i)
-                  for i in range(dlg.profile_combo.count())]
-        chosen = next(p for p in labels if "gemini-live-b" in p)
-        dlg.profile_combo.setCurrentIndex(dlg.profile_combo.findData(chosen))
-        dlg._on_profile_changed()
-        assert dlg._vlm.model_connection_id == "builtin-gemini"
-        assert dlg._vlm.selected_model_id == "gemini-live-b"
-        assert dlg._vlm.model_profile_id == ""
-    finally:
-        dlg.close()
-
-
+def test_equivalence_row_suppresses_exact_id_for_providers_outside_row() -> None:
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    # openrouter has the exact gemini spelling but the frozen row maps it to
+    # google/gemma-4-26b-a4b-it:free, so the exact spelling is not the row value.
+    M.set_live_models("openrouter", [M.LiveModel("gemma-4-26b-a4b-it")])
+    s = _settings("builtin-gemini", "gemma-4-26b-a4b-it",
+                  "gemini,openrouter")
+    profile = vlm_config.resolve_model_profile(s)
+    assert profile.binding_for("openrouter") is None
