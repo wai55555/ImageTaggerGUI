@@ -13,6 +13,12 @@ from utils import write_debug_log, GetString, default_get_string_fallback
 from vlm_profiles import DEFAULT_MAX_OUTPUT_TOKENS
 
 _get_string: GetString = default_get_string_fallback
+_CONFIG_LOAD_BROKEN = False
+
+
+def config_load_was_broken() -> bool:
+    """Whether the last load_config() had to fall back from a broken config.ini."""
+    return _CONFIG_LOAD_BROKEN
 
 # VLM の既定値。新規設定だけでなく、欠落した [Vlm] キーのフォールバックにも
 # 同じ値を使う。既存ユーザーが明示的に選んだモデル／順序は上書きしない。
@@ -482,6 +488,8 @@ def _get_bool(config: configparser.ConfigParser, section: str, key: str, fallbac
 
 def load_config() -> configparser.ConfigParser:
     """Loads the config.ini file, creating it from defaults if it doesn't exist."""
+    global _CONFIG_LOAD_BROKEN
+    _CONFIG_LOAD_BROKEN = False
     # REQ-B6: save_config / update_model_verification_status と同じロックで読み、
     # 書き込み途中のファイルや read-modify-write の途中を読まないようにする。
     with _CONFIG_LOCK:
@@ -499,6 +507,7 @@ def load_config() -> configparser.ConfigParser:
                 # REQ-4.2 / NFR-11: 解析できなかった原本は、その後の自動保存で上書き
                 # される前に退避する（壊れた INI を利用者が修復できる状態を残す）。
                 _backup_config_file()
+                _CONFIG_LOAD_BROKEN = True
                 return get_default_config()
             # REQ-12.2: a pre-multi-model config has `[Model] verified` and no model_id,
             # so its implicit selection was v0.9. Changing the default must not silently
@@ -657,6 +666,13 @@ def load_settings(config: configparser.ConfigParser) -> AppSettings:
         ),
         language_code=config.get('General', 'language_code', fallback="")
     )
+    # Move old profile-keyed model overrides into route-row selections before any
+    # consumer reads the settings.
+    try:
+        import vlm_config
+        vlm_config.migrate_legacy_model_overrides(settings.vlm)
+    except Exception:
+        pass
     # REQ-B6(b): 保存時に「メモリ側が古いだけか、利用者が意図的に変えたか」を
     # 判別するための基準を控える。dataclass のフィールドではないので保存対象外。
     settings._verification_baseline = _VerificationBaseline(  # type: ignore[attr-defined]

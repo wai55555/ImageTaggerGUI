@@ -180,9 +180,6 @@ class VlmSettingsDialog(QDialog):
         self._diag_worker: VlmDiagnosticsWorker | None = None
         self._diag_pending_profile_id: str | None = None
         self._pending_done: int | None = None
-        # 空の model_profile_id を表示上の既定プロファイルで埋めても、
-        # 利用者が選択を変えるまでは「明示選択」として保存しない。
-        self._profile_selection_changed = False
         # タブ選択(おすすめ/すべて表示)はconfig.iniへ永続化しない。ダイアログを
         # 開くたびに常に「おすすめ」から始める(260922_vlm_fallback_ui_candidate_c_plan.md 3節)。
         self._routes_view_mode: str = "recommended"
@@ -460,6 +457,7 @@ class VlmSettingsDialog(QDialog):
         elif primary == cid and not model_id:
             self._vlm.selected_model_id = ""
             self._vlm.selected_provider_id = ""
+            self._vlm.model_connection_id = ""
         self._refresh_route_status(cid)
         self._relayout_routes()
 
@@ -500,9 +498,6 @@ class VlmSettingsDialog(QDialog):
             mid = self._route_model(conn.connection_id)
             conn.model_id = mid
             row = self._make_route_row(conn)
-            row["has_binding"] = True
-            row["has_override"] = False
-            row["model_ids"] = [m.model_id for m in vlm_models.live_models(conn.provider_id)]
             self._route_rows[conn.connection_id] = row
             self._route_order.append(conn.connection_id)
         self._apply_route_states()
@@ -584,7 +579,6 @@ class VlmSettingsDialog(QDialog):
         vlm_models.set_live_models(provider_id, vlm_entries)
         if vlm_ids:
             vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
-        r["model_ids"] = vlm_ids
         if not vlm_ids:
             self._set_route_status(r, self._t(
                 "Vlm", "Settings_Route_FetchModels_NoMatch"))
@@ -616,15 +610,7 @@ class VlmSettingsDialog(QDialog):
         self._finish_pending_done_if_ready()
 
     def _visible_route_cids(self) -> list[str]:
-        """現在のモードで表示すべき経路のcid一覧(260922_vlm_fallback_ui_candidate_c_plan.md 1節)。
-
-        「すべて表示」は常に全行。「おすすめ」は、現在チェックが入っている行だけ。
-        bindingが無い経路でも、利用者が「モデル一覧を取得」等で明示的にIDを選び
-        override登録済み(has_override)ならチェックを押せる(_on_model_id_edited参照)ので、
-        そのチェックも「おすすめ」に反映する。has_bindingだけを条件にすると、override
-        済みでチェックした経路が「おすすめ」タブに一生出てこず、チェックしたのに反映され
-        ないように見えるバグになる。
-        """
+        """Rows shown in the current view: all rows, or checked rows in order."""
         if self._routes_view_mode == "all":
             return list(self._route_order)
         return [cid for cid in self._route_order
@@ -1321,10 +1307,10 @@ class VlmSettingsDialog(QDialog):
                 # model_profile_id. Migration happens on resolve/save, not here.
                 setattr(self._vlm, field.name,
                         getattr(self._vlm_before_dialog, field.name))
-        # A diagnostic/API-key callback may have saved the whole in-memory
-        # dataclass while regular dialog edits were still pending. Re-save the
-        # restored snapshot plus the intentionally retained immediate fields.
-        if self._immediate_settings_saved and app_settings.save_config(self._settings):
+        # A diagnostic/API-key callback or the main window's autosave may have
+        # written the in-memory dataclass while this modal dialog was open. Always
+        # put the restored snapshot back on disk so Cancel cannot leave edits behind.
+        if app_settings.save_config(self._settings):
             self._immediate_settings_saved = False
 
     def _persist_immediate_settings(self) -> bool:

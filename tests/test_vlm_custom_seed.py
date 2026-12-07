@@ -90,3 +90,38 @@ def test_seed_round_trips_through_the_normal_custom_connection_format(
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["version"] == vlm_config.VLM_CONNECTIONS_VERSION
     assert payload["connections"][0]["display_name"] == "local test"
+
+
+def test_invalid_entries_are_not_overwritten_by_seeding(monkeypatch, tmp_path):
+    path = _isolate(monkeypatch, tmp_path)
+    original = json.dumps({"version": 1, "connections": [{"display_name": "bad"}]})
+    path.write_text(original, encoding="utf-8")
+    settings = Vlm()
+    assert vlm_config.ensure_seed_custom_connection(settings) is False
+    assert path.read_text(encoding="utf-8") == original
+    assert "vlm_connections.json" in vlm_config.load_problems()
+
+
+def test_seed_marker_round_trips_and_deletion_stays_deleted(monkeypatch, tmp_path):
+    import app_settings
+    path = _isolate(monkeypatch, tmp_path)
+    config = tmp_path / "config.ini"
+    monkeypatch.setattr(app_settings, "CONFIG_PATH", config)
+    settings = app_settings.load_settings(app_settings.get_default_config())
+    assert vlm_config.ensure_seed_custom_connection(settings.vlm) is True
+    assert app_settings.save_config(settings) is True
+    reloaded = app_settings.load_settings(app_settings.load_config())
+    assert reloaded.vlm.custom_connections_seeded is True
+    assert vlm_config.save_custom_connections([]) is True
+    assert vlm_config.ensure_seed_custom_connection(reloaded.vlm) is False
+    assert vlm_config.load_custom_connections() == []
+
+
+def test_broken_config_is_flagged_and_backed_up(monkeypatch, tmp_path):
+    import app_settings
+    config = tmp_path / "config.ini"
+    config.write_text("not an ini file", encoding="utf-8")
+    monkeypatch.setattr(app_settings, "CONFIG_PATH", config)
+    app_settings.load_config()
+    assert app_settings.config_load_was_broken() is True
+    assert list(tmp_path.glob("config.ini.broken-*.bak"))

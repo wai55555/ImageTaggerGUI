@@ -544,3 +544,141 @@ def test_dialog_has_no_profile_picker_and_route_rows_own_models() -> None:
         assert "builtin-openrouter" in reloaded.vlm.route_models
     finally:
         dlg.close()
+
+
+def test_picker_accepts_single_selection_without_double_click() -> None:
+    from PySide6.QtWidgets import QApplication
+    from vlm_model_picker_dialog import VlmModelPickerDialog
+
+    _app = QApplication.instance() or QApplication([])
+    dlg = VlmModelPickerDialog(
+        "gemini", "gemini", [M.LiveModel("gemini-a"), M.LiveModel("gemini-b")],
+        "", lambda sec, key, **kw: key)
+    try:
+        item = next(dlg.tree.topLevelItem(i) for i in range(dlg.tree.topLevelItemCount())
+                    if dlg.tree.topLevelItem(i).data(0, dlg.MODEL_ROLE) == "gemini-b")
+        dlg.tree.setCurrentItem(item)
+        dlg._accept_current()
+        assert dlg.selected_model_id() == "gemini-b"
+    finally:
+        dlg.close()
+
+
+def test_picker_top_row_uses_display_name_when_listed() -> None:
+    from PySide6.QtWidgets import QApplication
+    from vlm_model_picker_dialog import VlmModelPickerDialog
+
+    _app = QApplication.instance() or QApplication([])
+    dlg = VlmModelPickerDialog(
+        "gemini", "gemini",
+        [M.LiveModel("gemini-a", "Gemini A")], "gemini-a",
+        lambda sec, key, **kw: key)
+    try:
+        assert "Gemini A" in dlg.tree.topLevelItem(0).text(0)
+    finally:
+        dlg.close()
+
+
+def test_picker_search_filters_groups_and_display_names() -> None:
+    from PySide6.QtWidgets import QApplication
+    from vlm_model_picker_dialog import VlmModelPickerDialog
+
+    _app = QApplication.instance() or QApplication([])
+    models = [
+        M.LiveModel("google/model-b", "Fancy Model B"),
+        M.LiveModel("anthropic/model-a", "Model A"),
+        M.LiveModel("gemini-x", "Gemini X"),
+    ]
+    dlg = VlmModelPickerDialog(
+        "openrouter", "openrouter", models, "gemini-x",
+        lambda sec, key, **kw: key)
+    try:
+        dlg.search.setText("fancy")
+        visible = []
+        for i in range(dlg.tree.topLevelItemCount()):
+            top = dlg.tree.topLevelItem(i)
+            if top.isHidden():
+                continue
+            for j in range(top.childCount()):
+                child = top.child(j)
+                if not child.isHidden():
+                    visible.append((top.text(0), child.text(0)))
+        assert visible == [("google", "Fancy Model B (google/model-b)")]
+    finally:
+        dlg.close()
+
+
+def test_save_promotes_first_enabled_route_when_primary_is_empty() -> None:
+    from PySide6.QtWidgets import QApplication
+    import app_settings
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    M.set_live_models("gemini", [M.LiveModel("gemini-a")])
+    M.set_live_models("openrouter", [M.LiveModel("google/model-b")])
+    s = app_settings.load_settings(app_settings.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    s.vlm.connection_order = "gemini,openrouter"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._set_route_model("builtin-gemini", "")
+        dlg._set_route_model("builtin-openrouter", "google/model-b")
+        dlg._vlm.model_connection_id = ""
+        dlg._vlm.selected_model_id = ""
+        dlg._on_save()
+        reloaded = app_settings.load_settings(app_settings.load_config())
+        assert reloaded.vlm.model_connection_id == "builtin-openrouter"
+        assert reloaded.vlm.selected_model_id == "google/model-b"
+    finally:
+        dlg.close()
+
+
+def test_cancel_restores_route_edits_on_disk_after_autosave() -> None:
+    from PySide6.QtWidgets import QApplication
+    import app_settings
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    M.set_live_models("gemini", [M.LiveModel("gemini-a"), M.LiveModel("gemini-b")])
+    s = app_settings.load_settings(app_settings.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._set_route_model("builtin-gemini", "gemini-b")
+        app_settings.save_config(s)  # simulate a modal-dialog-period autosave
+        dlg._restore_unsaved_vlm()
+        reloaded = app_settings.load_settings(app_settings.load_config())
+        assert reloaded.vlm.selected_model_id == "gemini-a"
+    finally:
+        dlg.close()
+
+
+def test_recommended_tab_is_empty_on_open_when_no_route_is_enabled() -> None:
+    from PySide6.QtWidgets import QApplication
+    import app_settings
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    s = app_settings.load_settings(app_settings.get_default_config())
+    s.vlm.connection_order = ""
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert dlg._visible_route_cids() == []
+        assert dlg._routes_empty_label.text() == "Settings_Routes_Recommended_Empty"
+        assert dlg._routes_empty_label.isHidden() is False
+    finally:
+        dlg.close()
+
+
+def test_legacy_profile_model_override_migrates_to_route_model() -> None:
+    s = _settings()
+    s.model_profile_id = "grok-4-6"
+    s.model_id_overrides = "grok-4-6:xai=grok-4.6"
+    assert vlm_config.migrate_legacy_model_overrides(s) is True
+    assert vlm_config.route_model_map(s) == {"builtin-xai": "grok-4.6"}
+    assert s.model_connection_id == "builtin-xai"
+    assert s.selected_model_id == "grok-4.6"
+    assert s.model_profile_id == ""
+    assert s.model_id_overrides == ""

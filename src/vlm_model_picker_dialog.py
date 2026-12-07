@@ -48,7 +48,7 @@ class VlmModelPickerDialog(QDialog):
             get_string("Vlm", "ModelPicker_Select"))
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(
             get_string("Vlm", "ModelPicker_Cancel"))
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._accept_current)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self._build()
@@ -57,6 +57,15 @@ class VlmModelPickerDialog(QDialog):
     def selected_model_id(self) -> str:
         return self._chosen
 
+    def _accept_current(self) -> None:
+        """Adopt the current row when OK/Enter is used (single click/keyboard)."""
+        item = self.tree.currentItem()
+        if item is not None:
+            model_id = str(item.data(0, self.MODEL_ROLE) or "").strip()
+            if model_id:
+                self._chosen = model_id
+        self.accept()
+
     @staticmethod
     def _label(model: LiveModel) -> str:
         name = model.display_name or model.model_id
@@ -64,10 +73,11 @@ class VlmModelPickerDialog(QDialog):
 
     def _build(self) -> None:
         self.tree.clear()
-        ids = {m.model_id for m in self._models}
+        selected_model = next(
+            (m for m in self._models if m.model_id == self._selected), None)
         if self._selected:
-            label = self._label(LiveModel(self._selected, ""))
-            if self._selected not in ids:
+            label = self._label(selected_model or LiveModel(self._selected, ""))
+            if selected_model is None:
                 label += " — " + self._get_string("Vlm", "ModelPicker_Unlisted")
                 self.unlisted_label.setText(self._get_string(
                     "Vlm", "ModelPicker_Unlisted_Tip"))
@@ -75,7 +85,7 @@ class VlmModelPickerDialog(QDialog):
             item = QTreeWidgetItem([label])
             item.setData(0, self.MODEL_ROLE, self._selected)
             item.setToolTip(0, self._selected)
-            if self._selected not in ids:
+            if selected_model is None:
                 item.setForeground(0, QBrush(QColor("gray")))
             self.tree.addTopLevelItem(item)
             self._selected_item = item

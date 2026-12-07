@@ -159,8 +159,12 @@ def load_custom_connections() -> list[dict]:
     if not isinstance(conns, list):
         _set_problem(name, "connections is not a list")
         return []
+    valid = [c for c in conns if isinstance(c, dict) and c.get("connection_id")]
+    if conns and not valid:
+        _set_problem(name, "connections has no usable entries")
+        return []
     _clear_problem(name)
-    return [c for c in conns if isinstance(c, dict) and c.get("connection_id")]
+    return valid
 
 
 def save_custom_connections(connections: list[dict]) -> bool:
@@ -412,6 +416,60 @@ def set_route_model(vlm_settings, connection_id: str, model_id: str) -> None:
     vlm_settings.route_models = json.dumps(rows, ensure_ascii=False, sort_keys=True)
 
 
+def migrate_legacy_model_overrides(vlm_settings) -> bool:
+    """Move old `<profile>:<provider>` override entries into route model choices.
+
+    The old profile-keyed override namespace is no longer consulted. Entries whose
+    profile id is the saved legacy profile are moved to route_models; entries that
+    cannot be mapped remain untouched but have no runtime effect.
+    """
+    old_profile = str(getattr(vlm_settings, "model_profile_id", "") or "").strip()
+    if not old_profile:
+        return False
+    overrides = (vlm_settings.model_id_override_map()
+                 if hasattr(vlm_settings, "model_id_override_map") else {})
+    migrated: list[str] = []
+    seen_legacy = False
+    for key, model_id in list(overrides.items()):
+        pid, separator, provider = key.rpartition(":")
+        if not separator or pid != old_profile:
+            continue
+        seen_legacy = True
+        connection_id = _builtin_connection_id(provider)
+        if connection_id and model_id.strip():
+            set_route_model(vlm_settings, connection_id, model_id)
+            migrated.append(key)
+        else:
+            # No runtime route can consume this old profile-keyed entry.
+            overrides.pop(key, None)
+    if not seen_legacy:
+        return False
+    for key in migrated:
+        overrides.pop(key, None)
+    vlm_settings.model_id_overrides = ",".join(
+        f"{k}={v}" for k, v in sorted(overrides.items()))
+    if not str(getattr(vlm_settings, "model_connection_id", "") or "").strip():
+        rows = route_model_map(vlm_settings)
+        for provider in _connection_order(vlm_settings):
+            cid = _builtin_connection_id(provider)
+            if cid and cid in rows:
+                vlm_settings.model_connection_id = cid
+                vlm_settings.selected_provider_id = provider
+                vlm_settings.selected_model_id = rows[cid]
+                break
+        if not str(getattr(vlm_settings, "model_connection_id", "") or "").strip():
+            for cid, model_id in rows.items():
+                provider = _builtin_connection_provider(cid)
+                if provider:
+                    vlm_settings.model_connection_id = cid
+                    vlm_settings.selected_provider_id = provider
+                    vlm_settings.selected_model_id = model_id
+                    break
+    # The legacy profile has been converted; do not run its binding migration later.
+    vlm_settings.model_profile_id = ""
+    return True
+
+
 def has_saved_model_selection(vlm_settings) -> bool:
     """Whether any explicit/legacy selection was saved (not just a default)."""
     return bool(
@@ -534,38 +592,28 @@ def available_profiles(vlm_settings) -> list[VlmModelProfile]:
 def build_connection_map(vlm_settings, model_profile=None) -> dict[str, VlmConnection]:
     """内蔵接続 + vlm_connections.json のカスタム接続を connection_id 辞書で返す。
 
-    `model_profile` を渡すと、内蔵接続の `model_id` をそのプロファイルの binding から埋める
-    （`[Vlm] model_id_overrides` の `<profile>:<provider>=<id>` が最優先）。その provider に
-    binding が無ければ「このモデルを提供しない経路」として無効化する。None のときは
-    テンプレートの既定 model_id をそのまま使う（旧挙動）。APIキーは vlm_secrets が別途
-    secret_ref から解決するのでここでは埋めない。
+    `model_profile` is the internal route descriptor built from the selected
+    connection/model and each row's model choice. A provider without a binding is
+    disabled; None keeps the template values for callers that only need connection
+    metadata. API keys are resolved separately by vlm_secrets.
     """
     cf_account = (str(getattr(vlm_settings, "cloudflare_account_id", "") or "").strip()
                   or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip())
     anthropic_workspace = (
         str(getattr(vlm_settings, "anthropic_workspace_id", "") or "").strip()
         or os.environ.get("ANTHROPIC_WORKSPACE_ID", "").strip())
-    overrides = vlm_settings.model_id_override_map() if hasattr(vlm_settings, "model_id_override_map") else {}
-    profile_id = getattr(model_profile, "profile_id", "") or getattr(vlm_settings, "model_profile_id", "")
     result: dict[str, VlmConnection] = {}
     for conn in default_builtin_connections():
         binding = model_profile.binding_for(conn.provider_id) if model_profile is not None else None
-        override = overrides.get(f"{profile_id}:{conn.provider_id}")
-        # 内蔵VLM経路では、保存済みの古い／手入力の非VLM IDを実行に使わない。
-        # 既知の不適合IDや選択プロファイルと別モデルのIDは、bindingの安全な既定値へ
-        # 戻す。設定文字列自体はここでは書き換えず、設定画面で利用者が置き換えられる
-        # ようにする。
-        if override and is_vlm_model_id(model_profile, conn.provider_id, override):
-            conn.model_id = override
-        elif binding is not None and is_vlm_model_id(model_profile, conn.provider_id,
-                                                     binding.model_id):
+        if binding is not None and is_vlm_model_id(model_profile, conn.provider_id,
+                                                   binding.model_id):
             conn.model_id = binding.model_id or conn.model_id
         elif binding is not None:
             # User-defined profiles can contain stale or text-only IDs. Do not let a
             # profile binding bypass the same VLM-only guard used for manual overrides.
             conn.enabled = False
         elif model_profile is not None:
-            # 選択プロファイルはこの provider を経路に持たない。
+            # This provider is not one of the selected route's bindings.
             conn.enabled = False
         if not conn.model_id:
             conn.enabled = False
@@ -655,10 +703,10 @@ def _binding_token(profile_id: str, provider_id: str) -> str:
 
 def set_model_id_override(vlm_settings, provider_id: str, model_id: str,
                           *, profile_id: str | None = None) -> None:
-    """内蔵経路のモデル ID を上書きする。空文字なら上書きを解除。
+    """Legacy profile-keyed override storage.
 
-    上書きを消したときは、その経路の「ライブ一覧で画像対応を確認した」記録も
-    落とす。呼び出し側で `save_config(settings)` を実行して永続化すること。
+    Runtime model choices use route_models; this helper remains for migrating old
+    settings and for the capability bookkeeping retained by existing tests.
     """
     key = f"{profile_id or vlm_settings.model_profile_id}:{provider_id}"
     m = vlm_settings.model_id_override_map()
@@ -710,10 +758,8 @@ def mark_override_vlm_capable(vlm_settings, provider_id: str, model_id: str, *,
 def restore_discovered_vlm_ids(vlm_settings) -> int:
     """保存済みの「能力確認済み override」を vlm_models のプロセス内登録へ戻す。
 
-    起動時に1度呼ぶ。これを通すことで、`is_vlm_model_id()` が再起動後も同じ判定に
-    なり、`build_connection_map()` と `_override_only_bindings()` の両方が同じ
-    override を受け入れる（片方だけ直すと、経路が有効なのに binding が無い、の
-    ような食い違いになる）。戻した件数を返す。
+    起動時に1度呼ぶ。旧設定に残る能力確認済み ID を、再起動後も同じ能力判定で
+    扱えるようにする。戻した件数を返す。
     """
     restored = 0
     per_provider: dict[str, list[str]] = {}
@@ -730,62 +776,9 @@ def restore_discovered_vlm_ids(vlm_settings) -> int:
     return restored
 
 
-def _override_only_bindings(vlm_settings, model_profile) -> dict:
-    """binding が無い provider に対する、検証済み手動 override の実行時 binding。
-
-    設定画面では、プロファイルに binding が無い経路でも「モデル一覧を取得」で
-    実在する VLM の ID を選んで保存すれば、実行対象チェックを押せる
-    （vlm_settings_dialog._rebuild_routes の has_override）。ところが実行側は
-    プロファイルの binding しか見ないため、チェックして保存できるのに一度も
-    試行されず、候補の除外理由にも出てこない——という無言の不一致になっていた
-    （260922 PR#27 レビュー指摘）。ここで override を binding へ昇格させて、
-    UI で押せる状態と実行できる状態を一致させる。
-
-    REQ-24: 同一性判定の撤去に合わせ、合成した override binding は
-    `vlm_capable=True` とする（利用者がライブの実在 VLM 一覧から能動的に選んだ
-    ID なので、画像入力＋テキスト出力は確認済みとして扱う）。合成そのものは
-    設定画面で押せる状態と実行できる状態を一致させるための部品なので残す。
-    """
-    if model_profile is None:
-        return {}
-    overrides = (vlm_settings.model_id_override_map()
-                 if hasattr(vlm_settings, "model_id_override_map") else {})
-    if not overrides:
-        return {}
-    out: dict[str, ModelBinding] = {}
-    for provider_id in KNOWN_BUILTIN_PROVIDERS:
-        if model_profile.binding_for(provider_id) is not None:
-            continue
-        model_id = str(overrides.get(
-            _binding_token(model_profile.profile_id, provider_id), "") or "").strip()
-        if not model_id or not is_vlm_model_id(model_profile, provider_id, model_id):
-            continue
-        out[provider_id] = ModelBinding(provider_id=provider_id, model_id=model_id,
-                                        vlm_capable=True)
-    return out
-
-
-def profile_with_override_bindings(vlm_settings, model_profile):
-    """検証済み override を binding として合成したプロファイルを返す。
-
-    経路の順序決定（ordered_builtin_provider_ids）と実行時の候補選定
-    （VlmCaptionWorker._build_runtime）の両方がこれを通す。設定画面の
-    「binding が無い経路」表示自体は selected_route_profile の素のプロファイルを
-    使い続ける（灰色表示と「同一モデル保証は無い」ツールチップを残すため）。
-    """
-    if model_profile is None:
-        return model_profile
-    extra = _override_only_bindings(vlm_settings, model_profile)
-    if not extra:
-        return model_profile
-    return dataclasses.replace(model_profile,
-                               bindings={**model_profile.bindings, **extra})
-
-
 KNOWN_BUILTIN_PROVIDERS = (
     "gemini", "nvidia", "openrouter", "cloudflare", "groq",
     "huggingface", "vercel", "openai", "anthropic", "xai",
-    # "ovhcloud",  # 日本居住者環境で実機検証できるまで無効
 )
 
 

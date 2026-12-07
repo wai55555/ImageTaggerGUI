@@ -146,8 +146,12 @@ def main():
         import app_settings
         import vlm_config
         startup_settings = app_settings.load_settings(app_settings.load_config())
+        config_was_broken = app_settings.config_load_was_broken()
         if vlm_config.ensure_seed_custom_connection(startup_settings.vlm):
-            app_settings.save_config(startup_settings)
+            # If config.ini was unreadable, keep the seed marker in memory only;
+            # do not overwrite the saved backup/defaults with a startup save.
+            if not config_was_broken:
+                app_settings.save_config(startup_settings)
     except Exception:
         pass
 

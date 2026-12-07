@@ -283,7 +283,10 @@ class MainWindow(QMainWindow):
         if not self.settings.language_code:
             os_lang = get_os_language()
             self.settings.language_code = os_lang
-            save_config(self.settings)
+            # Do not replace a broken config.ini with defaults during startup;
+            # the normal save path will persist this value after repair.
+            if not app_settings.config_load_was_broken():
+                save_config(self.settings)
 
         # 保存済みの「ライブ一覧で確認したVLMモデルID」をプロセス内カタログへ戻す。
         # is_vlm_model_id() の判定が再起動を跨いで一致し、明示的に選んだ経路が
