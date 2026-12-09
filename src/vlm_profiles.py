@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import json
+import uuid
 from dataclasses import dataclass, replace
 from enum import Enum
 
@@ -33,6 +35,52 @@ class CharacterNameMode(str, Enum):
 class MarkdownMode(str, Enum):
     DISABLED = "disabled"
     ALLOWED = "allowed"
+
+
+def parse_custom_prompts(raw: object) -> list[dict]:
+    """Parse the JSON list of user-defined prompts (unknown fields ignored).
+
+    Each entry is ``{"id", "name", "system_prompt", "user_prompt"}``. Invalid
+    entries are dropped individually so one hand-edited row cannot break the
+    whole list.
+    """
+    if isinstance(raw, str):
+        if not raw.strip():
+            return []
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return []
+    elif isinstance(raw, (list, tuple)):
+        data = list(raw)
+    else:
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id", "")).strip()
+        name = str(item.get("name", "")).strip()
+        if not pid or not name or pid in seen:
+            continue
+        seen.add(pid)
+        out.append({
+            "id": pid,
+            "name": name,
+            "system_prompt": str(item.get("system_prompt", "") or ""),
+            "user_prompt": str(item.get("user_prompt", "") or ""),
+        })
+    return out
+
+
+def custom_prompts_to_json(prompts: list[dict]) -> str:
+    """Serialize custom prompts for config.ini (no literal newlines)."""
+    return json.dumps(list(prompts), ensure_ascii=False, separators=(",", ":"))
+
+
+def new_custom_prompt_id() -> str:
+    return f"prompt-{uuid.uuid4().hex[:10]}"
 
 
 class PromptMode(str, Enum):

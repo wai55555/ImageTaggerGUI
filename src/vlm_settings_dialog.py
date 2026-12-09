@@ -288,7 +288,7 @@ class VlmSettingsDialog(QDialog):
 
         det = QGroupBox(self._t("Vlm", "Settings_Detail"))
         dfrm = QFormLayout(det)
-        self.prompt_mode_combo = _combo(self._opts("Opt_PromptMode", _PROMPT_MODE_KEYS))
+        self.prompt_mode_combo = QComboBox()
         self.prompt_mode_combo.setToolTip(self._t("Vlm", "Settings_PromptMode_Tooltip"))
         self.detail_combo = _combo(self._opts("Opt_Detail", _DETAIL_KEYS))
         self.sentence_combo = _combo(self._opts("Opt_Sentence", _SENTENCE_KEYS))
@@ -304,6 +304,15 @@ class VlmSettingsDialog(QDialog):
         self.max_tokens.setRange(vlm_profiles.MIN_MAX_OUTPUT_TOKENS,
                                  vlm_profiles.MAX_MAX_OUTPUT_TOKENS)
         dfrm.addRow(self._t("Vlm", "Settings_PromptMode"), self.prompt_mode_combo)
+        self.custom_prompt_btn = QPushButton(self._t("Vlm", "Settings_CustomPrompts"))
+        self.custom_prompt_btn.setToolTip(self._t("Vlm", "Settings_CustomPrompts"))
+        self.custom_prompt_btn.clicked.connect(self._open_prompt_preview)
+        dfrm.addRow("", self.custom_prompt_btn)
+        self.detail_mode_hint = QLabel(self._t("Vlm", "Settings_Detail_Mode_Hint"))
+        self.detail_mode_hint.setWordWrap(True)
+        self.detail_mode_hint.setStyleSheet("color: gray;")
+        self.detail_mode_hint.setVisible(False)
+        dfrm.addRow("", self.detail_mode_hint)
         dfrm.addRow(self._t("Vlm", "Settings_Language"), self.language_combo)
         dfrm.addRow(self._t("Vlm", "Settings_DetailLevel"), self.detail_combo)
         dfrm.addRow(self._t("Vlm", "Settings_SentenceMode"), self.sentence_combo)
@@ -751,7 +760,7 @@ class VlmSettingsDialog(QDialog):
         self.custom_select.setEnabled(self.mode_custom.isChecked())
 
         self.fallback_check.setChecked(bool(getattr(self._vlm, "provider_fallback", False)))
-        _select(self.prompt_mode_combo, getattr(self._vlm, "prompt_mode", "standard"))
+        self._reload_prompt_modes()
         _select(self.detail_combo, self._vlm.detail_level)
         _select(self.sentence_combo, self._vlm.sentence_mode)
         _select(self.charname_combo, self._vlm.character_name_mode)
@@ -766,8 +775,126 @@ class VlmSettingsDialog(QDialog):
         self._on_prompt_mode_changed()
         # 経路行の有効状態は _rebuild_routes -> _apply_route_states で反映済み。
 
+    def _custom_prompt_list(self) -> list[dict]:
+        return vlm_profiles.parse_custom_prompts(
+            getattr(self._vlm, "custom_prompts", ""))
+
+    def _selected_custom_prompt(self) -> dict | None:
+        value = self.prompt_mode_combo.currentData()
+        if not isinstance(value, str) or not value.startswith("custom:"):
+            return None
+        preset_id = value.split(":", 1)[1]
+        return next((p for p in self._custom_prompt_list()
+                     if p["id"] == preset_id), None)
+
+    def _reload_prompt_modes(self, select_value: str | None = None) -> None:
+        """Rebuild the mode combo: built-ins, the generic custom entry, and presets."""
+        current = (select_value if select_value is not None
+                   else self.prompt_mode_combo.currentData())
+        self.prompt_mode_combo.blockSignals(True)
+        self.prompt_mode_combo.clear()
+        for value, label in self._opts("Opt_PromptMode", _PROMPT_MODE_KEYS):
+            self.prompt_mode_combo.addItem(label, value)
+        self.prompt_mode_combo.addItem(
+            self._t("Vlm", "Opt_PromptMode_custom"), "custom")
+        for preset in self._custom_prompt_list():
+            self.prompt_mode_combo.addItem(
+                f"{self._t('Vlm', 'Opt_PromptMode_custom')}: {preset['name']}",
+                f"custom:{preset['id']}")
+        wanted = current or ""
+        if getattr(self._vlm, "prompt_mode", "standard") == "custom" and not wanted:
+            selected_id = str(getattr(self._vlm, "custom_prompt_id", "") or "")
+            wanted = f"custom:{selected_id}" if selected_id else "custom"
+        if not wanted:
+            wanted = "standard"
+        index = self.prompt_mode_combo.findData(wanted)
+        if index < 0 and wanted.startswith("custom:"):
+            index = self.prompt_mode_combo.findData("custom")
+        self.prompt_mode_combo.setCurrentIndex(max(index, 0))
+        self.prompt_mode_combo.blockSignals(False)
+
+    def _save_custom_prompt_preset(self, preset_id: str | None, name: str,
+                                   system_prompt: str, user_prompt: str
+                                   ) -> str | None:
+        """Create or update a named custom prompt and persist it immediately."""
+        prompts = self._custom_prompt_list()
+        name = name.strip() or self._t("Vlm", "CustomPrompt_DefaultName")
+        pid = (preset_id or "").strip()
+        entry = next((p for p in prompts if p["id"] == pid), None)
+        if entry is None:
+            pid = vlm_profiles.new_custom_prompt_id()
+            entry = {"id": pid, "name": name}
+            prompts.append(entry)
+        entry.update({"name": name, "system_prompt": system_prompt,
+                      "user_prompt": user_prompt})
+        previous = (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
+                    self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+                    self._vlm.custom_user_prompt)
+        self._vlm.custom_prompts = vlm_profiles.custom_prompts_to_json(prompts)
+        self._vlm.custom_prompt_id = pid
+        self._vlm.prompt_mode = "custom"
+        self._vlm.custom_system_prompt = system_prompt
+        self._vlm.custom_user_prompt = user_prompt
+        if not self._persist_immediate_settings():
+            (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
+             self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+             self._vlm.custom_user_prompt) = previous
+            QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
+                                 self._t("Vlm", "Settings_Save_Failed"))
+            return None
+        self._vlm_before_dialog.custom_prompts = self._vlm.custom_prompts
+        self._vlm_before_dialog.custom_prompt_id = pid
+        self._vlm_before_dialog.prompt_mode = "custom"
+        self._vlm_before_dialog.custom_system_prompt = system_prompt
+        self._vlm_before_dialog.custom_user_prompt = user_prompt
+        self._reload_prompt_modes(f"custom:{pid}")
+        self._on_prompt_mode_changed()
+        return pid
+
+    def _delete_custom_prompt(self, preset_id: str) -> bool:
+        """Delete a named custom prompt and persist immediately."""
+        prompts = [p for p in self._custom_prompt_list() if p["id"] != preset_id]
+        previous = (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
+                    self._vlm.custom_system_prompt, self._vlm.custom_user_prompt)
+        self._vlm.custom_prompts = vlm_profiles.custom_prompts_to_json(prompts)
+        selected = ""
+        if prompts:
+            selected = (prompts[0]["id"] if self._vlm.custom_prompt_id == preset_id
+                        else self._vlm.custom_prompt_id)
+            entry = next((p for p in prompts if p["id"] == selected), prompts[0])
+            self._vlm.custom_prompt_id = entry["id"]
+            self._vlm.custom_system_prompt = entry["system_prompt"]
+            self._vlm.custom_user_prompt = entry["user_prompt"]
+        else:
+            self._vlm.custom_prompt_id = ""
+            self._vlm.custom_system_prompt = ""
+            self._vlm.custom_user_prompt = ""
+        if not self._persist_immediate_settings():
+            (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
+             self._vlm.custom_system_prompt, self._vlm.custom_user_prompt) = previous
+            QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
+                                 self._t("Vlm", "Settings_Save_Failed"))
+            return False
+        self._vlm_before_dialog.custom_prompts = self._vlm.custom_prompts
+        self._vlm_before_dialog.custom_prompt_id = self._vlm.custom_prompt_id
+        self._vlm_before_dialog.custom_system_prompt = self._vlm.custom_system_prompt
+        self._vlm_before_dialog.custom_user_prompt = self._vlm.custom_user_prompt
+        self._reload_prompt_modes(f"custom:{selected}" if selected else "custom")
+        self._on_prompt_mode_changed()
+        return True
+
     def _current_generation_profile(self) -> vlm_profiles.GenerationProfile:
         """Build a preview profile from current widgets, including unsaved values."""
+        value = self.prompt_mode_combo.currentData() or "standard"
+        preset = self._selected_custom_prompt()
+        if preset is not None:
+            prompt_mode = "custom"
+            custom_system = preset["system_prompt"]
+            custom_user = preset["user_prompt"]
+        else:
+            prompt_mode = "custom" if value == "custom" else value
+            custom_system = getattr(self._vlm, "custom_system_prompt", "")
+            custom_user = getattr(self._vlm, "custom_user_prompt", "")
         return vlm_profiles.GenerationProfile.from_mapping({
             "profile_id": self._vlm.generation_profile_id,
             "language": self.language_combo.currentData() or "en",
@@ -775,10 +902,10 @@ class VlmSettingsDialog(QDialog):
             "sentence_mode": self.sentence_combo.currentData(),
             "character_name_mode": self.charname_combo.currentData(),
             "markdown": self.markdown_combo.currentData(),
-            "prompt_mode": self.prompt_mode_combo.currentData(),
+            "prompt_mode": prompt_mode,
             "max_output_tokens": self.max_tokens.value(),
-            "custom_system_prompt": getattr(self._vlm, "custom_system_prompt", ""),
-            "custom_user_prompt": getattr(self._vlm, "custom_user_prompt", ""),
+            "custom_system_prompt": custom_system,
+            "custom_user_prompt": custom_user,
             "temperature": getattr(self._vlm, "temperature", None),
             "top_p": getattr(self._vlm, "top_p", None),
             "image_max_long_edge": getattr(self._vlm, "image_max_long_edge", 1536),
@@ -813,44 +940,29 @@ class VlmSettingsDialog(QDialog):
             ))
         return routes
 
-    def _save_custom_prompts(self, system_prompt: str, user_prompt: str) -> bool:
-        """Save edited prompts as the custom prompt mode (immediate save).
-
-        The preview dialog is modeless with respect to the settings dialog, so a
-        successful edit is persisted immediately and also moved into the
-        cancellation snapshot: closing the settings dialog with Cancel must not
-        silently discard a prompt the user just saved.
-        """
-        previous = (self._vlm.prompt_mode, self._vlm.custom_system_prompt,
-                    self._vlm.custom_user_prompt)
-        self._vlm.prompt_mode = "custom"
-        self._vlm.custom_system_prompt = system_prompt
-        self._vlm.custom_user_prompt = user_prompt
-        if not self._persist_immediate_settings():
-            (self._vlm.prompt_mode, self._vlm.custom_system_prompt,
-             self._vlm.custom_user_prompt) = previous
-            QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
-                                 self._t("Vlm", "Settings_Save_Failed"))
-            return False
-        self._vlm_before_dialog.prompt_mode = "custom"
-        self._vlm_before_dialog.custom_system_prompt = system_prompt
-        self._vlm_before_dialog.custom_user_prompt = user_prompt
-        _select(self.prompt_mode_combo, "custom")
-        self._on_prompt_mode_changed()
-        return True
-
     def _open_prompt_preview(self) -> None:
         preview = build_prompt_preview(
             self._current_generation_profile(), routes=self._prompt_preview_routes())
-        VlmPromptPreviewDialog(preview, self._t, self,
-                               on_save=self._save_custom_prompts).exec()
+        value = self.prompt_mode_combo.currentData()
+        selected_id = ""
+        if isinstance(value, str) and value.startswith("custom:"):
+            selected_id = value.split(":", 1)[1]
+        VlmPromptPreviewDialog(
+            preview, self._t, self,
+            on_save=self._save_custom_prompt_preset,
+            on_delete=self._delete_custom_prompt,
+            custom_prompts=self._custom_prompt_list(),
+            selected_prompt_id=selected_id).exec()
 
     def _on_prompt_mode_changed(self) -> None:
         """Only standard mode consumes the fine-grained prompt clauses."""
-        standard = self.prompt_mode_combo.currentData() == "standard"
+        value = self.prompt_mode_combo.currentData()
+        standard = value == "standard"
         for widget in (self.detail_combo, self.sentence_combo,
                        self.charname_combo, self.markdown_combo):
             widget.setEnabled(standard)
+        if hasattr(self, "detail_mode_hint"):
+            self.detail_mode_hint.setVisible(not standard)
 
     def _refresh_route_status(self, cid: str) -> None:
         r = self._route_rows[cid]
@@ -1189,6 +1301,24 @@ class VlmSettingsDialog(QDialog):
         box.setDetailedText("\n".join(lines))
         box.exec()
 
+    def _prompt_mode_for_save(self) -> str:
+        value = self.prompt_mode_combo.currentData() or "standard"
+        return "custom" if value == "custom" or value.startswith("custom:") else value
+
+    def _custom_prompt_id_for_save(self) -> str:
+        preset = self._selected_custom_prompt()
+        return preset["id"] if preset is not None else ""
+
+    def _custom_system_for_save(self) -> str:
+        preset = self._selected_custom_prompt()
+        return (preset["system_prompt"] if preset is not None
+                else getattr(self._vlm, "custom_system_prompt", ""))
+
+    def _custom_user_for_save(self) -> str:
+        preset = self._selected_custom_prompt()
+        return (preset["user_prompt"] if preset is not None
+                else getattr(self._vlm, "custom_user_prompt", ""))
+
     def _on_save(self) -> None:
         v = self._vlm
         custom_mode = self.mode_custom.isChecked()
@@ -1234,7 +1364,11 @@ class VlmSettingsDialog(QDialog):
             "selected_connection_id": (
                 (selected_custom_id or "") if custom_mode else v.selected_connection_id),
             "provider_fallback": self.fallback_check.isChecked(),
-            "prompt_mode": self.prompt_mode_combo.currentData() or "standard",
+            "prompt_mode": self._prompt_mode_for_save(),
+            "custom_prompt_id": self._custom_prompt_id_for_save(),
+            "custom_prompts": v.custom_prompts,
+            "custom_system_prompt": self._custom_system_for_save(),
+            "custom_user_prompt": self._custom_user_for_save(),
             "detail_level": self.detail_combo.currentData(),
             "sentence_mode": self.sentence_combo.currentData(),
             "character_name_mode": self.charname_combo.currentData(),

@@ -578,10 +578,14 @@ def test_custom_prompt_mode_editor_saves_and_survives_cancel(tmp_path, monkeypat
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
         assert dlg.prompt_mode_combo.findData("custom") >= 0
-        assert dlg._save_custom_prompts("SYS", "USR") is True
+        pid = dlg._save_custom_prompt_preset(None, "My prompt", "SYS", "USR")
+        assert pid
         assert s.vlm.prompt_mode == "custom"
+        assert s.vlm.custom_prompt_id == pid
         assert s.vlm.custom_system_prompt == "SYS"
         assert s.vlm.custom_user_prompt == "USR"
+        prompts = __import__("vlm_profiles").parse_custom_prompts(s.vlm.custom_prompts)
+        assert len(prompts) == 1 and prompts[0]["id"] == pid
         profile = build_generation_profile(s.vlm)
         assert build_system_prompt(profile) == "SYS"
         assert build_user_prompt(profile) == "USR"
@@ -592,5 +596,60 @@ def test_custom_prompt_mode_editor_saves_and_survives_cancel(tmp_path, monkeypat
         dlg._restore_unsaved_vlm()
         assert s.vlm.prompt_mode == "custom"
         assert s.vlm.custom_user_prompt == "USR"
+    finally:
+        dlg.close()
+
+
+def test_multiple_custom_prompts_can_be_added_selected_and_deleted(tmp_path, monkeypatch):
+    import app_settings as A
+    import vlm_profiles
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    config_path = tmp_path / "config.ini"
+    monkeypatch.setattr(A, "CONFIG_PATH", config_path)
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        first = dlg._save_custom_prompt_preset(None, "First", "SYS1", "USER1")
+        second = dlg._save_custom_prompt_preset(None, "Second", "SYS2", "USER2")
+        assert first and second and first != second
+        prompts = vlm_profiles.parse_custom_prompts(s.vlm.custom_prompts)
+        assert [p["name"] for p in prompts] == ["First", "Second"]
+        # Both presets are selectable in the mode combo.
+        assert dlg.prompt_mode_combo.findData(f"custom:{first}") >= 0
+        assert dlg.prompt_mode_combo.findData(f"custom:{second}") >= 0
+        # Selecting the second preset uses its prompts.
+        dlg.prompt_mode_combo.setCurrentIndex(
+            dlg.prompt_mode_combo.findData(f"custom:{second}"))
+        profile = dlg._current_generation_profile()
+        assert profile.custom_system_prompt == "SYS2"
+        assert profile.custom_user_prompt == "USER2"
+        # Deleting one keeps the other.
+        assert dlg._delete_custom_prompt(second) is True
+        prompts = vlm_profiles.parse_custom_prompts(s.vlm.custom_prompts)
+        assert [p["name"] for p in prompts] == ["First"]
+        reloaded = A.load_settings(A.load_config())
+        assert [p["name"] for p in vlm_profiles.parse_custom_prompts(
+            reloaded.vlm.custom_prompts)] == ["First"]
+    finally:
+        dlg.close()
+
+
+def test_custom_mode_disables_detail_settings_with_a_hint():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        custom_index = dlg.prompt_mode_combo.findData("custom")
+        assert custom_index >= 0
+        dlg.prompt_mode_combo.setCurrentIndex(custom_index)
+        assert not dlg.detail_combo.isEnabled()
+        assert not dlg.detail_mode_hint.isHidden()
+        standard_index = dlg.prompt_mode_combo.findData("standard")
+        dlg.prompt_mode_combo.setCurrentIndex(standard_index)
+        assert dlg.detail_combo.isEnabled()
+        assert dlg.detail_mode_hint.isHidden()
     finally:
         dlg.close()

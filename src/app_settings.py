@@ -304,6 +304,9 @@ class Vlm:
     # temperature / top_p は None（未設定）を空文字で往復させる。
     custom_system_prompt: str = ""
     custom_user_prompt: str = ""
+    # Named user-defined prompts. JSON list; `custom_prompt_id` selects one.
+    custom_prompts: str = ""
+    custom_prompt_id: str = ""
     temperature: float | None = None
     top_p: float | None = None
     image_format: str = "auto"
@@ -395,6 +398,7 @@ def get_default_config() -> configparser.ConfigParser:
             'provider_fallback': 'False',
             # REQ-D5: 未設定の temperature / top_p は空文字（None と等価）
             'custom_system_prompt': '', 'custom_user_prompt': '',
+            'custom_prompts': '', 'custom_prompt_id': '',
             'temperature': '', 'top_p': '',
             'image_format': 'auto', 'image_jpeg_quality': '90',
         },
@@ -731,6 +735,8 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
         # REQ-D5: 生成プロファイルの詳細設定（手書き値が消費側へ流れるようにする）。
         custom_system_prompt=g('custom_system_prompt', d.custom_system_prompt),
         custom_user_prompt=g('custom_user_prompt', d.custom_user_prompt),
+        custom_prompts=g('custom_prompts', d.custom_prompts),
+        custom_prompt_id=g('custom_prompt_id', d.custom_prompt_id).strip(),
         temperature=_get_optional_float(config, 'Vlm', 'temperature', d.temperature),
         top_p=_get_optional_float(config, 'Vlm', 'top_p', d.top_p),
         image_format=g('image_format', d.image_format),
