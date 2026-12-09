@@ -481,9 +481,21 @@ class VlmSettingsDialog(QDialog):
         self._route_order.clear()
         conns = [c for c in vlm_config.build_connection_map(self._vlm, None).values()
                  if c.kind is ConnectionKind.BUILTIN]
-        order = self._vlm.order_list() or [c.provider_id for c in conns]
-        conns.sort(key=lambda c: order.index(c.provider_id)
-                   if c.provider_id in order else 99)
+        # The saved display order covers disabled rows too. For older settings
+        # (no display order yet), keep the enabled providers first and then use
+        # the category default order.
+        display = [p.strip() for p in
+                   str(getattr(self._vlm, "route_display_order", "") or "").split(",")
+                   if p.strip()]
+        if not display:
+            display = list(self._vlm.order_list())
+            display += [p for p in vlm_connections.builtin_display_order()
+                        if p not in display]
+        display += [p for p in vlm_connections.builtin_display_order()
+                    if p not in display]
+        display += [c.provider_id for c in conns if c.provider_id not in display]
+        conns.sort(key=lambda c: display.index(c.provider_id)
+                   if c.provider_id in display else 10 ** 6)
         for conn in conns:
             mid = self._route_model(conn.connection_id)
             conn.model_id = mid
@@ -1203,6 +1215,9 @@ class VlmSettingsDialog(QDialog):
             "max_output_tokens": int(self.max_tokens.value()),
         }
         pending["connection_order"] = ",".join(enabled_providers)
+        # ▲▼ の並びは無効行も含めて保存する（connection_order は有効集合専用）。
+        pending["route_display_order"] = ",".join(
+            self._route_rows[cid]["conn"].provider_id for cid in self._route_order)
         # API キーは「APIキー登録」ボタン経由で即時保存されるので、ここでは扱わない。
 
         before = {name: getattr(v, name) for name in pending}

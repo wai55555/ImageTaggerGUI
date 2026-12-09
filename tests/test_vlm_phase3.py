@@ -500,3 +500,67 @@ def test_custom_connection_list_is_bounded_and_scrolls_with_many_items():
     finally:
         dlg.close()
     print("  custom connection list stays bounded and scrolls: OK")
+
+
+def _dialog_provider_order(dlg) -> list[str]:
+    return [dlg._route_rows[cid]["conn"].provider_id for cid in dlg._route_order]
+
+
+def test_route_display_order_uses_category_order_for_new_settings():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert _dialog_provider_order(dlg) == [
+            "gemini", "openai", "anthropic", "xai",
+            "openrouter", "vercel",
+            "cloudflare", "groq", "nvidia", "huggingface",
+        ]
+    finally:
+        dlg.close()
+
+
+def test_route_display_order_keeps_enabled_providers_first_for_old_settings():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.connection_order = "openrouter"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        order = _dialog_provider_order(dlg)
+        assert order[:2] == ["openrouter", "gemini"]
+        assert set(order) == set(dlg._route_rows[cid]["conn"].provider_id
+                                for cid in dlg._route_rows)
+    finally:
+        dlg.close()
+
+
+def test_route_display_order_persists_reordering_of_disabled_rows(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    config_path = tmp_path / "config.ini"
+    monkeypatch.setattr(A, "CONFIG_PATH", config_path)
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        # xAI is disabled by default; move it to the top and save.
+        dlg._route_order.remove("builtin-xai")
+        dlg._route_order.insert(0, "builtin-xai")
+        dlg._relayout_routes()
+        dlg._on_save()
+    finally:
+        dlg.close()
+
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.route_display_order.split(",")[0] == "xai"
+    # The enabled set is unchanged; display order is separate.
+    assert reloaded.vlm.connection_order == "gemini"
+    dlg2 = VlmSettingsDialog(reloaded, lambda sec, key, **kw: key)
+    try:
+        assert _dialog_provider_order(dlg2)[0] == "xai"
+    finally:
+        dlg2.close()

@@ -256,6 +256,10 @@ class Vlm:
     model_connection_id: str = ""
     # JSON object: connection id -> selected model id for each route row.
     route_models: str = ""
+    # Display order of every built-in provider (comma-separated provider ids),
+    # including disabled rows. Kept separate from connection_order, which is the
+    # enabled set used for generation.
+    route_display_order: str = ""
     # Previous live-only shape, read only for migration.
     selected_provider_id: str = ""
     selected_model_id: str = ""
@@ -373,6 +377,7 @@ def get_default_config() -> configparser.ConfigParser:
         'Vlm': {
             'enabled': 'False',
             'model_profile_id': '', 'model_connection_id': '', 'route_models': '',
+            'route_display_order': '',
             'selected_provider_id': '',
             'selected_model_id': '',
             'generation_profile_id': 'default-caption-en',
@@ -699,6 +704,7 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
         model_profile_id=g('model_profile_id', d.model_profile_id),
         model_connection_id=g('model_connection_id', d.model_connection_id).strip(),
         route_models=g('route_models', d.route_models),
+        route_display_order=g('route_display_order', d.route_display_order).strip(),
         selected_provider_id=g('selected_provider_id', d.selected_provider_id).strip(),
         selected_model_id=g('selected_model_id', d.selected_model_id).strip(),
         generation_profile_id=g('generation_profile_id', d.generation_profile_id),
