@@ -351,3 +351,30 @@ def test_vlm_prompt_preview_dialog_marks_a_custom_system_prompt():
         assert locale.get_string("Vlm", "PromptPreview_CustomOverride") in texts
     finally:
         dialog.close()
+
+
+def test_vlm_prompt_preview_dialog_edits_and_saves_custom_prompts():
+    from PySide6.QtWidgets import QDialog, QPushButton
+
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    saved: list[tuple[str, str]] = []
+    dialog = VlmPromptPreviewDialog(
+        _preview(), locale.get_string,
+        on_save=lambda system, user: saved.append((system, user)) or True)
+    try:
+        assert not dialog.system_edit.isReadOnly()
+        assert not dialog.user_edit.isReadOnly()
+        dialog.system_edit.setPlainText("NEW SYSTEM")
+        dialog.user_edit.setPlainText("NEW USER")
+        save_text = locale.get_string("Vlm", "PromptPreview_SaveCustom")
+        save_btn = next(b for b in dialog.findChildren(QPushButton)
+                        if b.text() == save_text)
+        save_btn.click()
+        assert saved == [("NEW SYSTEM", "NEW USER")]
+        assert dialog.result() == QDialog.DialogCode.Accepted
+    finally:
+        dialog.close()

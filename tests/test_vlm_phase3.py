@@ -564,3 +564,33 @@ def test_route_display_order_persists_reordering_of_disabled_rows(tmp_path, monk
         assert _dialog_provider_order(dlg2)[0] == "xai"
     finally:
         dlg2.close()
+
+
+def test_custom_prompt_mode_editor_saves_and_survives_cancel(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_config import build_generation_profile
+    from vlm_profiles import build_system_prompt, build_user_prompt
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    config_path = tmp_path / "config.ini"
+    monkeypatch.setattr(A, "CONFIG_PATH", config_path)
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert dlg.prompt_mode_combo.findData("custom") >= 0
+        assert dlg._save_custom_prompts("SYS", "USR") is True
+        assert s.vlm.prompt_mode == "custom"
+        assert s.vlm.custom_system_prompt == "SYS"
+        assert s.vlm.custom_user_prompt == "USR"
+        profile = build_generation_profile(s.vlm)
+        assert build_system_prompt(profile) == "SYS"
+        assert build_user_prompt(profile) == "USR"
+        reloaded = A.load_settings(A.load_config())
+        assert reloaded.vlm.prompt_mode == "custom"
+        assert reloaded.vlm.custom_user_prompt == "USR"
+        # The preview dialog saves immediately; Cancel must keep it.
+        dlg._restore_unsaved_vlm()
+        assert s.vlm.prompt_mode == "custom"
+        assert s.vlm.custom_user_prompt == "USR"
+    finally:
+        dlg.close()

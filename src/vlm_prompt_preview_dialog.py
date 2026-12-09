@@ -1,4 +1,4 @@
-"""Read-only VLM prompt preview dialog."""
+"""VLM prompt preview / custom-prompt editor."""
 from __future__ import annotations
 
 from typing import Callable
@@ -26,10 +26,12 @@ class VlmPromptPreviewDialog(QDialog):
     }
 
     def __init__(self, preview: PromptPreview, get_string: Callable[..., str],
-                 parent: QWidget | None = None):
+                 parent: QWidget | None = None, *,
+                 on_save: Callable[[str, str], bool] | None = None):
         super().__init__(parent)
         self.preview = preview
         self._t = get_string
+        self._on_save = on_save
         self.setWindowTitle(self._t("Vlm", "PromptPreview_Title"))
         self.setMinimumSize(420, 360)
         screen = QGuiApplication.primaryScreen()
@@ -53,6 +55,10 @@ class VlmPromptPreviewDialog(QDialog):
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
         body.addWidget(note)
+        if self._on_save is not None:
+            edit_note = QLabel(self._t("Vlm", "PromptPreview_EditNote"))
+            edit_note.setWordWrap(True)
+            body.addWidget(edit_note)
 
         summary = QGroupBox(self._t("Vlm", "PromptPreview_Summary"))
         summary_form = QFormLayout(summary)
@@ -73,7 +79,8 @@ class VlmPromptPreviewDialog(QDialog):
             custom_note.setStyleSheet("color: gray;")
             system_layout.addWidget(custom_note)
         system_layout.addWidget(self._copy_button(
-            self._t("Vlm", "PromptPreview_CopySystem"), self.preview.system_prompt))
+            self._t("Vlm", "PromptPreview_CopySystem"),
+            lambda: self.system_edit.toPlainText()))
         body.addWidget(system_group)
 
         user_group = QGroupBox(self._t("Vlm", "PromptPreview_UserPrompt"))
@@ -82,7 +89,8 @@ class VlmPromptPreviewDialog(QDialog):
         self.user_prompt_edit = self.user_edit
         user_layout.addWidget(self.user_edit)
         user_layout.addWidget(self._copy_button(
-            self._t("Vlm", "PromptPreview_CopyUser"), self.preview.user_prompt))
+            self._t("Vlm", "PromptPreview_CopyUser"),
+            lambda: self.user_edit.toPlainText()))
         body.addWidget(user_group)
 
         settings_group = QGroupBox(self._t("Vlm", "PromptPreview_Destinations"))
@@ -138,8 +146,8 @@ class VlmPromptPreviewDialog(QDialog):
 
         copy_all = QPushButton(self._t("Vlm", "PromptPreview_CopyAll"))
         copy_all.clicked.connect(lambda: QGuiApplication.clipboard().setText(
-            f"{self._t('Vlm', 'PromptPreview_SystemPrompt')}:\n{self.preview.system_prompt}\n\n"
-            f"{self._t('Vlm', 'PromptPreview_UserPrompt')}:\n{self.preview.user_prompt}"))
+            f"{self._t('Vlm', 'PromptPreview_SystemPrompt')}:\n{self.system_edit.toPlainText()}\n\n"
+            f"{self._t('Vlm', 'PromptPreview_UserPrompt')}:\n{self.user_edit.toPlainText()}"))
         body.addWidget(copy_all)
         body.addStretch(1)
         scroll.setWidget(content)
@@ -147,6 +155,11 @@ class VlmPromptPreviewDialog(QDialog):
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
+        if self._on_save is not None:
+            save_btn = buttons.addButton(
+                self._t("Vlm", "PromptPreview_SaveCustom"),
+                QDialogButtonBox.ButtonRole.AcceptRole)
+            save_btn.clicked.connect(self._save_custom_prompts)
         root.addWidget(buttons)
 
     def _localized_setting_value(self, name: str, value: str | None) -> str:
@@ -166,14 +179,22 @@ class VlmPromptPreviewDialog(QDialog):
     @staticmethod
     def _prompt_edit(text: str) -> QPlainTextEdit:
         edit = QPlainTextEdit()
-        edit.setReadOnly(True)
+        edit.setReadOnly(False)
         edit.setPlainText(text)
         edit.setMinimumHeight(100)
         edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         return edit
 
     @staticmethod
-    def _copy_button(label: str, text: str) -> QPushButton:
+    def _copy_button(label: str, get_text) -> QPushButton:
         button = QPushButton(label)
-        button.clicked.connect(lambda: QGuiApplication.clipboard().setText(text))
+        button.clicked.connect(lambda: QGuiApplication.clipboard().setText(get_text()))
         return button
+
+    def _save_custom_prompts(self) -> None:
+        """Save the edited prompts through the parent's callback and close."""
+        if self._on_save is None:
+            return
+        if self._on_save(self.system_edit.toPlainText(),
+                         self.user_edit.toPlainText()):
+            self.accept()

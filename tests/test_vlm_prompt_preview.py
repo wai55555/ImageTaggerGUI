@@ -11,7 +11,9 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from vlm_config import build_generation_profile
-from vlm_profiles import GenerationProfile, PromptMode
+from vlm_profiles import (
+    GenerationProfile, PromptMode, build_system_prompt, build_user_prompt,
+)
 from vlm_protocols import PROTOCOLS
 from vlm_prompt_preview import (
     PromptPreviewRoute,
@@ -154,3 +156,37 @@ if __name__ == "__main__":
     for test in tests:
         test()
     print(f"VLM prompt preview tests: PASS ({len(tests)} tests)")
+
+
+def test_custom_mode_uses_editable_prompts_and_blank_fields_fall_back() -> None:
+    profile = GenerationProfile(
+        prompt_mode=PromptMode.CUSTOM,
+        custom_system_prompt="Use only visible colors.",
+        custom_user_prompt="Describe the scene in one sentence.",
+    )
+    assert build_system_prompt(profile) == "Use only visible colors."
+    assert build_user_prompt(profile) == "Describe the scene in one sentence."
+
+    # 空欄は標準プロンプトへ戻る（空の system/user を送らない）。
+    blank = GenerationProfile(prompt_mode=PromptMode.CUSTOM)
+    assert "highly detailed natural-language" in build_system_prompt(blank)
+    assert build_user_prompt(blank) == "Caption this image."
+
+    preview = build_prompt_preview(profile)
+    assert preview.system_prompt == "Use only visible colors."
+    assert preview.user_prompt == "Describe the scene in one sentence."
+    assert preview.custom_system_prompt_active
+    settings = {item.name: item for item in preview.settings}
+    assert settings["prompt_mode"].value == "custom"
+    assert not settings["prompt_mode"].overridden
+    assert settings["detail_level"].ignored_by_mode
+
+
+def test_from_mapping_reads_custom_user_prompt() -> None:
+    profile = GenerationProfile.from_mapping({
+        "prompt_mode": "custom",
+        "custom_system_prompt": "SYS",
+        "custom_user_prompt": "USR",
+    })
+    assert profile.prompt_mode is PromptMode.CUSTOM
+    assert profile.custom_user_prompt == "USR"

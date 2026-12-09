@@ -71,7 +71,7 @@ _DETAIL_KEYS = ["standard", "detailed", "maximum_detail"]
 _SENTENCE_KEYS = ["automatic_long_detailed", "1", "2", "3", "4", "5"]
 _CHARNAME_KEYS = ["do_not_identify", "explicit_only", "allow_guessing"]
 _MARKDOWN_KEYS = ["disabled", "allowed"]
-_PROMPT_MODE_KEYS = ["standard", "dataset_long", "short_tags"]
+_PROMPT_MODE_KEYS = ["standard", "dataset_long", "short_tags", "custom"]
 
 # フォールバック経路グリッドの列。up/down は1セルに横並びで入れる。
 (_ROUTE_COL_UPDOWN, _ROUTE_COL_ENABLED, _ROUTE_COL_NAME, _ROUTE_COL_MODEL,
@@ -778,6 +778,7 @@ class VlmSettingsDialog(QDialog):
             "prompt_mode": self.prompt_mode_combo.currentData(),
             "max_output_tokens": self.max_tokens.value(),
             "custom_system_prompt": getattr(self._vlm, "custom_system_prompt", ""),
+            "custom_user_prompt": getattr(self._vlm, "custom_user_prompt", ""),
             "temperature": getattr(self._vlm, "temperature", None),
             "top_p": getattr(self._vlm, "top_p", None),
             "image_max_long_edge": getattr(self._vlm, "image_max_long_edge", 1536),
@@ -812,10 +813,37 @@ class VlmSettingsDialog(QDialog):
             ))
         return routes
 
+    def _save_custom_prompts(self, system_prompt: str, user_prompt: str) -> bool:
+        """Save edited prompts as the custom prompt mode (immediate save).
+
+        The preview dialog is modeless with respect to the settings dialog, so a
+        successful edit is persisted immediately and also moved into the
+        cancellation snapshot: closing the settings dialog with Cancel must not
+        silently discard a prompt the user just saved.
+        """
+        previous = (self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+                    self._vlm.custom_user_prompt)
+        self._vlm.prompt_mode = "custom"
+        self._vlm.custom_system_prompt = system_prompt
+        self._vlm.custom_user_prompt = user_prompt
+        if not self._persist_immediate_settings():
+            (self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+             self._vlm.custom_user_prompt) = previous
+            QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
+                                 self._t("Vlm", "Settings_Save_Failed"))
+            return False
+        self._vlm_before_dialog.prompt_mode = "custom"
+        self._vlm_before_dialog.custom_system_prompt = system_prompt
+        self._vlm_before_dialog.custom_user_prompt = user_prompt
+        _select(self.prompt_mode_combo, "custom")
+        self._on_prompt_mode_changed()
+        return True
+
     def _open_prompt_preview(self) -> None:
         preview = build_prompt_preview(
             self._current_generation_profile(), routes=self._prompt_preview_routes())
-        VlmPromptPreviewDialog(preview, self._t, self).exec()
+        VlmPromptPreviewDialog(preview, self._t, self,
+                               on_save=self._save_custom_prompts).exec()
 
     def _on_prompt_mode_changed(self) -> None:
         """Only standard mode consumes the fine-grained prompt clauses."""

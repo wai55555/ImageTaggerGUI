@@ -147,3 +147,16 @@ def test_cancel_does_not_overwrite_a_broken_config(monkeypatch, tmp_path):
         assert config.read_bytes() == before
     finally:
         dlg.close()
+
+
+def test_new_custom_connection_prefills_the_local_8080_url():
+    from PySide6.QtWidgets import QApplication
+
+    from custom_connection_dialog import CustomConnectionDialog
+
+    _app = QApplication.instance() or QApplication([])
+    dialog = CustomConnectionDialog(lambda sec, key, **kw: key)
+    try:
+        assert dialog.base_url_edit.text() == "http://127.0.0.1:8080/v1"
+    finally:
+        dialog.close()
