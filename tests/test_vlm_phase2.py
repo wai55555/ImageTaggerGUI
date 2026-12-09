@@ -945,3 +945,59 @@ def test_worker_batch_with_mock(tmp_path, monkeypatch):
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_diagnostics_retries_truncated_reasoning_model_once(monkeypatch):
+    """128 で打ち切られた推論型モデルだけ、1024 でもう一度確認する。"""
+    import vlm_diagnostics as D
+    from vlm_transport import RawHttpResponse
+
+    cf = VlmConnection(
+        "builtin-cloudflare", "Cloudflare", ConnectionKind.BUILTIN,
+        "openai_chat_completions",
+        "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1",
+        "@cf/thinkingmachines/inkling-2-small",
+        auth=AuthSpec(type="bearer", secret_ref="x"),
+        provider_id="cloudflare")
+
+    truncated = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    answered = {"choices": [{"message": {"content": "a caption"}, "finish_reason": "stop"}]}
+    calls: list[int] = []
+
+    def _fake(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, truncated if len(calls) == 1 else answered, "")
+
+    monkeypatch.setattr(D, "execute_http", _fake)
+    rep = D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+    names = {i.name: i for i in rep.items}
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+    assert names["Caption extraction"].status is D.DiagStatus.PASS
+    assert rep.can_mark_binding_verified is True
+
+    # 再試行でも打ち切られた場合は、推論モデル向けの案内を出す。
+    calls.clear()
+
+    def _always_truncated(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, truncated, "")
+
+    monkeypatch.setattr(D, "execute_http", _always_truncated)
+    rep2 = D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+    item = {i.name: i for i in rep2.items}["Caption extraction"]
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+    assert item.status is D.DiagStatus.WARN
+    assert item.detail_key == "Diag_D_Extract_Truncated_Retry"
+    assert item.detail_args["limit"] == D._DIAG_RETRY_MAX_OUTPUT_TOKENS
+    assert rep2.can_mark_binding_verified is True
+
+    # 通常モデル（本文あり）は再試行しない。
+    calls.clear()
+
+    def _answered(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, answered, "")
+
+    monkeypatch.setattr(D, "execute_http", _answered)
+    D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS]
