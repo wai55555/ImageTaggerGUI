@@ -671,7 +671,7 @@ def test_cancel_restores_route_edits_on_disk_after_autosave() -> None:
         dlg.close()
 
 
-def test_recommended_tab_is_empty_on_open_when_no_route_is_enabled() -> None:
+def test_all_routes_are_visible_even_when_none_are_enabled() -> None:
     from PySide6.QtWidgets import QApplication
 
     import app_settings
@@ -682,9 +682,8 @@ def test_recommended_tab_is_empty_on_open_when_no_route_is_enabled() -> None:
     s.vlm.connection_order = ""
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
-        assert dlg._visible_route_cids() == []
-        assert dlg._routes_empty_label.text() == "Settings_Routes_Recommended_Empty"
-        assert dlg._routes_empty_label.isHidden() is False
+        assert set(dlg._visible_route_cids()) == set(dlg._route_order)
+        assert dlg._routes_empty_label.isHidden() is True
     finally:
         dlg.close()
 

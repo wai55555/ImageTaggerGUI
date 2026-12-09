@@ -321,53 +321,25 @@ def test_lightweight_confirmation_does_not_mark_binding_verified():
     print("  lightweight/account-id confirmation alone does not mark a binding verified: OK")
 
 
-def test_routes_recommended_tab_shows_profile_native_provider():
-    """260922_vlm_fallback_ui_candidate_c_plan.md: the "recommended" view must not
-    hard-code Gemini - it shows whatever ordered_builtin_provider_ids() resolves
-    to for the *current* profile, filtered to routes that actually have a
-    binding. For the shipped default profile (gemma-4-31b-it) that is Gemini."""
+def test_routes_show_every_route():
     import app_settings as A
     from vlm_settings_dialog import VlmSettingsDialog
 
     s = A.load_settings(A.get_default_config())
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
-        assert dlg._routes_view_mode == "recommended"
-        assert dlg._visible_route_cids() == ["builtin-gemini"]
-        for cid, r in dlg._route_rows.items():
-            assert r["name"].isHidden() is (cid != "builtin-gemini"), cid
-        # up/down reordering is meaningless with ~1 visible row; hidden in this mode.
-        assert dlg._route_rows["builtin-gemini"]["updown"].isHidden()
-        assert dlg._routes_empty_label.isHidden()
-    finally:
-        dlg.close()
-    print("  recommended tab shows only the default profile's native provider (Gemini): OK")
-
-
-def test_routes_all_tab_shows_every_route():
-    import app_settings as A
-    from vlm_settings_dialog import VlmSettingsDialog
-
-    s = A.load_settings(A.get_default_config())
-    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
-    try:
-        dlg.routes_mode_all.setChecked(True)
-        assert dlg._routes_view_mode == "all"
         assert set(dlg._visible_route_cids()) == set(dlg._route_order)
         for cid, r in dlg._route_rows.items():
             assert r["name"].isHidden() is False, cid
+            assert r["updown"].isHidden() is False, cid
         assert dlg._routes_empty_label.isHidden()
     finally:
         dlg.close()
-    print("  'show all' tab shows every builtin route: OK")
+    print("  every builtin route is shown: OK")
 
 
-def test_routes_all_tab_caps_scroll_height_to_about_four_rows():
-    """"すべて表示"(最大10行)がダイアログ全体を長くしすぎないよう、経路欄
-    だけを約4行分の高さに固定してスクロールさせる(260922のフィードバック:
-    「すべて表示の時に縦の長さが長すぎる」)。ダイアログ本体の実際の高さが
-    モード切替で伸びるとしても、それは経路欄が(1〜2行想定の「おすすめ」から)
-    最大4行分に広がった差分だけで、10行分の高さまでは絶対に伸びない。"""
+def test_routes_show_all_rows_without_inner_scroll():
+    """All rows are visible on a normal screen (the 4-row cap was removed)."""
     import app_settings as A
     from vlm_settings_dialog import VlmSettingsDialog
 
@@ -376,27 +348,21 @@ def test_routes_all_tab_caps_scroll_height_to_about_four_rows():
     try:
         dlg.show()
         QApplication.instance().processEvents()
-        dialog_height_before = dlg.height()
-        recommended_scroll_height = dlg._routes_scroll.height()
-
-        dlg.routes_mode_all.setChecked(True)
-        QApplication.instance().processEvents()
-        all_scroll_height = dlg._routes_scroll.height()
-        # 全10行がそのまま並んだ高さより明確に小さい(スクロールが必要になる)。
         full_grid_height = dlg._routes_grid.sizeHint().height()
-        assert all_scroll_height < full_grid_height
-        # おおむね4行分程度(1行あたりの高さ*4 + 余白)に収まっている。
-        per_row = full_grid_height / len(dlg._route_order)
-        assert all_scroll_height <= per_row * 4 + 16
-        # ダイアログ本体が伸びるとしても、経路欄の伸び幅(おすすめ→すべて表示)を
-        # 超えては伸びない(=10行分の高さまで際限なく伸びるバグの再発防止)。
-        scroll_height_delta = all_scroll_height - recommended_scroll_height
-        assert dlg.height() <= dialog_height_before + scroll_height_delta + 16
-        assert all_scroll_height >= recommended_scroll_height
+        rows = len(dlg._route_order)
+        if dlg._routes_scroll.height() >= full_grid_height:
+            # 画面に余裕があれば全行をそのまま見せる（内側スクロールなし）。
+            assert dlg._routes_scroll.verticalScrollBar().maximum() == 0
+        else:
+            # 画面が低い場合だけ内側スクロールに戻すが、最低4行は見せる。
+            per_row = full_grid_height / rows
+            assert dlg._routes_scroll.height() >= per_row * 4
+            assert dlg._routes_scroll.verticalScrollBar().maximum() > 0
+        for cid, r in dlg._route_rows.items():
+            assert r["name"].isHidden() is False, cid
     finally:
         dlg.close()
-    print("  'show all' tab caps the routes area to ~4 rows with its own scrollbar"
-          " instead of growing the whole dialog: OK")
+    print("  every route row is visible without an inner scrollbar: OK")
 
 
 def test_routes_width_stays_within_the_screen_and_scrolls_horizontally():
@@ -420,7 +386,6 @@ def test_routes_width_stays_within_the_screen_and_scrolls_horizontally():
     try:
         dlg.show()
         app.processEvents()
-        dlg.routes_mode_all.setChecked(True)
         app.processEvents()
         width_cap = dlg._width_cap()
         assert width_cap is not None, "テスト環境に画面が無い"
@@ -445,23 +410,22 @@ def test_routes_width_stays_within_the_screen_and_scrolls_horizontally():
           " of pinning the dialog wider than the display: OK")
 
 
-def test_routes_recommended_tab_updates_when_checkbox_toggled():
-    """Unchecking the sole visible route in the recommended tab must make it
-    disappear from that view immediately (switch to the empty message), not
-    require reopening the dialog or switching tabs."""
+def test_unchecking_a_route_keeps_it_visible():
+    """Rows are never hidden by the enabled checkbox; the checkbox only decides
+    whether the route takes part in generation."""
     import app_settings as A
     from vlm_settings_dialog import VlmSettingsDialog
 
     s = A.load_settings(A.get_default_config())
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
-        assert dlg._visible_route_cids() == ["builtin-gemini"]
+        assert "builtin-gemini" in dlg._visible_route_cids()
         dlg._route_rows["builtin-gemini"]["enabled"].setChecked(False)
-        assert dlg._visible_route_cids() == []
-        assert dlg._routes_empty_label.isHidden() is False
+        assert "builtin-gemini" in dlg._visible_route_cids()
+        assert dlg._routes_empty_label.isHidden() is True
     finally:
         dlg.close()
-    print("  unchecking the only recommended route switches to the empty message live: OK")
+    print("  unchecking a route keeps its row visible: OK")
 
 
 def test_settings_transaction_rolls_back_both_files(tmp_path, monkeypatch):
@@ -508,3 +472,31 @@ def test_cancel_repersists_regular_fields_after_immediate_confirmation(tmp_path,
         dialog.close()
 
 
+
+
+def test_custom_connection_list_is_bounded_and_scrolls_with_many_items():
+    """カスタム接続が増えてもダイアログを横に広げず、リスト内をスクロールできる。"""
+    from PySide6.QtWidgets import QAbstractItemView
+
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert not hasattr(dlg, "routes_mode_recommended")
+        assert not hasattr(dlg, "routes_mode_all")
+        assert dlg.custom_select.maximumWidth() <= 420
+        for i in range(20):
+            dlg.custom_list.addItem(f"custom-{i}")
+        dlg.show()
+        QApplication.instance().processEvents()
+        assert dlg.custom_list.maximumWidth() <= 520
+        assert dlg.custom_list.height() <= dlg.custom_list.maximumHeight()
+        # マウスホイールで動かせる（1ピクセル単位のスクロール＋縦スクロールバー）。
+        assert (dlg.custom_list.verticalScrollMode()
+                == QAbstractItemView.ScrollMode.ScrollPerPixel)
+        assert dlg.custom_list.verticalScrollBar().maximum() > 0
+    finally:
+        dlg.close()
+    print("  custom connection list stays bounded and scrolls: OK")

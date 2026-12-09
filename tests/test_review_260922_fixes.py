@@ -186,19 +186,16 @@ def test_routes_area_stays_inside_the_dialog():
     try:
         dialog.show()
         _APP.processEvents()
-        for mode in ("recommended", "all"):
-            getattr(dialog, f"routes_mode_{mode}").setChecked(True)
-            _APP.processEvents()
-            scroll = dialog._routes_scroll
-            left = scroll.mapTo(dialog, scroll.rect().topLeft()).x()
-            right = left + scroll.width()
-            assert right <= dialog.width(), (mode, left, scroll.width(), dialog.width())
-            cap = dialog._width_cap()
-            if cap is not None:
-                assert dialog.minimumWidth() <= cap, mode
-                # 余白ぶんが引かれている（上限をそのまま子へ流していない）。
-                assert scroll.minimumWidth() <= cap - dialog._routes_horizontal_inset() \
-                    or scroll.minimumWidth() == max(dialog._routes_grid.sizeHint().width(), 1)
+        scroll = dialog._routes_scroll
+        left = scroll.mapTo(dialog, scroll.rect().topLeft()).x()
+        right = left + scroll.width()
+        assert right <= dialog.width(), (left, scroll.width(), dialog.width())
+        cap = dialog._width_cap()
+        if cap is not None:
+            assert dialog.minimumWidth() <= cap
+            # 余白ぶんが引かれている（上限をそのまま子へ流していない）。
+            assert scroll.minimumWidth() <= cap - dialog._routes_horizontal_inset() \
+                or scroll.minimumWidth() == max(dialog._routes_grid.sizeHint().width(), 1)
     finally:
         dialog.close()
 
@@ -228,7 +225,6 @@ def test_horizontal_scrollbar_appears_only_when_the_width_is_capped():
     try:
         dialog.show()
         _APP.processEvents()
-        dialog.routes_mode_all.setChecked(True)
         _APP.processEvents()
         scroll = dialog._routes_scroll
         natural = dialog._routes_grid.sizeHint().width()
@@ -295,7 +291,7 @@ def test_the_actual_crashing_combination_now_exits_cleanly():
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q",
          "tests/test_pr16_review_fixes.py::test_main_window_locking_and_no_clear",
-         "tests/test_vlm_phase3.py::test_routes_all_tab_caps_scroll_height_to_about_four_rows"],
+         "tests/test_vlm_phase3.py::test_routes_show_all_rows_without_inner_scroll"],
         cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, (
         f"exit={result.returncode}\n--- stdout ---\n{result.stdout}\n"

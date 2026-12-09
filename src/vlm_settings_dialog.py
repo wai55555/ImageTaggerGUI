@@ -16,8 +16,8 @@ from collections.abc import Callable
 
 from PySide6.QtCore import Qt, QThread, QTimer, Slot
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
-    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -78,28 +78,11 @@ _PROMPT_MODE_KEYS = ["standard", "dataset_long", "short_tags"]
  _ROUTE_COL_PICK, _ROUTE_COL_LIST, _ROUTE_COL_REGISTER, _ROUTE_COL_STATUS,
  _ROUTE_COL_DIAG) = range(9)
 
-# 「おすすめ / すべて表示」切替ボタンをタブ風に見せるQSS。palette(highlight)/palette(mid)は
-# OSのテーマ(ダーク/ライト)へ自動追従するため、決め打ちの色コードは使わない。
-_ROUTES_MODE_BTN_QSS = """
-QPushButton#routesModeBtn {
-    border: none;
-    border-bottom: 2px solid transparent;
-    border-radius: 0px;
-    padding: 4px 12px;
-    background: transparent;
-}
-QPushButton#routesModeBtn:checked {
-    border-bottom: 2px solid palette(highlight);
-    font-weight: 600;
-}
-QPushButton#routesModeBtn:hover:!checked {
-    border-bottom: 2px solid palette(mid);
-}
-"""
-
-# 経路グリッドの行間隔(px)。「おすすめ」は1〜2行想定で余白を広めに、
-# 「すべて表示」は10行を詰めて並べるため現行の4pxを維持する。
-_ROUTES_GRID_VSPACING = {"recommended": 10, "all": 4}
+# 経路グリッドの行間隔(px)。全行を詰めて並べる。
+_ROUTES_GRID_VSPACING = 4
+# 経路欄より下（実行モード・詳細設定・カスタム接続・ボタン）の高さの目安。
+# 画面が低いときに経路欄だけを内側スクロールへ戻すための余白。
+_ROUTES_OTHER_CONTENT_RESERVE = 560
 
 # カスタム接続リストの各項目に connection_id を持たせるための data role。
 # Qt.ItemDataRole.UserRole は 0x0100(256) で、アプリ独自 role はそこから数える。
@@ -200,9 +183,6 @@ class VlmSettingsDialog(QDialog):
         self._diag_worker: VlmDiagnosticsWorker | None = None
         self._diag_pending_profile_id: str | None = None
         self._pending_done: int | None = None
-        # タブ選択(おすすめ/すべて表示)はconfig.iniへ永続化しない。ダイアログを
-        # 開くたびに常に「おすすめ」から始める(260922_vlm_fallback_ui_candidate_c_plan.md 3節)。
-        self._routes_view_mode: str = "recommended"
         self.setWindowTitle(get_string("Vlm", "Settings_Title"))
         self.setMinimumWidth(_DIALOG_MIN_WIDTH)
         self._build()
@@ -251,7 +231,10 @@ class VlmSettingsDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(self.mode_custom)
         self.custom_select = QComboBox()
-        row.addWidget(self.custom_select, 1)
+        # 経路欄が広いため、モード行のコンボがダイアログ幅いっぱいに伸びないようにする。
+        self.custom_select.setMaximumWidth(420)
+        row.addWidget(self.custom_select, 0)
+        row.addStretch(1)
         mv.addWidget(self.mode_builtin)
         mv.addLayout(row)
         root.addWidget(mode)
@@ -262,31 +245,7 @@ class VlmSettingsDialog(QDialog):
         # 経路の優先順位はこのリストの順。▲▼ ボタンで並べ替える。
         self._route_order: list[str] = []
 
-        # 「おすすめ / すべて表示」切替(260922_vlm_fallback_ui_candidate_c_plan.md 2.1節)。
-        # 本物のQTabWidgetで行ウィジェットを複製せず、同じ _routes_grid の表示フィルタを
-        # 切り替えるだけにする(状態の二重管理を避けるため、同計画1節)。
-        mode_row = QHBoxLayout()
-        mode_row.setContentsMargins(0, 0, 0, 0)
-        mode_row.setSpacing(4)
-        self.routes_mode_recommended = QPushButton(self._t("Vlm", "Settings_Routes_Mode_Recommended"))
-        self.routes_mode_all = QPushButton(self._t("Vlm", "Settings_Routes_Mode_All"))
-        for b in (self.routes_mode_recommended, self.routes_mode_all):
-            b.setObjectName("routesModeBtn")
-            b.setStyleSheet(_ROUTES_MODE_BTN_QSS)
-            b.setCheckable(True)
-            mode_row.addWidget(b)
-        mode_row.addStretch(1)
-        self.routes_mode_recommended.setChecked(True)
-        self._routes_mode_group = QButtonGroup(self)
-        self._routes_mode_group.setExclusive(True)
-        self._routes_mode_group.addButton(self.routes_mode_recommended)
-        self._routes_mode_group.addButton(self.routes_mode_all)
-        self.routes_mode_recommended.toggled.connect(
-            lambda on: on and self._set_routes_view_mode("recommended"))
-        self.routes_mode_all.toggled.connect(
-            lambda on: on and self._set_routes_view_mode("all"))
-        rv.addLayout(mode_row)
-        rv.addSpacing(6)
+        rv.addSpacing(4)
 
         # 経路行は QGridLayout で組む。行ごとに別レイアウトにすると、プロバイダー名や
         # モデルID・状態ラベルの文字幅の違いで列がガタガタにずれるため（グリッドなら
@@ -294,7 +253,7 @@ class VlmSettingsDialog(QDialog):
         self._routes_grid = QGridLayout()
         self._routes_grid.setContentsMargins(0, 0, 0, 0)
         self._routes_grid.setHorizontalSpacing(6)
-        self._routes_grid.setVerticalSpacing(_ROUTES_GRID_VSPACING[self._routes_view_mode])
+        self._routes_grid.setVerticalSpacing(_ROUTES_GRID_VSPACING)
         self._routes_grid.setColumnStretch(_ROUTE_COL_MODEL, 1)
         # 「すべて表示」(最大10行)をそのまま並べるとダイアログの縦がとても長くなる
         # (実測: プロファイルによっては1000px近い)。経路欄だけを約4行分の高さで
@@ -361,6 +320,16 @@ class VlmSettingsDialog(QDialog):
         cust = QGroupBox(self._t("Vlm", "Settings_Custom"))
         cvv = QVBoxLayout(cust)
         self.custom_list = QListWidget()
+        # 数が増えてもダイアログを横に広げず、リスト内をホイール／スクロールバーで
+        # 移動できる高さに固定する。
+        self.custom_list.setMinimumWidth(260)
+        self.custom_list.setMaximumWidth(520)
+        self.custom_list.setMinimumHeight(90)
+        self.custom_list.setMaximumHeight(160)
+        self.custom_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.custom_list.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         cvv.addWidget(self.custom_list)
         cbtns = QHBoxLayout()
         self.add_custom_btn = QPushButton(self._t("Vlm", "Settings_Custom_Add"))
@@ -371,6 +340,7 @@ class VlmSettingsDialog(QDialog):
         self.del_custom_btn.clicked.connect(self._delete_custom)
         for b in (self.add_custom_btn, self.edit_custom_btn, self.del_custom_btn):
             cbtns.addWidget(b)
+        cbtns.addStretch(1)
         cvv.addLayout(cbtns)
         root.addWidget(cust)
 
@@ -630,138 +600,80 @@ class VlmSettingsDialog(QDialog):
         self._finish_pending_done_if_ready()
 
     def _visible_route_cids(self) -> list[str]:
-        """Rows shown in the current view: all rows, or checked rows in order."""
-        if self._routes_view_mode == "all":
-            return list(self._route_order)
-        return [cid for cid in self._route_order
-                if self._route_rows[cid]["enabled"].isChecked()]
-
-    def _set_routes_view_mode(self, mode: str) -> None:
-        self._routes_view_mode = mode
-        self._relayout_routes()
-        # 経路欄自体は_relayout_routes()内で高さを約4行分に固定しているため、
-        # モード切替で行数が変わってもダイアログ本体を明示的にリサイズする必要は
-        # ない。ただし、_relayout_routes()が更新する最小幅(・付随して最小高さ)を
-        # 現在のダイアログの実サイズが下回っている場合、Qtがその最小サイズを
-        # 満たすよう自動でウィンドウを広げることがある(例: 狭い画面向けに縮めた
-        # 状態から「すべて表示」へ切り替え、経路欄が必要とする幅が今の幅を
-        # 超えた場合)。これは経路欄が必要とする分だけの意図した広がりであり、
-        # 10行分フルに広がるような不具合ではない。
+        """Rows shown in the routes area: every built-in route, in order."""
+        return list(self._route_order)
 
     def _relayout_routes(self) -> None:
-        # 最大10行分の setVisible/addWidget をまとめて行う間、ダイアログの再描画を止める。
-        # 行ごとに逐次再描画されると、Windows環境で「切替のたびに小さなウィンドウが
-        # 何度もちらつく」ように見える(取り外し→追加を1行ずつ繰り返すため、Qtが
-        # 都度ジオメトリ再計算・再描画を挟みうる)。setUpdatesEnabled(False)で
-        # 一括変更後にまとめて1回だけ描画させる。
+        """Re-add every route row in order.
+
+        All routes are always shown (the recommended/all toggle was removed).
+        The area grows to the full grid height when the screen has room; on a
+        short screen it falls back to an inner scrollbar so the dialog buttons
+        stay reachable.
+        """
         self.setUpdatesEnabled(False)
         try:
-            # グリッドから全セルを外す（ウィジェットは消さない）。表示対象だけを
-            # _route_order の順に詰めて並べ直す。
             while self._routes_grid.count():
                 self._routes_grid.takeAt(0)
-            recommended = self._routes_view_mode == "recommended"
-            self._routes_grid.setVerticalSpacing(_ROUTES_GRID_VSPACING[self._routes_view_mode])
-            # 「おすすめ」は1〜2行想定のため▲▼列を隠し、status列の固定幅も解いて
-            # モデルID・ステータスへ余白を回す(2.2節)。「すべて表示」は現行のまま。
-            self._routes_grid.setColumnStretch(_ROUTE_COL_STATUS, 1 if recommended else 0)
-            visible_cids = self._visible_route_cids()
-            visible_set = set(visible_cids)
-            # 重要: setVisible(True) は必ず addWidget() の後に呼ぶ。行ウィジェットは
-            # _make_route_row() 生成時点では親を持たず、レイアウトに addWidget() されて
-            # 初めて親(routes グループボックス)が付く。もし取り外し直後・再追加前の
-            # まだ親なしの状態で setVisible(True) を呼ぶと、その一瞬だけ「親なし=
-            # トップレベルウィンドウ」としてOSに実ウィンドウが生成されてしまう
-            # (実機のウィンドウ列挙で、"すべて表示"切替のたびにタイトル無しの"python"
-            # ウィンドウが多数生成・破棄されていることを確認して特定した)。
-            #
-            # 手順: 1) 非表示にする行は先に setVisible(False)(親の有無に関係なく安全)。
-            #       2) 表示する行は先に addWidget() で親を確定させてから setVisible(True)。
+            self._routes_grid.setVerticalSpacing(_ROUTES_GRID_VSPACING)
+            self._routes_grid.setColumnStretch(_ROUTE_COL_STATUS, 0)
+            visible_cids = list(self._route_order)
             for cid in self._route_order:
                 r = self._route_rows[cid]
-                if cid not in visible_set:
-                    for key, _col in self._ROUTE_CELLS:
-                        r[key].setVisible(False)
-                if recommended:
-                    r["status"].setMaximumWidth(16777215)
-                    r["status"].setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-                else:
-                    r["status"].setMaximumWidth(180)
-                    r["status"].setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-            pos = 0
-            for cid in self._route_order:
+                r["status"].setMaximumWidth(180)
+                r["status"].setSizePolicy(QSizePolicy.Policy.Fixed,
+                                          QSizePolicy.Policy.Preferred)
+            for pos, cid in enumerate(visible_cids):
                 r = self._route_rows[cid]
-                if cid not in visible_set:
-                    continue
                 for key, col in self._ROUTE_CELLS:
                     self._routes_grid.addWidget(r[key], pos, col)
-                    r[key].setVisible(False if (key == "updown" and recommended) else True)
-                pos += 1
+                    r[key].setVisible(True)
             for idx, cid in enumerate(visible_cids):
                 r = self._route_rows[cid]
                 r["up"].setEnabled(idx > 0)
                 r["down"].setEnabled(idx < len(visible_cids) - 1)
         finally:
             self.setUpdatesEnabled(True)
+
         self._routes_empty_label.setVisible(not visible_cids)
         if not visible_cids:
-            self._routes_empty_label.setText(self._t("Vlm", "Settings_Routes_Recommended_Empty"))
+            self._routes_empty_label.setText(
+                self._t("Vlm", "Settings_Routes_Recommended_Empty"))
         self._routes_scroll.setVisible(bool(visible_cids))
-        if visible_cids:
-            # QScrollArea自身のsizeHint()はウィジェット内容の自然なサイズを反映しない
-            # (widgetResizable(True)でも小さい既定値を返す)ため、幅・高さとも
-            # 中身のQGridLayoutのsizeHint()から明示的に決める。高さは約4行分に
-            # 固定し(1行あたりの高さ = 現在の行数から逆算)、それを超える行数分は
-            # スクロールで見せる。
-            grid_hint = self._routes_grid.sizeHint()
-            row_count = len(visible_cids)
-            per_row_height = grid_hint.height() / row_count
-            max_visible_rows = 4
-            capped_height = int(per_row_height * max_visible_rows) + 8
-            needs_scroll = grid_hint.height() > capped_height
-            self._routes_scroll.setFixedHeight(
-                max(min(grid_hint.height(), capped_height), 1))
-            # Windows既定の「触るまで見えない」自動非表示スクロールバーだと、隠れた
-            # 行があること自体に気付けない(実機フィードバック)。実際にスクロールが
-            # 必要な時だけ、常時表示のスクロールバーに切り替えて明示する。
-            self._routes_scroll.setVerticalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAlwaysOn if needs_scroll
-                else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            # 幅は原則として中身の自然な幅を確保する(横スクロールバーを出さない)。
-            # ただし経路欄の自然幅は実測で「すべて表示」時に1700px超まで伸びるため、
-            # そのまま最小幅に流すと狭い画面では画面幅を超えたまま縮小もできなく
-            # なり、右端の「診断」列に手が届かない。画面に収まる分で打ち切り、
-            # 切り詰めた時だけ横スクロールで残りへ到達できるようにする。
-            natural_width = max(grid_hint.width(), 1)
-            if needs_scroll:
-                # 縦スクロールバーを常時表示にした分だけビューポートが狭くなる。
-                # 足しておかないと最終列がその幅ぶん欠ける。
-                natural_width += self._routes_scroll.verticalScrollBar().sizeHint().width()
-            cap = self._width_cap()
-            if cap is not None:
-                # _width_cap() は「ダイアログ全体に許される幅」。経路欄はグループ
-                # ボックスとルートレイアウトの内側にあるので、その左右余白ぶんを
-                # 引かないと子だけがダイアログの外へはみ出し、右端の縦スクロール
-                # バーがクリップされる（実測: 800px画面でダイアログ幅720に対し
-                # 経路欄が x=23, width=720 で右端が23pxはみ出す。260922 レビュー指摘）。
-                cap = max(cap - self._routes_horizontal_inset(), _DIALOG_MIN_WIDTH // 2)
-            capped_width = natural_width if cap is None else min(natural_width, cap)
-            self._routes_scroll.setMinimumWidth(capped_width)
-            self._routes_scroll.setHorizontalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAlwaysOn if capped_width < natural_width
-                else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        # __init__ で setMinimumWidth(520) を1度だけ設定したきりだと、後から
-        # 「すべて表示」でroutes_scrollの必要幅が広がっても、その明示済みの
-        # 最小幅を上書きしてくれない(Qtは一度setMinimumWidthされると、レイアウト
-        # 側が計算した本来の最小幅(minimumSizeHint)へ自動では追従しない)。
-        # 実機で「幅方向だけウィンドウを縮められ、経路欄のスクロールバーが
-        # ダイアログの外に出て見えなくなる」不具合として確認された。
-        #
-        # minimumSizeHint()は子ウィジェットの幅変更(updateGeometry())を
-        # 即座には反映しない(実際の再計算はQtがLayoutRequestイベントを処理する
-        # 次のイベントループの巡目まで遅延する)。そのためここで同期的に問い合わせ
-        # ても古い値のままになる。QTimer.singleShot(0, ...)でイベントループが
-        # 一巡した直後まで遅延させ、その時点の正しい値で最小幅を追従させる。
+        if not visible_cids:
+            return
+
+        grid_hint = self._routes_grid.sizeHint()
+        natural_height = max(grid_hint.height(), 1)
+        row_count = len(visible_cids)
+        per_row_height = max(natural_height / row_count, 1)
+        max_height = natural_height
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            available = (screen.availableGeometry().height() - _SCREEN_MARGIN
+                         - _ROUTES_OTHER_CONTENT_RESERVE)
+            # 狭い画面でも最低4行は見えるようにする。
+            max_height = max(available, int(per_row_height * 4) + 8)
+        capped_height = min(natural_height, max_height)
+        needs_scroll = natural_height > capped_height
+        self._routes_scroll.setFixedHeight(max(capped_height, 1))
+        self._routes_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOn if needs_scroll
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        natural_width = max(grid_hint.width(), 1)
+        if needs_scroll:
+            # 縦スクロールバーを常時表示にした分だけビューポートが狭くなる。
+            natural_width += self._routes_scroll.verticalScrollBar().sizeHint().width()
+        cap = self._width_cap()
+        if cap is not None:
+            cap = max(cap - self._routes_horizontal_inset(),
+                      _DIALOG_MIN_WIDTH // 2)
+        capped_width = natural_width if cap is None else min(natural_width, cap)
+        self._routes_scroll.setMinimumWidth(capped_width)
+        self._routes_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOn if capped_width < natural_width
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         QTimer.singleShot(0, self._sync_min_width_to_content)
 
     def _routes_horizontal_inset(self) -> int:
