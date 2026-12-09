@@ -549,6 +549,21 @@ def test_diagnostics_cloudflare_token_verify(monkeypatch):
     assert n2["HTTP response"].status is D.DiagStatus.FAIL
     assert rep2.http_status == 401
 
+    # 403 でも「プラン外モデル」は認証失敗ではない（Auth は通ったまま）。
+    # Account ID を埋めて、token/verify ではなく実際の生成リクエスト経路を通す。
+    cf.base_url = "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1"
+    plan_msg = ("AiError: Model @cf/thinkingmachines/inkling-2-small is not "
+                "available on the Workers Free plan. Upgrade to access this model")
+    monkeypatch.setattr(D, "execute_http", lambda *a, **k: RawHttpResponse(
+        403, {}, {"success": False, "errors": [{"code": 10000, "message": plan_msg}]}, ""))
+    rep_plan = D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+    n_plan = {i.name: i for i in rep_plan.items}
+    assert n_plan["Auth"].status is D.DiagStatus.PASS
+    assert n_plan["HTTP response"].status is D.DiagStatus.FAIL
+    assert "auth was accepted" in n_plan["HTTP response"].detail
+    assert "Workers Free plan" in n_plan["HTTP response"].detail
+    assert rep_plan.http_status == 403
+
     # Account ID が埋まっていれば token/verify で終わらず、実際の画像生成・抽出まで進む。
     cf.base_url = "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1"
     seen = {}

@@ -251,6 +251,16 @@ def test_error_classification():
     assert E.reason_from_http_status(429) is E.VlmErrorReason.RATE_LIMITED
     assert E.reason_from_http_status(503) is E.VlmErrorReason.SERVER_ERROR
     assert E.reason_from_http_status(404) is E.VlmErrorReason.MODEL_UNSUPPORTED
+    # Cloudflare の「プラン外モデル」403 はキー不正ではない。
+    entitlement = ("AiError: Model @cf/thinkingmachines/inkling-2-small is not "
+                   "available on the Workers Free plan. Upgrade to access this model")
+    assert E.is_model_entitlement_block(entitlement)
+    assert E.reason_from_http_status(
+        403, entitlement) is E.VlmErrorReason.MODEL_UNSUPPORTED
+    assert E.reason_from_http_status(403, "invalid api key") is E.VlmErrorReason.AUTH_ERROR
+    assert E.reason_from_provider_code(
+        "forbidden", entitlement) is E.VlmErrorReason.MODEL_UNSUPPORTED
+    assert not E.is_model_entitlement_block("model not found")
     assert E.reason_from_http_status(
         400, "messages[1].content must be a string") is E.VlmErrorReason.PROMPT_FORMAT_ERROR
     assert E.reason_from_http_status(

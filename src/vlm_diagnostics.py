@@ -17,7 +17,9 @@ from urllib.parse import urlparse
 from PIL import Image
 
 from vlm_connections import VlmConnection, is_local_host
-from vlm_errors import VlmErrorReason, reason_label_key
+from vlm_errors import (
+    VlmErrorReason, is_model_entitlement_block, reason_label_key,
+)
 from vlm_image import ImagePreprocessConfig, prepare_image
 from vlm_profiles import GenerationProfile, build_system_prompt, build_user_prompt
 from vlm_protocols import (
@@ -373,6 +375,7 @@ def _run_lightweight_probe(rep: DiagReport, conn: VlmConnection,
     rep.http_status = raw.status
     provider_detail = _response_error_detail(raw)
     rep.billing_blocked = is_billing_or_credit_block(provider_detail)
+    entitlement_blocked = is_model_entitlement_block(provider_detail)
     if raw.status == 200 and isinstance(raw.json_body, (dict, list)):
         try:
             model_entries = _extract_catalog(raw.json_body, conn.provider_id)
@@ -393,6 +396,14 @@ def _run_lightweight_probe(rep: DiagReport, conn: VlmConnection,
             detail += f": {provider_detail}"
         rep.add("HTTP response", DiagStatus.WARN, detail,
                 detail_key="Diag_D_Billing_Blocked",
+                detail_args={"status": raw.status}, detail_suffix=provider_detail)
+    elif entitlement_blocked:
+        detail = (f"{raw.status} model not available on the current plan "
+                  "(auth was accepted)")
+        if provider_detail:
+            detail += f": {provider_detail}"
+        rep.add("HTTP response", DiagStatus.FAIL, detail,
+                detail_key="Diag_D_Model_Request_Rejected",
                 detail_args={"status": raw.status}, detail_suffix=provider_detail)
     elif raw.status in (401, 403):
         detail = f"{raw.status} auth rejected"
@@ -426,6 +437,12 @@ def _run_lightweight_probe(rep: DiagReport, conn: VlmConnection,
             auth_item.status = DiagStatus.PASS
             auth_item.detail = f"accepted; billing / credits unavailable (server responded {raw.status})"
             auth_item.detail_key = "Diag_D_Auth_Accepted_Billing"
+            auth_item.detail_args = {"status": raw.status}
+        elif entitlement_blocked:
+            auth_item.status = DiagStatus.PASS
+            auth_item.detail = (f"accepted; model not available on the current plan "
+                                f"(server responded {raw.status})")
+            auth_item.detail_key = "Diag_D_Auth_Accepted"
             auth_item.detail_args = {"status": raw.status}
         elif raw.status in (401, 403):
             auth_item.status = DiagStatus.FAIL
@@ -644,6 +661,7 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
     rep.http_status = raw.status
     provider_detail = _response_error_detail(raw)
     billing_blocked = is_billing_or_credit_block(provider_detail)
+    entitlement_blocked = is_model_entitlement_block(provider_detail)
     rep.billing_blocked = billing_blocked
     if raw.status == 200:
         rep.add("HTTP response", DiagStatus.PASS, "200 OK",
@@ -654,6 +672,14 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
             detail += f": {provider_detail}"
         rep.add("HTTP response", DiagStatus.WARN, detail,
                 detail_key="Diag_D_Billing_Blocked",
+                detail_args={"status": raw.status}, detail_suffix=provider_detail)
+    elif entitlement_blocked:
+        detail = (f"{raw.status} model not available on the current plan "
+                  "(auth was accepted)")
+        if provider_detail:
+            detail += f": {provider_detail}"
+        rep.add("HTTP response", DiagStatus.FAIL, detail,
+                detail_key="Diag_D_Model_Request_Rejected",
                 detail_args={"status": raw.status}, detail_suffix=provider_detail)
     elif raw.status in (401, 403):
         detail = f"{raw.status} auth rejected"
@@ -692,6 +718,12 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
             auth_item.status = DiagStatus.PASS
             auth_item.detail = f"accepted; billing / credits unavailable (server responded {raw.status})"
             auth_item.detail_key = "Diag_D_Auth_Accepted_Billing"
+            auth_item.detail_args = {"status": raw.status}
+        elif entitlement_blocked:
+            auth_item.status = DiagStatus.PASS
+            auth_item.detail = (f"accepted; model not available on the current plan "
+                                f"(server responded {raw.status})")
+            auth_item.detail_key = "Diag_D_Auth_Accepted"
             auth_item.detail_args = {"status": raw.status}
         elif raw.status in (401, 403):
             auth_item.status = DiagStatus.FAIL
