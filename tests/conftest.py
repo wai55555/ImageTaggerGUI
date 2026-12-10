@@ -44,7 +44,6 @@ if str(SRC_DIR) not in sys.path:
 # ブートストラップである conftest で 1 度だけ既定値を入れる（テストごとの
 # 差し替えではないので、他テストへ漏れる種類のグローバル変更ではない）。
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 import app_settings
 import constants
 import tagging_core
@@ -194,6 +193,16 @@ def session_isolation_dir(_session_isolation) -> Path:
 def real_state(_session_isolation):
     """実データ指紋を返す関数（テストからの確認・記録用）。"""
     return real_state_fingerprint
+
+
+@pytest.fixture(autouse=True)
+def _isolated_vlm_live_models(tmp_path, monkeypatch):
+    """Live provider lists are process-global; never leak them across tests."""
+    import vlm_models
+    monkeypatch.setattr(vlm_models, "LIVE_MODEL_LISTS_DIR", tmp_path / "vlm_model_lists")
+    vlm_models.clear_live_models()
+    yield
+    vlm_models.clear_live_models()
 
 
 @pytest.fixture(autouse=True)

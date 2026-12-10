@@ -178,6 +178,22 @@ _AUTH_CODES = {
 _SERVER_CODES = {"server_error", "internal_error", "overloaded_error", "api_error", "unavailable"}
 _POLICY_CODES = {"content_filter", "content_policy", "safety", "refusal", "blocked"}
 
+# Cloudflare Workers AI returns 403 when the model exists but the account's plan
+# cannot use it (e.g. "Model ... is not available on the Workers Free plan").
+# That is an entitlement/model issue, not a bad API key; keep the wording in one
+# place so diagnostics and generation classify it the same way.
+_ENTITLEMENT_MARKERS = (
+    "not available on the workers free plan",
+    "not available on the workers paid plan",
+    "upgrade to access this model",
+)
+
+
+def is_model_entitlement_block(message: str) -> bool:
+    """モデル自体は存在するが、契約プランでは使えないことを示す本文か。"""
+    low = str(message or "").lower()
+    return any(marker in low for marker in _ENTITLEMENT_MARKERS)
+
 
 def reason_from_provider_code(code: str, message: str = "") -> VlmErrorReason | None:
     """本文のエラーコード（および明確な文言）から理由を決める。該当なしは None。
@@ -187,6 +203,10 @@ def reason_from_provider_code(code: str, message: str = "") -> VlmErrorReason | 
     コードが主、文言は明確な句だけを補助に使う（誤分類を避ける）。
     """
     low_code = str(code or "").strip().lower()
+    if low_code.isdigit() and int(low_code) == 429:
+        return VlmErrorReason.RATE_LIMITED
+    if low_code not in _RATE_LIMIT_CODES and is_model_entitlement_block(message):
+        return VlmErrorReason.MODEL_UNSUPPORTED
     if low_code in _RATE_LIMIT_CODES:
         return VlmErrorReason.RATE_LIMITED
     if low_code in _MODEL_CODES:
@@ -224,7 +244,13 @@ def reason_from_http_status(status: int, message: str = "",
         return VlmErrorReason.TIMEOUT
     if status == 429:
         return VlmErrorReason.RATE_LIMITED
-    if status in (401, 403):
+    if status == 401:
+        # A 401 is an authentication failure regardless of plan-related wording.
+        return VlmErrorReason.AUTH_ERROR
+    if status == 403:
+        # 403 でも「モデルがプラン外」はキー不正ではない。
+        if is_model_entitlement_block(message):
+            return VlmErrorReason.MODEL_UNSUPPORTED
         return VlmErrorReason.AUTH_ERROR
     if status == 404:
         return VlmErrorReason.MODEL_UNSUPPORTED

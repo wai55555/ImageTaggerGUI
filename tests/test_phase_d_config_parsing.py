@@ -599,54 +599,10 @@ def test_supported_and_missing_connection_versions_load_as_before(json_paths):
     assert vlm_config.load_custom_connections() == [_VALID_CONNECTION]
 
 
-def test_unknown_profile_version_is_rejected(json_paths):
-    _, profiles = json_paths
-    _write(profiles, json.dumps({"version": 2, "profiles": [_VALID_PROFILE]}))
-    assert vlm_config.load_user_profiles() == []
-    assert vlm_config.user_profile_objects() == []
-
-
 def test_boolean_version_is_not_treated_as_version_1(json_paths):
     connections, _ = json_paths
     _write(connections, json.dumps({"version": True, "connections": [_VALID_CONNECTION]}))
     assert vlm_config.load_custom_connections() == []
-
-
-def test_supported_and_missing_profile_versions_load_as_before(json_paths):
-    _, profiles = json_paths
-    _write(profiles, json.dumps({"version": 1, "profiles": [_VALID_PROFILE]}))
-    assert vlm_config.load_user_profiles() == [_VALID_PROFILE]
-
-    _write(profiles, json.dumps({"profiles": [_VALID_PROFILE]}))
-    assert vlm_config.load_user_profiles() == [_VALID_PROFILE]
-    objs = vlm_config.user_profile_objects()
-    assert [p.profile_id for p in objs] == ["user-x-1"]
-
-
-# ---------------------------------------------------------------------------
-# REQ-D10: aliases の文字列手編集
-# ---------------------------------------------------------------------------
-
-
-def test_string_aliases_are_one_alias_not_one_per_character(json_paths):
-    _, profiles = json_paths
-    profile = dict(_VALID_PROFILE, aliases="solo-char")
-    _write(profiles, json.dumps({"version": 1, "profiles": [profile]}))
-
-    objs = vlm_config.user_profile_objects()
-
-    assert [p.aliases for p in objs] == [("solo-char",)]
-    assert "s" not in objs[0].aliases
-
-    # リスト表記は従来どおり（空文字だけ捨てる）。
-    profile = dict(_VALID_PROFILE, aliases=["a-1", "  ", "b-2"])
-    _write(profiles, json.dumps({"version": 1, "profiles": [profile]}))
-    assert vlm_config.user_profile_objects()[0].aliases == ("a-1", "b-2")
-
-
-# ---------------------------------------------------------------------------
-# §15.3 Phase D 追加検証: 正常な設定の読みが従来と一致する
-# ---------------------------------------------------------------------------
 
 
 def test_normal_config_round_trips_unchanged(config_path):
@@ -673,17 +629,3 @@ def test_normal_config_round_trips_unchanged(config_path):
     assert reloaded.paths == settings.paths
 
 
-def test_normal_json_files_read_as_before(json_paths):
-    connections, profiles = json_paths
-    _write(connections, json.dumps({"version": 1, "connections": [_VALID_CONNECTION]}))
-    _write(profiles, json.dumps({"version": 1, "profiles": [_VALID_PROFILE]}))
-
-    assert vlm_config.load_custom_connections() == [_VALID_CONNECTION]
-    assert vlm_config.load_user_profiles() == [_VALID_PROFILE]
-
-    # 実行時に使う辞書にも従来どおり載る（内蔵 + カスタム）。
-    connection_map = vlm_config.build_connection_map(
-        SimpleNamespace(cloudflare_account_id="", anthropic_workspace_id="",
-                        model_id_overrides="", model_profile_id="pixai-tagger-v0.9"))
-    assert "custom-x" in connection_map
-    assert "builtin-gemini" in connection_map

@@ -247,9 +247,10 @@ class MainWindow(QMainWindow):
     request_overwrite_check = Signal(str, str)
     _request_worker_stop = Signal() # Signal to request workers to stop
     
-    def __init__(self):
+    def __init__(self, startup_settings=None):
         super().__init__()
-        
+        self._startup_settings = startup_settings
+
         self._initialize_settings_and_locale()
         self._initialize_state()
         
@@ -279,11 +280,21 @@ class MainWindow(QMainWindow):
         """Loads configuration and initializes the localization manager."""
         config = load_config()
         self.settings = load_settings(config)
+        self._config_load_broken = app_settings.config_load_was_broken()
+        if (self._startup_settings is not None
+                and getattr(self._startup_settings.vlm,
+                            "custom_connections_seeded", False)):
+            # Keep the one-time seed marker even when the first save was skipped
+            # because config.ini was unreadable.
+            self.settings.vlm.custom_connections_seeded = True
 
         if not self.settings.language_code:
             os_lang = get_os_language()
             self.settings.language_code = os_lang
-            save_config(self.settings)
+            # Do not replace a broken config.ini with defaults during startup;
+            # the normal save path will persist this value after repair.
+            if not app_settings.config_load_was_broken():
+                save_config(self.settings)
 
         # 保存済みの「ライブ一覧で確認したVLMモデルID」をプロセス内カタログへ戻す。
         # is_vlm_model_id() の判定が再起動を跨いで一致し、明示的に選んだ経路が
@@ -1164,7 +1175,6 @@ class MainWindow(QMainWindow):
         self._tagger_worker.moveToThread(self._tagger_thread)
         self._tagger_worker.log_message.connect(self.update_log)
         self._tagger_worker.single_test_result.connect(self._on_vlm_single_test_result)
-        self._tagger_worker.binding_verified.connect(self._on_vlm_binding_verified)
         self._tagger_worker.batch_completed.connect(self._on_batch_completed)
         self._tagger_worker.finished.connect(self._on_tagger_finished)
         # worker.finished はメインスレッドの後処理だけでなく、実行スレッド自身も
@@ -1186,15 +1196,6 @@ class MainWindow(QMainWindow):
             self.caption_text_edit.setPlainText(caption)
             self.caption_text_edit.blockSignals(False)
             self._caption_loaded_text = caption
-
-    @Slot(str, str)
-    def _on_vlm_binding_verified(self, provider_id: str, profile_id: str):
-        """実出力を確認できた内蔵 binding を `[Vlm] verified_bindings` に永続化する
-        （次回以降 VERIFIED 扱い。UI スレッドで config を書く）。"""
-        if vlm_config.mark_binding_verified(self.settings.vlm, provider_id, profile_id=profile_id):
-            self.save_current_config()
-            self.update_log(self.locale_manager.get_string(
-                "Vlm", "Binding_Verified", provider=provider_id, profile=profile_id), "green")
 
     @Slot(int)
     def _on_task_combo_changed(self, index: int):

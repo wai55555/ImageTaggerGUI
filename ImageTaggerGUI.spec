@@ -93,7 +93,8 @@ a = Analysis(
     pathex=[_source_dir],
     binaries=[],
     datas=[(os.path.join(_project_root, 'icons'), 'icons'),
-           (os.path.join(_project_root, 'lang'), 'lang')] + _model_datas + _gpu_datas,
+           (os.path.join(_project_root, 'lang'), 'lang'),
+           ] + _model_datas + _gpu_datas,
     hiddenimports=[
         'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets',
         # keyring はバックエンドを entry point 経由で探すため、凍結ビルドでは

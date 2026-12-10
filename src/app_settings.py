@@ -13,6 +13,12 @@ from utils import write_debug_log, GetString, default_get_string_fallback
 from vlm_profiles import DEFAULT_MAX_OUTPUT_TOKENS
 
 _get_string: GetString = default_get_string_fallback
+_CONFIG_LOAD_BROKEN = False
+
+
+def config_load_was_broken() -> bool:
+    """Whether the last load_config() had to fall back from a broken config.ini."""
+    return _CONFIG_LOAD_BROKEN
 
 # VLM の既定値。新規設定だけでなく、欠落した [Vlm] キーのフォールバックにも
 # 同じ値を使う。既存ユーザーが明示的に選んだモデル／順序は上書きしない。
@@ -24,7 +30,9 @@ _get_string: GetString = default_get_string_fallback
 # 踏まえ、初回起動時は単一の実用的な接続だけを見せる方針にした
 # (260922_vlm_fallback_ui_candidate_c_plan.md)。
 DEFAULT_WINDOW_GEOMETRY = "986x976+50+50"
-DEFAULT_VLM_MODEL_PROFILE_ID = "gemma-4-31b-it"
+# REQ-18: 既定プロファイル ID の直書きは持たない。未選択（空）で起動し、
+# 合成後レジストリの並び順から「最初の active かつ vlm_capable な binding を持つ
+# プロファイル」を解決する（vlm_config.selected_route_profile）。
 DEFAULT_VLM_CONNECTION_ORDER = "gemini"
 
 # PixAI v0.9 の character しきい値の単一の正本（R18-4 / REQ-D4）。
@@ -242,12 +250,27 @@ class Vlm:
     # True のとき、選択中のローカルモデルの代わりにネットワーク VLM で生成する。
     # 出力の形式（標準文 / モデル学習用長文 / 短いタグ）は VLM プロンプトモードで選ぶ。
     enabled: bool = False
-    model_profile_id: str = DEFAULT_VLM_MODEL_PROFILE_ID
+    # Legacy model-profile selection, read only for one-time migration (REQ-8).
+    model_profile_id: str = ""
+    # REQ-4: the actual model selection is connection id + live model id.
+    model_connection_id: str = ""
+    # JSON object: connection id -> selected model id for each route row.
+    route_models: str = ""
+    # Display order of every built-in provider (comma-separated provider ids),
+    # including disabled rows. Kept separate from connection_order, which is the
+    # enabled set used for generation.
+    route_display_order: str = ""
+    # Previous live-only shape, read only for migration.
+    selected_provider_id: str = ""
+    selected_model_id: str = ""
     generation_profile_id: str = "default-caption-en"
     # builtin_fallback / custom_single
     execution_mode: str = "builtin_fallback"
     selected_connection_id: str = ""
     connection_order: str = DEFAULT_VLM_CONNECTION_ORDER
+    # One-time seed marker for the example custom connection. Once set, deleting
+    # the example never recreates it.
+    custom_connections_seeded: bool = False
     # Cloudflare Workers AI はアカウント ID を URL に含むため別途保持する。
     cloudflare_account_id: str = ""
     # 複数Workspace対象のAnthropic APIキーで必要。単一Workspaceキーなら空でよい。
@@ -262,19 +285,15 @@ class Vlm:
     prompt_mode: str = "standard"
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     image_max_long_edge: int = 1536
-    # 接続確認済みの binding。`<profile_id>:<provider_id>` をカンマ区切りで保持する。
-    # キー登録時の軽量モデル一覧GET、接続診断のフルPASS、または1枚テスト成功で追記される。
-    # UNKNOWN 出荷でもここに載れば VERIFIED 扱いになり、「厳格」モードでも候補に残る。
-    verified_bindings: str = ""
+    # REQ-23: 失敗時に同一モデルの別プロバイダーへ切り替える（既定オフ）。
+    # オンのとき、切替先が有料経路なら課金が発生しうる。
+    provider_fallback: bool = False
     # プロバイダーのモデル一覧メタデータで「画像入力に対応」と確認できた override の
     # モデルID。`<profile_id>:<provider_id>=<model_id>` をカンマ区切りで保持する。
     # 出荷カタログに無いIDはプロセス内登録（vlm_models.register_discovered_vlm_ids）
     # にしか残らないため、これが無いと再起動後に同じIDが非VLM扱いへ戻り、利用者が
     # 明示的に選んだ経路が黙って別の経路へ差し替わる（260922 レビュー指摘）。
     vlm_capable_overrides: str = ""
-    # True のとき、内蔵フォールバックは VERIFIED（実証済み or verified_bindings 収録）
-    # の接続だけを候補にする。既定 False（同一と宣言されていれば未実証でも使う）。
-    strict_identity: bool = False
     # 内蔵経路のモデル ID 上書き。`<profile_id>:<provider_id>=<model_id>` をカンマ区切り。
     # 出荷時の推定 ID が実サービスと違うとき、接続診断で確認しつつここで直せる。
     model_id_overrides: str = ""
@@ -284,6 +303,10 @@ class Vlm:
     # （入力 UI の新設は CUT-2、二次改修の判断に委ねる）。
     # temperature / top_p は None（未設定）を空文字で往復させる。
     custom_system_prompt: str = ""
+    custom_user_prompt: str = ""
+    # Named user-defined prompts. JSON list; `custom_prompt_id` selects one.
+    custom_prompts: str = ""
+    custom_prompt_id: str = ""
     temperature: float | None = None
     top_p: float | None = None
     image_format: str = "auto"
@@ -291,9 +314,6 @@ class Vlm:
 
     def order_list(self) -> list[str]:
         return [p.strip() for p in self.connection_order.split(",") if p.strip()]
-
-    def verified_set(self) -> set[str]:
-        return {t.strip() for t in self.verified_bindings.split(",") if t.strip()}
 
     def model_id_override_map(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -341,7 +361,6 @@ class _VerificationBaseline:
     変えた」を区別するために控える。dataclass のフィールドではないので保存対象外。
     """
     verified_models: dict[str, bool]
-    verified_bindings: frozenset[str]
 
 
 def get_default_config() -> configparser.ConfigParser:
@@ -361,7 +380,11 @@ def get_default_config() -> configparser.ConfigParser:
         'Caption': {'task': 'MORE_DETAILED_CAPTION', 'placement': 'OVERWRITE'},
         'Vlm': {
             'enabled': 'False',
-            'model_profile_id': DEFAULT_VLM_MODEL_PROFILE_ID, 'generation_profile_id': 'default-caption-en',
+            'model_profile_id': '', 'model_connection_id': '', 'route_models': '',
+            'route_display_order': '',
+            'selected_provider_id': '',
+            'selected_model_id': '',
+            'generation_profile_id': 'default-caption-en',
             'execution_mode': 'builtin_fallback', 'selected_connection_id': '',
             'connection_order': DEFAULT_VLM_CONNECTION_ORDER,
             'cloudflare_account_id': '',
@@ -371,10 +394,12 @@ def get_default_config() -> configparser.ConfigParser:
             'markdown': 'disabled', 'prompt_mode': 'standard',
             'max_output_tokens': str(DEFAULT_MAX_OUTPUT_TOKENS),
             'image_max_long_edge': '1536',
-            'verified_bindings': '',
-            'vlm_capable_overrides': '', 'strict_identity': 'False', 'model_id_overrides': '',
+            'vlm_capable_overrides': '', 'model_id_overrides': '',
+            'provider_fallback': 'False',
             # REQ-D5: 未設定の temperature / top_p は空文字（None と等価）
-            'custom_system_prompt': '', 'temperature': '', 'top_p': '',
+            'custom_system_prompt': '', 'custom_user_prompt': '',
+            'custom_prompts': '', 'custom_prompt_id': '',
+            'temperature': '', 'top_p': '',
             'image_format': 'auto', 'image_jpeg_quality': '90',
         },
         'Debug': {'debug_log': 'False'},
@@ -474,6 +499,8 @@ def _get_bool(config: configparser.ConfigParser, section: str, key: str, fallbac
 
 def load_config() -> configparser.ConfigParser:
     """Loads the config.ini file, creating it from defaults if it doesn't exist."""
+    global _CONFIG_LOAD_BROKEN
+    _CONFIG_LOAD_BROKEN = False
     # REQ-B6: save_config / update_model_verification_status と同じロックで読み、
     # 書き込み途中のファイルや read-modify-write の途中を読まないようにする。
     with _CONFIG_LOCK:
@@ -491,6 +518,7 @@ def load_config() -> configparser.ConfigParser:
                 # REQ-4.2 / NFR-11: 解析できなかった原本は、その後の自動保存で上書き
                 # される前に退避する（壊れた INI を利用者が修復できる状態を残す）。
                 _backup_config_file()
+                _CONFIG_LOAD_BROKEN = True
                 return get_default_config()
             # REQ-12.2: a pre-multi-model config has `[Model] verified` and no model_id,
             # so its implicit selection was v0.9. Changing the default must not silently
@@ -649,11 +677,17 @@ def load_settings(config: configparser.ConfigParser) -> AppSettings:
         ),
         language_code=config.get('General', 'language_code', fallback="")
     )
+    # Move old profile-keyed model overrides into route-row selections before any
+    # consumer reads the settings.
+    try:
+        import vlm_config
+        vlm_config.migrate_legacy_model_overrides(settings.vlm)
+    except Exception:
+        pass
     # REQ-B6(b): 保存時に「メモリ側が古いだけか、利用者が意図的に変えたか」を
     # 判別するための基準を控える。dataclass のフィールドではないので保存対象外。
     settings._verification_baseline = _VerificationBaseline(  # type: ignore[attr-defined]
         verified_models=dict(settings.model.verified_models),
-        verified_bindings=frozenset(settings.vlm.verified_set()),
     )
     return settings
 
@@ -664,7 +698,7 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
     g = lambda k, fb: config.get('Vlm', k, fallback=fb)  # noqa: E731
 
     def gb(k: str, fb: bool) -> bool:
-        # 手書き config.ini の [Vlm] enabled / strict_identity が bool として
+        # 手書き config.ini の [Vlm] 真偽値が bool として
         # 解釈できない値でも、gi と同様に既定値へ倒して起動を止めない。
         return _get_bool(config, 'Vlm', k, fb)
 
@@ -674,10 +708,17 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
     return Vlm(
         enabled=gb('enabled', d.enabled),
         model_profile_id=g('model_profile_id', d.model_profile_id),
+        model_connection_id=g('model_connection_id', d.model_connection_id).strip(),
+        route_models=g('route_models', d.route_models),
+        route_display_order=g('route_display_order', d.route_display_order).strip(),
+        selected_provider_id=g('selected_provider_id', d.selected_provider_id).strip(),
+        selected_model_id=g('selected_model_id', d.selected_model_id).strip(),
         generation_profile_id=g('generation_profile_id', d.generation_profile_id),
         execution_mode=g('execution_mode', d.execution_mode).strip().lower() or d.execution_mode,
         selected_connection_id=g('selected_connection_id', d.selected_connection_id),
         connection_order=g('connection_order', d.connection_order),
+        custom_connections_seeded=gb('custom_connections_seeded',
+                                     d.custom_connections_seeded),
         cloudflare_account_id=g('cloudflare_account_id', d.cloudflare_account_id).strip(),
         anthropic_workspace_id=g('anthropic_workspace_id', d.anthropic_workspace_id).strip(),
         language=g('language', d.language),
@@ -688,12 +729,14 @@ def _load_vlm(config: configparser.ConfigParser) -> Vlm:
         prompt_mode=g('prompt_mode', d.prompt_mode),
         max_output_tokens=gi('max_output_tokens', d.max_output_tokens),
         image_max_long_edge=gi('image_max_long_edge', d.image_max_long_edge),
-        verified_bindings=g('verified_bindings', d.verified_bindings),
+        provider_fallback=gb('provider_fallback', d.provider_fallback),
         vlm_capable_overrides=g('vlm_capable_overrides', d.vlm_capable_overrides),
-        strict_identity=gb('strict_identity', d.strict_identity),
         model_id_overrides=g('model_id_overrides', d.model_id_overrides),
         # REQ-D5: 生成プロファイルの詳細設定（手書き値が消費側へ流れるようにする）。
         custom_system_prompt=g('custom_system_prompt', d.custom_system_prompt),
+        custom_user_prompt=g('custom_user_prompt', d.custom_user_prompt),
+        custom_prompts=g('custom_prompts', d.custom_prompts),
+        custom_prompt_id=g('custom_prompt_id', d.custom_prompt_id).strip(),
         temperature=_get_optional_float(config, 'Vlm', 'temperature', d.temperature),
         top_p=_get_optional_float(config, 'Vlm', 'top_p', d.top_p),
         image_format=g('image_format', d.image_format),
@@ -732,6 +775,11 @@ def _merge_unknown_config_entries(config: configparser.ConfigParser) -> bool:
         return False
     if existing.has_option('Model', 'verified'):
         existing.remove_option('Model', 'verified')
+    # REQ-25: 廃止した同一性判定の設定は読み込み時に無視する。保存経路でも
+    # 未知キーとして書き戻さない（残すと「まだ効いている」ように見えるため）。
+    for removed in ('verified_bindings', 'strict_identity'):
+        if existing.has_option('Vlm', removed):
+            existing.remove_option('Vlm', removed)
     for section in existing.sections():
         if not config.has_section(section):
             config.add_section(section)
@@ -741,12 +789,12 @@ def _merge_unknown_config_entries(config: configparser.ConfigParser) -> bool:
     return True
 
 
-def _read_verification_from_disk() -> tuple[dict[str, bool] | None, str | None] | None:
+def _read_verification_from_disk() -> dict[str, bool] | None:
     """書き込み直前の config.ini からモデル検証状態だけを読む（REQ-B6(b)）。
 
     Returns:
-        `(verified_models, verified_bindings)`。それぞれキーが無ければ `None`。
-        ファイルが無い・読めない場合は全体が `None`（ディスク優先を適用しない）。
+        `verified_models`。キーが無ければ `None`。ファイルが無い・読めない場合も
+        `None`（ディスク優先を適用しない）。
     """
     if not CONFIG_PATH.is_file():
         return None
@@ -765,8 +813,7 @@ def _read_verification_from_disk() -> tuple[dict[str, bool] | None, str | None] 
             models = _parse_verified_models(disk)
         except (TypeError, ValueError) as e:
             write_debug_log(f"Model.verified_models could not be read from disk: {e}")
-    bindings = disk.get('Vlm', 'verified_bindings', fallback=None)
-    return models, bindings
+    return models
 
 
 def _merge_verification_state(config: configparser.ConfigParser, settings: AppSettings) -> None:
@@ -783,10 +830,9 @@ def _merge_verification_state(config: configparser.ConfigParser, settings: AppSe
       これにより、ワーカー自身が直前に読み直した上で加えた変更（mem != baseline）も潰れない。
     - baseline が無い（load_settings を通らないで組み立てた設定）場合はディスク優先。
     """
-    disk = _read_verification_from_disk()
-    if disk is None:
+    disk_models = _read_verification_from_disk()
+    if disk_models is None:
         return
-    disk_models, disk_bindings = disk
     baseline = getattr(settings, "_verification_baseline", None)
 
     if disk_models is not None:
@@ -804,17 +850,6 @@ def _merge_verification_state(config: configparser.ConfigParser, settings: AppSe
                     merged_models.pop(model_id, None)
         config.set('Model', 'verified_models',
                    ",".join(f"{model_id}:{flag}" for model_id, flag in merged_models.items()))
-
-    if disk_bindings is not None:
-        memory_bindings = settings.vlm.verified_set()
-        if baseline is None:
-            merged_bindings = {t.strip() for t in disk_bindings.split(",") if t.strip()}
-        else:
-            base_bindings = baseline.verified_bindings
-            merged_bindings = (({t.strip() for t in disk_bindings.split(",") if t.strip()}
-                                - (base_bindings - memory_bindings))
-                               | (memory_bindings - base_bindings))
-        config.set('Vlm', 'verified_bindings', ",".join(sorted(merged_bindings)))
 
 
 def save_config(settings: AppSettings) -> bool:

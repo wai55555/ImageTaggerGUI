@@ -16,20 +16,32 @@ from urllib.parse import urlparse
 
 from PIL import Image
 
+from utils import write_debug_log
 from vlm_connections import VlmConnection, is_local_host
-from vlm_errors import VlmErrorReason, reason_label_key
+from vlm_errors import (
+    VlmErrorReason,
+    is_model_entitlement_block,
+    reason_label_key,
+)
 from vlm_image import ImagePreprocessConfig, prepare_image
+from vlm_model_list import (
+    _extract_catalog,
+    is_cloudflare_connection,
+    model_list_endpoint,
+)
 from vlm_profiles import GenerationProfile, build_system_prompt, build_user_prompt
 from vlm_protocols import (
-    VlmCallSpec, VlmHttpRequest, apply_connection_auth, apply_request_body,
-    default_auth_key, extract_by_path,
-    get_protocol, apply_request_headers,
-)
-from vlm_transport import RawHttpResponse, execute_http
-from vlm_model_list import (
-    _extract_catalog, is_cloudflare_connection, model_list_endpoint,
+    VlmCallSpec,
+    VlmHttpRequest,
+    apply_connection_auth,
+    apply_request_body,
+    apply_request_headers,
+    default_auth_key,
+    extract_by_path,
+    get_protocol,
 )
 from vlm_scrub import strip_url_userinfo
+from vlm_transport import RawHttpResponse, execute_http
 
 # Cloudflare のトークン検証はアカウント ID やモデルに依存しない専用エンドポイント。
 _CLOUDFLARE_TOKEN_VERIFY_URL = "https://api.cloudflare.com/client/v4/user/tokens/verify"
@@ -49,6 +61,12 @@ class DiagStatus(str, Enum):
 # thinking 対応モデルは思考でトークンを食うため、回答が数トークン残る程度は確保する。
 # 「打ち切られた」旨の詳細文にもこの値を差し込むので、名前付き定数にしておく。
 _DIAG_MAX_OUTPUT_TOKENS = 128
+# 128 で打ち切られた場合だけ、推論型 VLM の本文まで確認するために1回だけ
+# 大きな上限で再試行する。通常モデルは1回のままなので診断は速い。
+_DIAG_RETRY_MAX_OUTPUT_TOKENS = 1024
+# Connection/model keys whose retry budget was already exhausted. Re-running the
+# same diagnostic should not spend a second API call again.
+_RETRY_EXHAUSTED: set[tuple[str, str]] = set()
 
 DIAG_ITEM_LABEL_KEYS: dict[str, str] = {
     "URL format": "Diag_Item_Url_Format",
@@ -373,6 +391,7 @@ def _run_lightweight_probe(rep: DiagReport, conn: VlmConnection,
     rep.http_status = raw.status
     provider_detail = _response_error_detail(raw)
     rep.billing_blocked = is_billing_or_credit_block(provider_detail)
+    entitlement_blocked = raw.status == 403 and is_model_entitlement_block(provider_detail)
     if raw.status == 200 and isinstance(raw.json_body, (dict, list)):
         try:
             model_entries = _extract_catalog(raw.json_body, conn.provider_id)
@@ -393,6 +412,14 @@ def _run_lightweight_probe(rep: DiagReport, conn: VlmConnection,
             detail += f": {provider_detail}"
         rep.add("HTTP response", DiagStatus.WARN, detail,
                 detail_key="Diag_D_Billing_Blocked",
+                detail_args={"status": raw.status}, detail_suffix=provider_detail)
+    elif entitlement_blocked:
+        detail = (f"{raw.status} model not available on the current plan "
+                  "(auth was accepted)")
+        if provider_detail:
+            detail += f": {provider_detail}"
+        rep.add("HTTP response", DiagStatus.FAIL, detail,
+                detail_key="Diag_D_Model_Request_Rejected",
                 detail_args={"status": raw.status}, detail_suffix=provider_detail)
     elif raw.status in (401, 403):
         detail = f"{raw.status} auth rejected"
@@ -426,6 +453,12 @@ def _run_lightweight_probe(rep: DiagReport, conn: VlmConnection,
             auth_item.status = DiagStatus.PASS
             auth_item.detail = f"accepted; billing / credits unavailable (server responded {raw.status})"
             auth_item.detail_key = "Diag_D_Auth_Accepted_Billing"
+            auth_item.detail_args = {"status": raw.status}
+        elif entitlement_blocked:
+            auth_item.status = DiagStatus.PASS
+            auth_item.detail = (f"accepted; model not available on the current plan "
+                                f"(server responded {raw.status})")
+            auth_item.detail_key = "Diag_D_Auth_Accepted"
             auth_item.detail_args = {"status": raw.status}
         elif raw.status in (401, 403):
             auth_item.status = DiagStatus.FAIL
@@ -596,20 +629,41 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
         return rep
 
     # 5. Request build
+    prepared = None
+    protocol = None
+
+    def _build_diagnostic_request(max_tokens: int):
+        profile = GenerationProfile(max_output_tokens=max_tokens)
+        call = VlmCallSpec(conn.model_id, build_system_prompt(profile),
+                           build_user_prompt(profile), prepared, profile)
+        request = protocol.build_request(conn.base_url,
+                                         default_auth_key(conn.auth.type, api_key), call)
+        apply_connection_auth(request, conn.auth.type, api_key,
+                              conn.auth.header_name, conn.auth.query_param)
+        apply_request_headers(request, conn.request_headers)
+        apply_request_body(request, conn.request_body)
+        # Connection-specific request_body options must not lower the diagnostic
+        # retry budget back to their saved max_tokens value.
+        target = request.json_body
+        parts = str(protocol.max_tokens_field).split(".")
+        for part in parts[:-1]:
+            child = target.get(part)
+            if not isinstance(child, dict):
+                child = {}
+                target[part] = child
+            target = child
+        target[parts[-1]] = max_tokens
+        return request
+
     try:
         prepared = prepare_image(_tiny_test_image_bytes(), ImagePreprocessConfig(max_long_edge=64))
         # 診断は「200 が返り、テキストが取り出せるか」の確認。長文生成を待つ必要はないので
         # 出力トークンを絞る（既定 1024 のままだと Gemma 等で timeout する）。ただし thinking
         # 対応モデルは思考でトークンを食うので、回答が数トークンは残るよう 128 にする。
-        profile = GenerationProfile(max_output_tokens=_DIAG_MAX_OUTPUT_TOKENS)
-        call = VlmCallSpec(conn.model_id, build_system_prompt(profile), build_user_prompt(profile), prepared, profile)
         protocol = get_protocol(conn.protocol)
         if conn.text_path:
             protocol.default_text_path = conn.text_path
-        req = protocol.build_request(conn.base_url, default_auth_key(conn.auth.type, api_key), call)
-        apply_connection_auth(req, conn.auth.type, api_key, conn.auth.header_name, conn.auth.query_param)
-        apply_request_headers(req, conn.request_headers)
-        apply_request_body(req, conn.request_body)
+        req = _build_diagnostic_request(_DIAG_MAX_OUTPUT_TOKENS)
         rep.add("Request build", DiagStatus.PASS,
                 f"{req.method} {strip_url_userinfo(req.url)}")
     except Exception as e:  # noqa: BLE001 - 診断なので全部拾う
@@ -644,6 +698,7 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
     rep.http_status = raw.status
     provider_detail = _response_error_detail(raw)
     billing_blocked = is_billing_or_credit_block(provider_detail)
+    entitlement_blocked = raw.status == 403 and is_model_entitlement_block(provider_detail)
     rep.billing_blocked = billing_blocked
     if raw.status == 200:
         rep.add("HTTP response", DiagStatus.PASS, "200 OK",
@@ -654,6 +709,14 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
             detail += f": {provider_detail}"
         rep.add("HTTP response", DiagStatus.WARN, detail,
                 detail_key="Diag_D_Billing_Blocked",
+                detail_args={"status": raw.status}, detail_suffix=provider_detail)
+    elif entitlement_blocked:
+        detail = (f"{raw.status} model not available on the current plan "
+                  "(auth was accepted)")
+        if provider_detail:
+            detail += f": {provider_detail}"
+        rep.add("HTTP response", DiagStatus.FAIL, detail,
+                detail_key="Diag_D_Model_Request_Rejected",
                 detail_args={"status": raw.status}, detail_suffix=provider_detail)
     elif raw.status in (401, 403):
         detail = f"{raw.status} auth rejected"
@@ -693,6 +756,12 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
             auth_item.detail = f"accepted; billing / credits unavailable (server responded {raw.status})"
             auth_item.detail_key = "Diag_D_Auth_Accepted_Billing"
             auth_item.detail_args = {"status": raw.status}
+        elif entitlement_blocked:
+            auth_item.status = DiagStatus.PASS
+            auth_item.detail = (f"accepted; model not available on the current plan "
+                                f"(server responded {raw.status})")
+            auth_item.detail_key = "Diag_D_Auth_Accepted"
+            auth_item.detail_args = {"status": raw.status}
         elif raw.status in (401, 403):
             auth_item.status = DiagStatus.FAIL
             auth_item.detail = f"rejected by the server ({raw.status})"
@@ -704,10 +773,46 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
             auth_item.detail_key = "Diag_D_Auth_Accepted"
             auth_item.detail_args = {"status": raw.status}
 
-    ext_status, ext_detail, ext_key, ext_args, ext_suffix = _classify_extraction(
-        raw, protocol, conn.text_path)
-    rep.add("Caption extraction", ext_status, ext_detail,
-            detail_key=ext_key, detail_args=ext_args, detail_suffix=ext_suffix)
+    ext = _classify_extraction(raw, protocol, conn.text_path)
+    # 128 で打ち切られた場合だけ、推論型モデルの本文まで確認するために
+    # 1回だけ大きな上限で再試行する（通常モデルはここを通らない）。
+    retry_key = (conn.connection_id, conn.model_id)
+    if (raw.status == 200 and ext[0] is DiagStatus.WARN
+            and ext[2] == "Diag_D_Extract_Truncated"
+            and retry_key not in _RETRY_EXHAUSTED):
+        try:
+            retry_req = _build_diagnostic_request(_DIAG_RETRY_MAX_OUTPUT_TOKENS)
+            retry_raw = execute_http(
+                retry_req,
+                connect_timeout=min(conn.retry.connect_timeout_s, 10.0),
+                read_timeout=min(conn.retry.read_timeout_s, 30.0),
+                verify_tls=conn.verify_tls)
+        except Exception as e:  # noqa: BLE001 - 再試行失敗は最初の結果を残す
+            write_debug_log(f"vlm diag: extraction retry failed: {type(e).__name__}: {e}")
+            retry_raw = None
+        if isinstance(retry_raw, RawHttpResponse) and retry_raw.status == 200:
+            retry_ext = _classify_extraction(retry_raw, protocol, conn.text_path)
+            if retry_ext[0] is DiagStatus.PASS:
+                ext = retry_ext
+            elif retry_ext[2] == "Diag_D_Extract_Truncated":
+                _RETRY_EXHAUSTED.add(retry_key)
+                detail = (
+                    "response still truncated at diagnostic retry "
+                    f"max_output_tokens={_DIAG_RETRY_MAX_OUTPUT_TOKENS}; endpoint is "
+                    "reachable, but this reasoning VLM consumes the diagnostic budget. "
+                    "Actual generation uses the configured max_output_tokens.")
+                ext = (DiagStatus.WARN, detail,
+                       "Diag_D_Extract_Truncated_Retry",
+                       {"limit": _DIAG_RETRY_MAX_OUTPUT_TOKENS}, "")
+            else:
+                write_debug_log(
+                    "vlm diag: extraction retry did not yield text; keeping the first result")
+        elif isinstance(retry_raw, RawHttpResponse):
+            write_debug_log(
+                f"vlm diag: extraction retry returned HTTP {retry_raw.status}; "
+                "keeping the first result")
+    rep.add("Caption extraction", ext[0], ext[1],
+            detail_key=ext[2], detail_args=ext[3], detail_suffix=ext[4])
 
     # 10. Rate-limit headers（情報表示のみ。無くても正常＝多くの API は付けない。
     # その場合は 429 応答の Retry-After を見て事後クールダウンする。WARN にしない）。

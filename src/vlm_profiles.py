@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import json
+import uuid
 from dataclasses import dataclass, replace
 from enum import Enum
 
@@ -35,12 +37,61 @@ class MarkdownMode(str, Enum):
     ALLOWED = "allowed"
 
 
+def parse_custom_prompts(raw: object) -> list[dict]:
+    """Parse the JSON list of user-defined prompts (unknown fields ignored).
+
+    Each entry is ``{"id", "name", "system_prompt", "user_prompt"}``. Invalid
+    entries are dropped individually so one hand-edited row cannot break the
+    whole list.
+    """
+    if isinstance(raw, str):
+        if not raw.strip():
+            return []
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return []
+    elif isinstance(raw, (list, tuple)):
+        data = list(raw)
+    else:
+        return []
+    if not isinstance(data, (list, tuple)):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id", "")).strip()
+        name = str(item.get("name", "")).strip()
+        if not pid or not name or pid in seen:
+            continue
+        seen.add(pid)
+        out.append({
+            "id": pid,
+            "name": name,
+            "system_prompt": str(item.get("system_prompt", "") or ""),
+            "user_prompt": str(item.get("user_prompt", "") or ""),
+        })
+    return out
+
+
+def custom_prompts_to_json(prompts: list[dict]) -> str:
+    """Serialize custom prompts for config.ini (no literal newlines)."""
+    return json.dumps(list(prompts), ensure_ascii=False, separators=(",", ":"))
+
+
+def new_custom_prompt_id() -> str:
+    return f"prompt-{uuid.uuid4().hex[:10]}"
+
+
 class PromptMode(str, Enum):
     """Captioning prompt family selected by the user."""
 
     STANDARD = "standard"
     DATASET_LONG = "dataset_long"
     SHORT_TAGS = "short_tags"
+    CUSTOM = "custom"
 
 
 # VLM の出力トークン上限。既定値・設定ファイルの初期値・UIの入力範囲・エラー時の
@@ -82,6 +133,8 @@ class GenerationProfile:
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     # 上級者向け: これが空でなければ system プロンプトを完全に置き換える（spec 4.6節）。
     custom_system_prompt: str = ""
+    # PromptMode.CUSTOM の user プロンプト。空欄は標準の user プロンプトへ戻る。
+    custom_user_prompt: str = ""
     # 画像前処理の設定（vlm_image.ImagePreprocessConfig をそのまま持たせず、値だけ）。
     image_max_long_edge: int = 1536
     image_format: str = "auto"  # auto | jpeg | png
@@ -105,6 +158,7 @@ class GenerationProfile:
             max_output_tokens=_clamp_int(data.get("max_output_tokens"), base.max_output_tokens,
                                          lo=MIN_MAX_OUTPUT_TOKENS, hi=MAX_MAX_OUTPUT_TOKENS),
             custom_system_prompt=str(data.get("custom_system_prompt", "") or ""),
+            custom_user_prompt=str(data.get("custom_user_prompt", "") or ""),
             image_max_long_edge=_clamp_int(data.get("image_max_long_edge"), base.image_max_long_edge, lo=256, hi=8192),
             image_format=_norm_image_format(data.get("image_format", base.image_format)),
             image_jpeg_quality=_clamp_int(data.get("image_jpeg_quality"), base.image_jpeg_quality, lo=1, hi=100),
@@ -223,9 +277,17 @@ def _sentence_clause(mode: SentenceMode) -> str:
 
 
 def build_system_prompt(profile: GenerationProfile) -> str:
-    """生成プロファイルから system プロンプトを組み立てる。custom があればそれを優先。"""
-    if profile.custom_system_prompt.strip():
-        return profile.custom_system_prompt.strip()
+    """生成プロファイルから system プロンプトを組み立てる。
+
+    PromptMode.CUSTOM では custom_system_prompt を使う（空欄は標準へ戻す）。
+    それ以外のモードでも、後方互換のため非空の custom_system_prompt を優先する。
+    """
+    custom_system = profile.custom_system_prompt.strip()
+    if profile.prompt_mode is PromptMode.CUSTOM:
+        if custom_system:
+            return custom_system
+    elif custom_system:
+        return custom_system
 
     if profile.prompt_mode is PromptMode.DATASET_LONG:
         parts = [_DATASET_LONG_INSTRUCTION, _language_clause(profile.language)]
@@ -258,7 +320,14 @@ def _language_clause(language: str) -> str:
 
 
 def build_user_prompt(profile: GenerationProfile) -> str:
-    """画像に添える user メッセージ本文。短く固定でよい（詳細指示は system 側）。"""
+    """画像に添える user メッセージ本文。短く固定でよい（詳細指示は system 側）。
+
+    PromptMode.CUSTOM では custom_user_prompt を使う（空欄は標準へ戻す）。
+    """
+    if profile.prompt_mode is PromptMode.CUSTOM:
+        custom_user = profile.custom_user_prompt.strip()
+        if custom_user:
+            return custom_user
     if profile.prompt_mode is PromptMode.DATASET_LONG:
         return "Create a training caption for this image."
     if profile.prompt_mode is PromptMode.SHORT_TAGS:

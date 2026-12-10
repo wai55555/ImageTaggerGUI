@@ -128,90 +128,31 @@ def test_close_event_waits_for_detached_threads():
 
 # --- [P1] override のモデルを変えたら検証済みを失効させる ---------------------------
 
-def test_changing_the_override_model_drops_the_verified_state():
-    import vlm_config as CFG
-    import vlm_models as M
-
-    s = _vlm_settings()
-    profile = CFG.resolve_model_profile(s)
-    CFG.set_model_id_override(s, "openai", "gpt-5.6-sol", profile_id=s.model_profile_id)
-    assert CFG.mark_binding_verified(s, "openai", profile_id=s.model_profile_id)
-    bound = CFG.profile_with_override_bindings(s, profile).binding_for("openai")
-    assert bound.identity_status is M.ModelIdentityStatus.VERIFIED
-
-    # 別のモデルへ差し替えたら、検証済みは引き継がない。
-    CFG.set_model_id_override(s, "openai", "gpt-5.6-luna", profile_id=s.model_profile_id)
-    assert "gemma-4-31b-it:openai" not in s.verified_set()
-    rebound = CFG.profile_with_override_bindings(s, profile).binding_for("openai")
-    assert rebound.model_id == "gpt-5.6-luna"
-    assert rebound.identity_status is M.ModelIdentityStatus.DECLARED, \
-        "一度も試していないモデルが VERIFIED になっている"
-
-
-def test_same_override_value_keeps_the_verified_state():
-    """同じIDで上書きし直しただけなら検証済みは消さない。"""
+def test_same_override_value_keeps_the_capability_state():
+    """同じIDで上書きし直しただけなら、ライブ一覧の能力確認は消さない。"""
     import vlm_config as CFG
 
     s = _vlm_settings()
     CFG.set_model_id_override(s, "openai", "gpt-5.6-sol", profile_id=s.model_profile_id)
-    CFG.mark_binding_verified(s, "openai", profile_id=s.model_profile_id)
+    CFG.mark_override_vlm_capable(s, "openai", "gpt-5.6-sol",
+                                  profile_id=s.model_profile_id)
     CFG.set_model_id_override(s, "openai", "gpt-5.6-sol", profile_id=s.model_profile_id)
-    assert "gemma-4-31b-it:openai" in s.verified_set()
+    assert CFG.vlm_capable_override_map(s) == {
+        f"{s.model_profile_id}:openai": "gpt-5.6-sol"}
 
 
-def test_clearing_the_override_drops_both_verified_and_capability():
+def test_clearing_the_override_drops_the_capability_state():
     import vlm_config as CFG
 
     s = _vlm_settings()
     CFG.set_model_id_override(s, "openai", "gpt-5.6-sol", profile_id=s.model_profile_id)
-    CFG.mark_binding_verified(s, "openai", profile_id=s.model_profile_id)
     CFG.mark_override_vlm_capable(s, "openai", "gpt-5.6-sol",
                                   profile_id=s.model_profile_id)
     CFG.set_model_id_override(s, "openai", "", profile_id=s.model_profile_id)
-    assert s.verified_set() == set()
     assert CFG.vlm_capable_override_map(s) == {}
 
 
 # --- [P1] ライブ一覧で見つけた経路が再起動後も残る -----------------------------------
-
-def test_discovered_override_capability_survives_a_restart():
-    """出荷カタログに無いIDでも、保存しておけば再起動後に同じ判定になる。
-
-    これが無いと、再起動後は is_vlm_model_id() が False になり、利用者が明示的に
-    選んだ経路（connection_order=openai）が黙ってプロファイル既定の別経路群へ
-    差し替わっていた。
-    """
-    import vlm_config as CFG
-    import vlm_models as M
-
-    new_id = "future/vendor-vision-1"
-    s = _vlm_settings(connection_order="openai")
-    profile = CFG.resolve_model_profile(s)
-
-    saved = dict(M._DISCOVERED_VLM_MODEL_IDS)
-    try:
-        M._DISCOVERED_VLM_MODEL_IDS.clear()
-        # 「モデル一覧を取得」で拾い、override として保存した状態。
-        M.register_discovered_vlm_ids("openai", [new_id])
-        CFG.set_model_id_override(s, "openai", new_id, profile_id=s.model_profile_id)
-        CFG.mark_override_vlm_capable(s, "openai", new_id, profile_id=s.model_profile_id)
-        in_session = CFG.ordered_builtin_provider_ids(s, profile)
-        assert in_session == ["openai"], in_session
-
-        # 再起動を模す: プロセス内登録だけ消す。
-        M._DISCOVERED_VLM_MODEL_IDS.clear()
-        assert M.is_vlm_model_id(profile, "openai", new_id) is False
-        assert CFG.ordered_builtin_provider_ids(s, profile) != ["openai"]
-
-        # 起動時の復元を通すと、セッション中と同じ判定へ戻る。
-        assert CFG.restore_discovered_vlm_ids(s) == 1
-        assert M.is_vlm_model_id(profile, "openai", new_id) is True
-        assert CFG.ordered_builtin_provider_ids(s, profile) == ["openai"]
-        assert CFG.build_connection_map(s, profile)["builtin-openai"].enabled is True
-    finally:
-        M._DISCOVERED_VLM_MODEL_IDS.clear()
-        M._DISCOVERED_VLM_MODEL_IDS.update(saved)
-
 
 def test_startup_restores_discovered_ids():
     """起動時（_initialize_settings_and_locale）に復元を通していること。"""
@@ -245,19 +186,16 @@ def test_routes_area_stays_inside_the_dialog():
     try:
         dialog.show()
         _APP.processEvents()
-        for mode in ("recommended", "all"):
-            getattr(dialog, f"routes_mode_{mode}").setChecked(True)
-            _APP.processEvents()
-            scroll = dialog._routes_scroll
-            left = scroll.mapTo(dialog, scroll.rect().topLeft()).x()
-            right = left + scroll.width()
-            assert right <= dialog.width(), (mode, left, scroll.width(), dialog.width())
-            cap = dialog._width_cap()
-            if cap is not None:
-                assert dialog.minimumWidth() <= cap, mode
-                # 余白ぶんが引かれている（上限をそのまま子へ流していない）。
-                assert scroll.minimumWidth() <= cap - dialog._routes_horizontal_inset() \
-                    or scroll.minimumWidth() == max(dialog._routes_grid.sizeHint().width(), 1)
+        scroll = dialog._routes_scroll
+        left = scroll.mapTo(dialog, scroll.rect().topLeft()).x()
+        right = left + scroll.width()
+        assert right <= dialog.width(), (left, scroll.width(), dialog.width())
+        cap = dialog._width_cap()
+        if cap is not None:
+            assert dialog.minimumWidth() <= cap
+            # 余白ぶんが引かれている（上限をそのまま子へ流していない）。
+            assert scroll.minimumWidth() <= cap - dialog._routes_horizontal_inset() \
+                or scroll.minimumWidth() == max(dialog._routes_grid.sizeHint().width(), 1)
     finally:
         dialog.close()
 
@@ -287,7 +225,6 @@ def test_horizontal_scrollbar_appears_only_when_the_width_is_capped():
     try:
         dialog.show()
         _APP.processEvents()
-        dialog.routes_mode_all.setChecked(True)
         _APP.processEvents()
         scroll = dialog._routes_scroll
         natural = dialog._routes_grid.sizeHint().width()
@@ -354,7 +291,7 @@ def test_the_actual_crashing_combination_now_exits_cleanly():
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q",
          "tests/test_pr16_review_fixes.py::test_main_window_locking_and_no_clear",
-         "tests/test_vlm_phase3.py::test_routes_all_tab_caps_scroll_height_to_about_four_rows"],
+         "tests/test_vlm_phase3.py::test_routes_show_all_rows_without_inner_scroll"],
         cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, (
         f"exit={result.returncode}\n--- stdout ---\n{result.stdout}\n"

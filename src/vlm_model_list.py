@@ -62,6 +62,7 @@ class ModelCatalogEntry:
     """モデル一覧の1行と、キャプション用途に必要な能力判定。"""
 
     model_id: str
+    display_name: str = ""
     supports_image_input: bool | None = None
     supports_text_output: bool | None = None
     capability_source: str = ""
@@ -82,9 +83,14 @@ def fetch_model_catalog(conn: VlmConnection, api_key: str | None,
         return raw
     entries = _extract_catalog(raw, conn.provider_id)
     if not entries:
-        return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
-                               "no model ids in response",
-                               message_key="ModelList_No_Model_Ids")
+        if _has_catalog_rows(raw):
+            return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
+                                   "model rows contained no model ids",
+                                   message_key="ModelList_No_Model_Ids")
+        if not _has_known_catalog_envelope(raw):
+            return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
+                                   "no model ids in response",
+                                   message_key="ModelList_No_Model_Ids")
     seen: set[str] = set()
     out: list[ModelCatalogEntry] = []
     for entry in entries:
@@ -139,9 +145,39 @@ def _entry_from_row(provider_id: str, model_id: str, row: dict) -> ModelCatalogE
     # metadata に画像入力があっても、description/task が画像生成・安全性モデルと
     # 明示する場合は caption VLM として扱わない（is_vlm=False を優先）。
     image_input = (("image" in inputs) and is_vlm is not False) if inputs is not None else is_vlm
-    return ModelCatalogEntry(model_id=model_id, supports_image_input=image_input,
+    display = str(row.get("display_name") or row.get("displayName")
+                  or row.get("name") or "").strip()
+    if display.startswith("models/"):
+        display = display[len("models/"):]
+    if display == model_id:
+        display = ""
+    return ModelCatalogEntry(model_id=model_id, display_name=display,
+                             supports_image_input=image_input,
                              supports_text_output=text_output,
                              capability_source=source)
+
+
+def _has_catalog_rows(body) -> bool:
+    """True when the response contains at least one object-shaped model row."""
+    if isinstance(body, list):
+        return any(isinstance(row, dict) for row in body)
+    if not isinstance(body, dict):
+        return False
+    return any(
+        isinstance(rows, list) and any(isinstance(row, dict) for row in rows)
+        for rows in (body.get("data"), body.get("models"), body.get("result"))
+        if isinstance(rows, list)
+    )
+
+
+def _has_known_catalog_envelope(body) -> bool:
+    """Distinguish a valid empty list from an unrecognised response shape."""
+    if isinstance(body, list):
+        return True
+    if not isinstance(body, dict):
+        return False
+    return any(isinstance(body.get(key), list)
+               for key in ("data", "models", "result"))
 
 
 def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:

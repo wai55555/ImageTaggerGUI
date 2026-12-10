@@ -72,7 +72,7 @@ PixAI Tagger v0.9は13,461タグ、v1.0は30,877タグに対応しています�
 ![](https://raw.githubusercontent.com/wai55555/ImageTaggerGUI/refs/heads/main/sample/vlm_setting_01.webp)
 
 - **ネットワークVLMによる自然言語キャプション**: モデル選択欄の隣にある「VLM接続を使う」チェックを入れると、生成をローカルモデルからVLM（Vision-Language Model）へ切り替え、各画像に詳細な英語キャプションを付けます。学習用データセットの説明文に向いています。既定はOFFで、通常のタグ付けには影響しません。
-- **内蔵サービスと同一モデルフォールバック**: Gemini API・OpenRouter・Cloudflare・Groq・NVIDIA NIM・Hugging Face・Vercel AI Gateway・OpenAI・Anthropic・xAI Grokを利用できます。あるサービスが拒否・レート制限された場合、*同じ*モデルを提供する次のサービスへ自動で切り替えます。別モデルへ勝手に乗り換えることはありません。
+- **内蔵サービスと任意のプロバイダー切替**: Gemini API・OpenRouter・Cloudflare・Groq・NVIDIA NIM・Hugging Face・Vercel AI Gateway・OpenAI・Anthropic・xAI Grokを利用できます。既定では最初の適格な経路だけを使い、その接続内で再試行します。VLM 設定で「失敗時に同じプロファイルの別プロバイダーへ切り替える」を有効にすると、設定した経路を順に試します（有効な有料経路は課金される場合があります）。モデルの選択肢は各プロバイダーが公開するライブ一覧に従います。同梱 JSON カタログは表示名とプロバイダー別 ID の束ねの補助にだけ使います。
 - **カスタム接続**: Ollama・LM Studio・llama.cpp・vLLM などローカルサーバーを含む、OpenAI 互換エンドポイントを追加できます。
 - **キーは `config.ini` に置きません**: VLM設定ダイアログでAPIキーを登録すると、実リクエスト1回で検証し、OSのキーリング（または `.env` ファイル / 環境変数）に保存します。
 - **選択した経路を使用**: 有効化して並べた認証済み経路だけを順に試します。API料金・無料枠・レート制限は各サービスの条件に従い、アプリはどの経路も無料とは判定しません。詳細度・文数・キャラクター名の扱い・Markdownを調整でき、生成キャプションは既存`.txt`と組み合わせられます（前に追加／後に追加／上書き。タグ出力と同じ）。

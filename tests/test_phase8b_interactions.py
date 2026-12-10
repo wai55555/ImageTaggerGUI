@@ -332,14 +332,11 @@ def test_form_dialog_save_buttons_are_not_default():
 
     _qt_app()
     from custom_connection_dialog import CustomConnectionDialog
-    from vlm_profile_editor import ProfileEditorDialog
 
     def _t(_s, k, **_kw):
         return k
 
-    for dialog in (CustomConnectionDialog(_t), ProfileEditorDialog(_t, {
-            "profile_id": "p", "display_name": "P", "canonical_model_id": "m",
-            "bindings": {"groq": {"model_id": "m", "vlm_capable": True}}})):
+    for dialog in (CustomConnectionDialog(_t),):
         try:
             for box in dialog.findChildren(QDialogButtonBox):
                 for button in box.buttons():

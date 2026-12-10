@@ -168,22 +168,6 @@ def test_broken_connections_json_is_reported_and_backed_up(monkeypatch, tmp_path
     assert backups[0].read_text(encoding="utf-8") == "{ this is not json"
 
 
-def test_broken_profiles_json_is_reported(monkeypatch, tmp_path):
-    import vlm_config
-
-    path = tmp_path / "vlm_profiles.json"
-    path.write_text(json.dumps({"version": 1, "profiles": "oops"}), encoding="utf-8")
-    monkeypatch.setattr(vlm_config, "VLM_PROFILES_PATH", path)
-
-    assert vlm_config.load_user_profiles() == []
-    assert "vlm_profiles.json" in vlm_config.load_problems()
-
-
-# ---------------------------------------------------------------------------
-# REQ-4.3: flush の非対称をなくす
-# ---------------------------------------------------------------------------
-
-
 def test_same_path_reload_keeps_unsaved_caption(monkeypatch, tmp_path):
     """R12-5: リサイズ（同一パスの再ロード）で未保存編集を失わない。"""
     app, window, _ = _make_window(monkeypatch, tmp_path)

@@ -412,5 +412,31 @@ BUILTIN_SECRET_REFS: dict[str, str] = {
 }
 
 
+# Preferred order for the settings route list: vendor-direct APIs first, then
+# aggregators, then free-tier/specialized providers. The runtime order is still
+# controlled by the user's connection_order; this only decides the initial
+# display order (and the order of rows the user has not reordered).
+DEFAULT_BUILTIN_DISPLAY_ORDER: tuple[str, ...] = (
+    "gemini",
+    "openai",
+    "anthropic",
+    "xai",
+    "openrouter",
+    "vercel",
+    "cloudflare",
+    "groq",
+    "nvidia",
+    "huggingface",
+)
+
+
+def builtin_display_order() -> list[str]:
+    """Default display order, including any future template providers."""
+    known = [t["provider_id"] for t in BUILTIN_CONNECTION_TEMPLATES]
+    out = [p for p in DEFAULT_BUILTIN_DISPLAY_ORDER if p in known]
+    out.extend(p for p in known if p not in out)
+    return out
+
+
 def default_builtin_connections() -> list[VlmConnection]:
     return [VlmConnection.from_mapping(t) for t in BUILTIN_CONNECTION_TEMPLATES]
