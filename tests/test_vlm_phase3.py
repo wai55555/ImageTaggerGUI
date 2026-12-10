@@ -1053,3 +1053,38 @@ def test_fetch_status_marks_missing_current_model_unlisted(monkeypatch):
         assert "Settings_Route_FetchModels_Exact" not in status
     finally:
         dlg.close()
+
+
+def test_preview_save_after_last_preset_delete_does_not_recreate(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    import app_settings as A
+    import vlm_profiles
+    from vlm_prompt_preview import build_prompt_preview
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    parent = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    preview_dlg = None
+    try:
+        pid = parent._save_custom_prompt_preset(None, "Only", "S", "U")
+        preview_dlg = VlmPromptPreviewDialog(
+            build_prompt_preview(parent._current_generation_profile()),
+            lambda sec, key, **kw: key, parent,
+            on_save=parent._save_custom_prompt_preset,
+            on_delete=parent._delete_custom_prompt,
+            custom_prompts=parent._custom_prompt_list(),
+            selected_prompt_id=pid)
+        monkeypatch.setattr(QMessageBox, "question",
+                            lambda *a, **k: QMessageBox.StandardButton.Yes)
+        preview_dlg._delete_preset()
+        assert s.vlm.prompt_mode == "standard"
+        assert vlm_profiles.parse_custom_prompts(s.vlm.custom_prompts) == []
+        preview_dlg._save_custom_prompts()
+        assert s.vlm.prompt_mode == "standard"
+        assert vlm_profiles.parse_custom_prompts(s.vlm.custom_prompts) == []
+    finally:
+        if preview_dlg is not None:
+            preview_dlg.close()
+        parent.close()

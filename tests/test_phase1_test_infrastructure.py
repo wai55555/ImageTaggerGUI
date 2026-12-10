@@ -486,7 +486,7 @@ def test_vlm_prompt_preview_clears_edits_after_deleting_the_last_preset():
         assert dialog.system_edit.toPlainText() == ""
         assert dialog.user_edit.toPlainText() == ""
         dialog._save_custom_prompts()
-        assert saved[-1][2:] == ("", "")
+        assert saved == []
     finally:
         dialog.close()
 

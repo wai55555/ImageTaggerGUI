@@ -314,6 +314,12 @@ class VlmPromptPreviewDialog(QDialog):
         if self._on_save is None:
             return
         preset = self._current_preset()
+        if (preset is None
+                and not self.system_edit.toPlainText().strip()
+                and not self.user_edit.toPlainText().strip()):
+            # Deleting the last preset leaves an empty editor. Do not turn a
+            # subsequent Save into a new empty preset.
+            return
         name = self.preset_name_edit.text().strip() or self._t(
             "Vlm", "CustomPrompt_DefaultName")
         saved_id = self._on_save(
