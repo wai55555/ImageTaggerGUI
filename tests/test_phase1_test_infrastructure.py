@@ -462,7 +462,7 @@ def test_vlm_prompt_preview_dialog_shows_the_selected_preset_name():
         dialog.close()
 
 
-def test_vlm_prompt_preview_clears_edits_after_deleting_the_last_preset():
+def test_vlm_prompt_preview_clears_edits_after_deleting_the_last_preset(monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
     from locale_manager import LocaleManager
@@ -479,8 +479,8 @@ def test_vlm_prompt_preview_clears_edits_after_deleting_the_last_preset():
                          "system_prompt": "S", "user_prompt": "U"}],
         selected_prompt_id="p1")
     try:
-        QMessageBox.question = staticmethod(
-            lambda *a, **k: QMessageBox.StandardButton.Yes)
+        monkeypatch.setattr(QMessageBox, "question",
+                            lambda *a, **k: QMessageBox.StandardButton.Yes)
         dialog._delete_preset()
         assert dialog._custom_prompts == []
         assert dialog.system_edit.toPlainText() == ""

@@ -203,8 +203,12 @@ def reason_from_provider_code(code: str, message: str = "") -> VlmErrorReason | 
     コードが主、文言は明確な句だけを補助に使う（誤分類を避ける）。
     """
     low_code = str(code or "").strip().lower()
-    if low_code.isdigit() and int(low_code) == 429:
-        return VlmErrorReason.RATE_LIMITED
+    if low_code.isdigit():
+        numeric_status = int(low_code)
+        if numeric_status == 429:
+            return VlmErrorReason.RATE_LIMITED
+        if numeric_status in (401, 403):
+            return VlmErrorReason.AUTH_ERROR
     if low_code not in _RATE_LIMIT_CODES and is_model_entitlement_block(message):
         return VlmErrorReason.MODEL_UNSUPPORTED
     if low_code in _RATE_LIMIT_CODES:

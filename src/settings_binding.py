@@ -39,7 +39,7 @@ class SettingsBinding:
         if self.mw.central_widget.currentWidget() == self.mw.main_view_widget and not self.mw.isMaximized() and not self.mw.isMinimized():
             self.mw.settings.window.geometry = f"{self.mw.width()}x{self.mw.height()}+{self.mw.x()}+{self.mw.y()}"
 
-        save_config(self.mw.settings)
+        return save_config(self.mw.settings)
 
     def create_slider_group(self, layout: QGridLayout, section: str, min_val: float, max_val: float, step: float, keys: Mapping[str, int]):
         """Creates a labeled slider and connects it to the settings object."""

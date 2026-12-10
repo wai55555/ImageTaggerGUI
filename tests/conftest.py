@@ -275,3 +275,18 @@ def pytest_collection_modifyitems(config, items):
     if not seed:
         return
     random.Random(seed).shuffle(items)
+
+
+@pytest.fixture(autouse=True)
+def _reset_diagnostic_retry_state():
+    import vlm_diagnostics
+    vlm_diagnostics._RETRY_EXHAUSTED.clear()
+    yield
+    vlm_diagnostics._RETRY_EXHAUSTED.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_config_load_broken_flag():
+    """A broken-config test must not leak its flag into later tests."""
+    yield
+    app_settings._CONFIG_LOAD_BROKEN = False

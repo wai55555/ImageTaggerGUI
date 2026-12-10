@@ -170,3 +170,15 @@ def test_seed_marker_is_independent_of_config_save(monkeypatch, tmp_path):
     assert vlm_config.save_custom_connections([]) is True
     assert vlm_config.ensure_seed_custom_connection(Vlm()) is True
     assert vlm_config.load_custom_connections() == []
+
+
+def test_automatic_save_is_blocked_for_broken_config(monkeypatch, tmp_path):
+    import app_settings
+    config = tmp_path / "config.ini"
+    config.write_text("broken", encoding="utf-8")
+    monkeypatch.setattr(app_settings, "CONFIG_PATH", config)
+    app_settings._CONFIG_LOAD_BROKEN = True
+    settings = app_settings.load_settings(app_settings.get_default_config())
+    assert app_settings.save_config(settings) is False
+    assert config.read_text(encoding="utf-8") == "broken"
+    assert app_settings.save_config(settings, allow_broken=True) is True

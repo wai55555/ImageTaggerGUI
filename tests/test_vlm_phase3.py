@@ -1155,3 +1155,45 @@ def test_clearing_the_legacy_route_model_does_not_restore_it_as_primary(
     assert reloaded.vlm.model_connection_id == ""
     assert reloaded.vlm.selected_model_id == ""
     assert "builtin-gemini" not in vlm_config.route_model_map(reloaded.vlm)
+
+
+def test_deleting_unselected_last_preset_keeps_custom_text(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.prompt_mode = "custom"
+    s.vlm.custom_prompt_id = ""
+    s.vlm.custom_system_prompt = "KEEP"
+    s.vlm.custom_user_prompt = "KEEP U"
+    s.vlm.custom_prompts = vlm_profiles.custom_prompts_to_json([
+        {"id": "a", "name": "A", "system_prompt": "A", "user_prompt": "U"},
+    ])
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert dlg._delete_custom_prompt("a") is True
+        assert s.vlm.prompt_mode == "custom"
+        assert s.vlm.custom_system_prompt == "KEEP"
+        assert s.vlm.custom_user_prompt == "KEEP U"
+    finally:
+        dlg.close()
+
+
+def test_uncommitted_model_draft_is_not_visible_to_generation(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._set_route_model("builtin-gemini", "gemini-b")
+        assert s.vlm.selected_model_id == "gemini-a"
+        dlg._on_save()
+    finally:
+        dlg.close()
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.selected_model_id == "gemini-b"

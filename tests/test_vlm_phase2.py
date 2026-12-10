@@ -1009,8 +1009,7 @@ def test_diagnostics_does_not_retry_an_exhausted_model_again(monkeypatch):
 
     cf = VlmConnection(
         "retry-exhausted-test", "Cloudflare", ConnectionKind.BUILTIN,
-        "openai_chat_completions",
-        "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1",
+        "openai_chat_completions", "http://127.0.0.1:9/v1",
         "@cf/thinkingmachines/inkling-2-small",
         auth=AuthSpec(type="bearer", secret_ref="x"),
         provider_id="cloudflare")
@@ -1120,3 +1119,26 @@ def test_diagnostic_retry_keeps_1024_despite_connection_request_body(monkeypatch
     monkeypatch.setattr(D, "execute_http", _fake)
     D.diagnose(conn, api_key="key", do_live_request=True)
     assert seen == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+
+
+def test_invalid_model_rows_and_non_string_ids_fail_fetch(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+    for body in ({"data": ["model-a", None]}, {"data": [{"id": 123}]}):
+        monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+        assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
+
+
+def test_all_filtered_rows_are_a_successful_empty_list(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+    body = {"models": [{"name": "models/text-only",
+                        "supportedGenerationMethods": ["countTokens"]}]}
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+    assert L.fetch_model_catalog(conn, None) == []

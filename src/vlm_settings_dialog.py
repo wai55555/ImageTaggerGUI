@@ -176,6 +176,10 @@ class VlmSettingsDialog(QDialog):
         self._config_load_broken = app_settings.config_load_was_broken()
         self._legacy_profile_id = ""
         self._legacy_selection: tuple[str, str] | None = None
+        self._draft_models = vlm_config.route_model_map(self._vlm)
+        self._draft_primary_cid = str(self._vlm.model_connection_id or "")
+        self._draft_primary_model = str(self._vlm.selected_model_id or "")
+        self._draft_primary_provider = str(self._vlm.selected_provider_id or "")
         self._vlm_before_dialog = dataclasses.replace(self._vlm)
         self._dialog_saved = False
         self._immediate_settings_saved = False
@@ -429,11 +433,10 @@ class VlmSettingsDialog(QDialog):
     )
 
     def _route_model(self, cid: str) -> str:
-        rows = vlm_config.route_model_map(self._vlm)
-        if cid in rows:
-            return rows[cid]
-        if cid == self._vlm.model_connection_id:
-            return str(self._vlm.selected_model_id or "").strip()
+        if cid in self._draft_models:
+            return self._draft_models[cid]
+        if cid == self._draft_primary_cid:
+            return self._draft_primary_model
         return ""
 
     def _set_route_model(self, cid: str, model_id: str) -> None:
@@ -449,18 +452,21 @@ class VlmSettingsDialog(QDialog):
         combo.setCurrentText(model_id)
         combo.blockSignals(False)
         r["conn"].model_id = model_id
-        primary = str(self._vlm.model_connection_id or "")
+        if model_id:
+            self._draft_models[cid] = model_id
+        else:
+            self._draft_models.pop(cid, None)
+        primary = self._draft_primary_cid
         if model_id and (not primary or primary == cid):
-            self._vlm.model_connection_id = cid
-            self._vlm.selected_model_id = model_id
-            self._vlm.selected_provider_id = r["conn"].provider_id
-            self._vlm.model_profile_id = ""
+            self._draft_primary_cid = cid
+            self._draft_primary_model = model_id
+            self._draft_primary_provider = r["conn"].provider_id
             self._legacy_profile_id = ""
             self._legacy_selection = None
         elif primary == cid and not model_id:
-            self._vlm.selected_model_id = ""
-            self._vlm.selected_provider_id = ""
-            self._vlm.model_connection_id = ""
+            self._draft_primary_cid = ""
+            self._draft_primary_model = ""
+            self._draft_primary_provider = ""
         self._refresh_route_status(cid)
         self._relayout_routes()
 
@@ -591,7 +597,7 @@ class VlmSettingsDialog(QDialog):
         # A successful fetch is authoritative even when it contains no VLM rows.
         # Save the empty list too, keep the selected id, and let the route/picker
         # show it as unlisted.
-        vlm_models.set_live_models(provider_id, vlm_entries)
+        cache_saved = vlm_models.set_live_models(provider_id, vlm_entries)
         if vlm_ids:
             vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
         if not vlm_ids:
@@ -615,6 +621,8 @@ class VlmSettingsDialog(QDialog):
             else:
                 status += " — " + self._t("Vlm", "Settings_Model_Unlisted",
                                           name=current)
+        if cache_saved is False:
+            status += " — " + self._t("Vlm", "Settings_Route_FetchModels_CacheFailed")
         self._set_route_status(r, status)
 
     def _ml_cleanup(self) -> None:
@@ -703,6 +711,11 @@ class VlmSettingsDialog(QDialog):
         self._routes_scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOn if capped_width < natural_width
             else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if capped_width < natural_width:
+            # The horizontal bar consumes viewport height; reserve its height so
+            # the last row remains reachable on short screens.
+            extra = self._routes_scroll.horizontalScrollBar().sizeHint().height()
+            self._routes_scroll.setFixedHeight(max(capped_height, 1) + extra)
         QTimer.singleShot(0, self._sync_min_width_to_content)
 
     def _routes_horizontal_inset(self) -> int:
@@ -767,9 +780,10 @@ class VlmSettingsDialog(QDialog):
             self._legacy_selection = legacy
             if legacy is not None:
                 cid, model_id = legacy
-                self._vlm.model_connection_id = cid
-                self._vlm.selected_provider_id = vlm_config._builtin_connection_provider(cid)
-                self._vlm.selected_model_id = model_id
+                self._draft_primary_cid = cid
+                self._draft_primary_model = model_id
+                self._draft_primary_provider = vlm_config._builtin_connection_provider(cid)
+                self._draft_models[cid] = model_id
         self._rebuild_routes()
 
         self.mode_builtin.setChecked(self._vlm.execution_mode != "custom_single")
@@ -951,7 +965,7 @@ class VlmSettingsDialog(QDialog):
                 # Deleting a non-selected preset must not rewrite the selected
                 # preset or the prompt mode.
                 selected = self._vlm.custom_prompt_id
-        else:
+        elif was_selected:
             self._vlm.custom_prompt_id = ""
             self._vlm.custom_system_prompt = ""
             self._vlm.custom_user_prompt = ""
@@ -1288,6 +1302,7 @@ class VlmSettingsDialog(QDialog):
         """
         account_changed = str(getattr(self._vlm, "cloudflare_account_id", "") or "") != account_id
         self._vlm.cloudflare_account_id = account_id
+        self._vlm_before_dialog.cloudflare_account_id = account_id
         if account_changed:
             # The previous account's model list is not evidence for the new account.
             vlm_models.clear_live_models("cloudflare")
@@ -1301,6 +1316,7 @@ class VlmSettingsDialog(QDialog):
     def _on_anthropic_workspace_saved(self, workspace_id: str) -> None:
         """検証に使えた任意のWorkspace IDを保存する。空は単一Workspaceキーを表す。"""
         self._vlm.anthropic_workspace_id = workspace_id
+        self._vlm_before_dialog.anthropic_workspace_id = workspace_id
         self._persist_immediate_settings()
 
     def _set_diag_buttons_enabled(self, enabled: bool) -> None:
@@ -1453,7 +1469,7 @@ class VlmSettingsDialog(QDialog):
         enabled_cids = [
             cid for cid in self._route_order
             if self._route_rows[cid]["enabled"].isChecked()]
-        primary_cid = str(v.model_connection_id or "")
+        primary_cid = str(self._draft_primary_cid or "")
         if (primary_cid not in row_models or primary_cid not in enabled_cids):
             # A disabled route cannot remain the default generation route.
             primary_cid = next((cid for cid in enabled_cids if cid in row_models), "")
@@ -1505,7 +1521,8 @@ class VlmSettingsDialog(QDialog):
         saved = vlm_config.save_settings_transaction(
             self._custom_connections,
             config_path=app_settings.CONFIG_PATH,
-            save_config_callback=lambda: app_settings.save_config(self._settings),
+            save_config_callback=lambda: app_settings.save_config(
+                self._settings, allow_broken=True),
         )
         if not saved:
             # ファイル側はトランザクションが巻き戻す。メモリ側も同じ状態へ戻す。

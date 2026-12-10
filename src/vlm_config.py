@@ -83,7 +83,12 @@ def _reader_accepts(raw: bytes, *, expected_version: int, list_key: str) -> bool
         except (TypeError, ValueError):
             return False
     entries = data.get(list_key)
-    return isinstance(entries, list)
+    if not isinstance(entries, list):
+        return False
+    if list_key == "connections" and entries:
+        return any(isinstance(entry, dict) and entry.get("connection_id")
+                   for entry in entries)
+    return True
 
 
 def _backup_unreadable(path: Path, *, expected_version: int, list_key: str) -> bool:
@@ -189,7 +194,7 @@ def save_custom_connections(connections: list[dict]) -> bool:
         os.replace(tmp, VLM_CONNECTIONS_PATH)
         _clear_problem(VLM_CONNECTIONS_PATH.name)
         return True
-    except (OSError, TypeError, ValueError) as e:
+    except (OSError, TypeError, ValueError, UnicodeEncodeError) as e:
         write_debug_log(f"vlm_config: cannot write {VLM_CONNECTIONS_PATH.name}: {e}")
         return False
     finally:
@@ -305,6 +310,10 @@ def ensure_seed_custom_connection(vlm_settings) -> bool:
         vlm_settings.custom_connections_seeded = True
         return True
     existed = VLM_CONNECTIONS_PATH.exists()
+    try:
+        snapshot = (existed, VLM_CONNECTIONS_PATH.read_bytes() if existed else b"")
+    except OSError:
+        snapshot = (existed, b"")
     existing = load_custom_connections()
     # Do not overwrite a file that failed to parse; the user may still repair it.
     if VLM_CONNECTIONS_PATH.name in load_problems():
@@ -315,11 +324,7 @@ def ensure_seed_custom_connection(vlm_settings) -> bool:
         return True
     if save_custom_connections([dict(SEED_CUSTOM_CONNECTION)]):
         if not _write_seed_marker():
-            if not existed:
-                try:
-                    VLM_CONNECTIONS_PATH.unlink()
-                except OSError:
-                    pass
+            _restore_file(VLM_CONNECTIONS_PATH, snapshot)
             return False
         vlm_settings.custom_connections_seeded = True
         return True
@@ -391,9 +396,15 @@ def _profile_from_selection(connection_id: str, model_id: str,
             candidate = model_id
         if not candidate:
             continue
-        listed = any(vlm_models._live_model_key(getattr(m, "model_id", m))
-                     == vlm_models._live_model_key(candidate)
-                     for m in vlm_models.live_models(other_provider))
+        live_ids = [str(getattr(m, "model_id", m)).strip()
+                    for m in vlm_models.live_models(other_provider)]
+        if equivalents:
+            listed = any(vlm_models._live_model_key(value)
+                         == vlm_models._live_model_key(candidate)
+                         for value in live_ids)
+        else:
+            # Without an equivalence row only the exact id is a fallback.
+            listed = candidate in live_ids
         # An unfetched provider is unknown, not absent (H-1): keep the mapped id
         # as a runtime candidate. If its list is loaded and lacks the id, exclude it.
         if listed or not vlm_models.live_models_loaded(other_provider):
@@ -438,8 +449,8 @@ def route_model_map(vlm_settings) -> dict[str, str]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {str(k).strip(): str(v).strip() for k, v in data.items()
-            if str(k).strip() and str(v).strip()}
+    return {str(k).strip(): v.strip() for k, v in data.items()
+            if str(k).strip() and isinstance(v, str) and v.strip()}
 
 
 def set_route_model(vlm_settings, connection_id: str, model_id: str) -> None:
@@ -503,22 +514,21 @@ def migrate_legacy_model_overrides(vlm_settings) -> bool:
         enabled_order = [p.strip() for p in
                          str(getattr(vlm_settings, "connection_order", "") or "").split(",")
                          if p.strip()]
-        for provider in enabled_order:
-            cid = _builtin_connection_id(provider)
-            if cid and cid in rows:
-                vlm_settings.model_connection_id = cid
-                vlm_settings.selected_provider_id = provider
-                vlm_settings.selected_model_id = rows[cid]
-                break
-    # Prefer the old profile's frozen binding for the primary route even when the
-    # migrated override belongs to a disabled route. Only clear the legacy id once
-    # a primary selection has actually been restored.
-    if (not str(getattr(vlm_settings, "model_connection_id", "") or "").strip()
-            and legacy_selection is not None):
-        connection_id, model_id = legacy_selection
-        vlm_settings.model_connection_id = connection_id
-        vlm_settings.selected_provider_id = _builtin_connection_provider(connection_id)
-        vlm_settings.selected_model_id = model_id
+        # The old profile's frozen binding is the intended primary; only use a
+        # migrated secondary override when no legacy binding can be restored.
+        if legacy_selection is not None:
+            connection_id, model_id = legacy_selection
+            vlm_settings.model_connection_id = connection_id
+            vlm_settings.selected_provider_id = _builtin_connection_provider(connection_id)
+            vlm_settings.selected_model_id = model_id
+        else:
+            for provider in enabled_order:
+                cid = _builtin_connection_id(provider)
+                if cid and cid in rows:
+                    vlm_settings.model_connection_id = cid
+                    vlm_settings.selected_provider_id = provider
+                    vlm_settings.selected_model_id = rows[cid]
+                    break
     if (not unmigrated
             and str(getattr(vlm_settings, "model_connection_id", "") or "").strip()):
         vlm_settings.model_profile_id = ""

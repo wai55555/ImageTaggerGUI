@@ -37,6 +37,7 @@ _REJECTION_HINTS = {
     "custom_connection_disabled": "custom connection is disabled; enable it in custom connection settings",
     "custom_connection_no_auth": "custom connection requires a credential; enter an API key or change auth type to None",
     "no_verified_candidate": "no eligible VLM route is available; check model IDs, API keys, and enabled routes",
+    "selected_connection_not_candidate": "the selected connection is not an eligible route; choose a different route or re-enable it",
 }
 
 # 拒否理由コード → 表示用の翻訳キー（[Vlm] セクション）。理由コード自体は
@@ -47,6 +48,7 @@ REJECTION_REASON_KEYS = {
     "custom_connection_disabled": "Reject_Custom_Connection_Disabled",
     "custom_connection_no_auth": "Reject_Custom_Connection_No_Auth",
     "no_verified_candidate": "Reject_No_Verified_Candidate",
+    "selected_connection_not_candidate": "Reject_Selected_Connection_Not_Candidate",
 }
 _REJECTION_FALLBACK_KEY = "Reject_Unknown"
 

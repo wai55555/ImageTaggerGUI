@@ -183,6 +183,13 @@ class VlmCaptionWorker(QObject):
         # REQ-23: 切替設定がオフ（既定）なら、実行に使う候補列は先頭の1件だけに
         # する。その接続内の再試行は VlmExecutor が従来どおり行う。クールダウン等の
         # 実行時判定は画像ごとのままで、ここでは絞り込みの対象にしない。
+        if (policy.allow_provider_fallback
+                and policy.execution_mode is ExecutionMode.BUILTIN_FALLBACK):
+            selected = vlm_config.selection_for_settings(vlm)
+            selected_cid = selected[0] if selected is not None else ""
+            if selected_cid in candidates.connection_ids:
+                candidates.connection_ids = [selected_cid] + [
+                    cid for cid in candidates.connection_ids if cid != selected_cid]
         if (not policy.allow_provider_fallback
                 and policy.execution_mode is ExecutionMode.BUILTIN_FALLBACK):
             # Off means "retry only the selected connection". Never fall through to
@@ -191,6 +198,8 @@ class VlmCaptionWorker(QObject):
             selected_cid = selected[0] if selected is not None else ""
             candidates.connection_ids = (
                 [selected_cid] if selected_cid in candidates.connection_ids else [])
+            if not candidates.connection_ids:
+                candidates.rejected_reason = "selected_connection_not_candidate"
         executor = VlmExecutor(connections, vlm_secrets.get_secret, stop_checker=self.is_stopped,
                                on_attempt_start=self._on_attempt_start)
         image_cfg = ImagePreprocessConfig(

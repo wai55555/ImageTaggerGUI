@@ -234,9 +234,9 @@ def test_settings_picker_selects_connection_model_pair(monkeypatch) -> None:
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
         dlg._set_route_model("builtin-gemini", "gemini-b")
-        assert dlg._vlm.model_connection_id == "builtin-gemini"
-        assert dlg._vlm.selected_model_id == "gemini-b"
-        assert dlg._vlm.model_profile_id == ""
+        assert dlg._draft_primary_cid == "builtin-gemini"
+        assert dlg._draft_primary_model == "gemini-b"
+        assert dlg._legacy_profile_id == ""
         dlg._on_save()
         assert dlg._dialog_saved is True
         reloaded = app_settings.load_settings(app_settings.load_config())
@@ -546,8 +546,8 @@ def test_dialog_has_no_profile_picker_and_route_rows_own_models() -> None:
         assert not hasattr(dlg, "profile_combo")
         dlg._set_route_model("builtin-openrouter", "google/model-b")
         dlg._route_rows["builtin-openrouter"]["enabled"].setChecked(True)
-        assert dlg._vlm.model_connection_id == "builtin-openrouter"
-        assert dlg._vlm.selected_model_id == "google/model-b"
+        assert dlg._draft_primary_cid == "builtin-openrouter"
+        assert dlg._draft_primary_model == "google/model-b"
         dlg._on_save()
         reloaded = app_settings.load_settings(app_settings.load_config())
         assert reloaded.vlm.model_connection_id == "builtin-openrouter"
@@ -854,3 +854,44 @@ def test_legacy_primary_survives_when_migrated_override_is_on_a_disabled_route()
     assert s.selected_model_id == "gemma-4-26b-a4b-it"
     assert vlm_config.selection_for_settings(s) == (
         "builtin-gemini", "gemma-4-26b-a4b-it")
+
+
+def test_free_selected_matches_bare_but_paid_does_not_match_free():
+    M.set_live_models("openrouter", [M.LiveModel("vendor/x:free")])
+    assert M.is_live_model("openrouter", "vendor/x:free") is True
+    assert M.is_live_model("openrouter", "vendor/x") is False
+    M.set_live_models("openrouter", [M.LiveModel("vendor/x")])
+    assert M.is_live_model("openrouter", "vendor/x:free") is True
+
+
+def test_no_table_fallback_does_not_use_a_free_only_listing_for_paid_id():
+    M.set_live_models("gemini", [M.LiveModel("future/model")])
+    M.set_live_models("openrouter", [M.LiveModel("future/model:free")])
+    s = _settings("builtin-gemini", "future/model", "gemini,openrouter")
+    profile = vlm_config.selected_route_profile(s)
+    assert profile.binding_for("openrouter") is None
+
+
+def test_route_models_ignore_non_string_values():
+    s = _settings()
+    s.route_models = '{"builtin-gemini": null, "builtin-openrouter": 12}'
+    assert vlm_config.route_model_map(s) == {}
+
+
+def test_fallback_on_tries_the_selected_connection_first(monkeypatch):
+    import vlm_secrets
+    from types import SimpleNamespace
+    from vlm_worker import VlmCaptionWorker
+
+    monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "key")
+    M.set_live_models("gemini", [M.LiveModel("gemma-4-26b-a4b-it")])
+    M.set_live_models("openrouter",
+                      [M.LiveModel("google/gemma-4-26b-a4b-it:free")])
+    s = _settings("builtin-gemini", "gemma-4-26b-a4b-it",
+                  "openrouter,gemini")
+    s.provider_fallback = True
+    worker = VlmCaptionWorker(SimpleNamespace(vlm=s),
+                              get_string=lambda *a, **k: a[-1] if a else "")
+    runtime = worker._build_runtime()
+    assert runtime is not None
+    assert runtime["candidates"].connection_ids[0] == "builtin-gemini"

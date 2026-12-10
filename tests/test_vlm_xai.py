@@ -157,8 +157,5 @@ def test_grok_responses_request_shape() -> None:
 
 
 if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items())
-             if k.startswith("test_") and callable(v)]
-    for t in tests:
-        t()
-    print(f"ALL {len(tests)} xAI Grok tests PASSED")
+    import pytest
+    raise SystemExit(pytest.main([__file__, "-q"]))

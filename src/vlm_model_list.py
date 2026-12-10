@@ -82,8 +82,12 @@ def fetch_model_catalog(conn: VlmConnection, api_key: str | None,
     if isinstance(raw, VlmAttemptError):
         return raw
     entries = _extract_catalog(raw, conn.provider_id)
+    if _has_non_string_model_ids(raw):
+        return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
+                               "model ids must be strings",
+                               message_key="ModelList_No_Model_Ids")
     if not entries:
-        if _has_catalog_rows(raw):
+        if _has_catalog_rows(raw) and not _has_any_model_ids(raw):
             return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
                                    "model rows contained no model ids",
                                    message_key="ModelList_No_Model_Ids")
@@ -157,17 +161,40 @@ def _entry_from_row(provider_id: str, model_id: str, row: dict) -> ModelCatalogE
                              capability_source=source)
 
 
-def _has_catalog_rows(body) -> bool:
-    """True when the response contains at least one object-shaped model row."""
+def _catalog_row_lists(body):
     if isinstance(body, list):
-        return any(isinstance(row, dict) for row in body)
+        return [body]
     if not isinstance(body, dict):
-        return False
-    return any(
-        isinstance(rows, list) and any(isinstance(row, dict) for row in rows)
-        for rows in (body.get("data"), body.get("models"), body.get("result"))
-        if isinstance(rows, list)
-    )
+        return []
+    return [rows for rows in (body.get("data"), body.get("models"), body.get("result"))
+            if isinstance(rows, list)]
+
+
+def _has_catalog_rows(body) -> bool:
+    """True when a response envelope contains at least one row (dict or not)."""
+    return any(rows for rows in _catalog_row_lists(body))
+
+
+def _has_any_model_ids(body) -> bool:
+    for rows in _catalog_row_lists(body):
+        for row in rows:
+            if isinstance(row, dict) and any(
+                    isinstance(row.get(key), str) and row.get(key).strip()
+                    for key in ("id", "name", "model")):
+                return True
+    return False
+
+
+def _has_non_string_model_ids(body) -> bool:
+    for rows in _catalog_row_lists(body):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key in ("id", "name", "model"):
+                value = row.get(key)
+                if value is not None and not isinstance(value, str):
+                    return True
+    return False
 
 
 def _has_known_catalog_envelope(body) -> bool:

@@ -190,11 +190,13 @@ def load_saved_live_models() -> int:
             models: list[LiveModel] = []
             invalid = False
             for row in rows:
-                if not isinstance(row, dict) or not str(row.get("model_id", "")).strip():
+                if (not isinstance(row, dict)
+                        or not isinstance(row.get("model_id"), str)
+                        or not row["model_id"].strip()):
                     invalid = True
                     break
                 models.append(LiveModel(
-                    model_id=str(row["model_id"]).strip(),
+                    model_id=row["model_id"].strip(),
                     display_name=str(row.get("display_name", "") or ""),
                     supports_image_input=row.get("supports_image_input"),
                     supports_text_output=row.get("supports_text_output"),
@@ -250,7 +252,7 @@ def set_live_models(provider_id: str, models) -> None:
         _LIVE_PROVIDERS_LOADED.add(provider)
     # Every caller reaches this only after a successful fetch. A failed fetch
     # never calls set_live_models(), so the previous file is left untouched.
-    save_live_models(provider, normalized)
+    return save_live_models(provider, normalized)
 
 
 def clear_live_models(provider_id: str | None = None) -> None:
@@ -304,9 +306,16 @@ def is_live_model(provider_id: str, model_id: str) -> bool:
             # Not fetching a provider is not evidence that a model is absent. Treat it
             # as unknown so one provider's list cannot disable all other routes.
             return True
-        target = _live_model_key(model_id)
-        return any(_live_model_key(item.model_id) == target
-                   for item in _LIVE_MODELS.get(provider, ()))
+        target = str(model_id or "").strip().lower()
+        for item in _LIVE_MODELS.get(provider, ()):
+            listed = str(item.model_id or "").strip().lower()
+            if listed == target:
+                return True
+            # A :free selection may be served by the bare listing; a paid
+            # selection must not be treated as listed when only :free exists.
+            if target.endswith(":free") and listed == target[:-len(":free")]:
+                return True
+        return False
 
 
 def _live_model_key(model_id: object) -> str:

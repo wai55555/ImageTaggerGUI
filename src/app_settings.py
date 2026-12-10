@@ -852,12 +852,16 @@ def _merge_verification_state(config: configparser.ConfigParser, settings: AppSe
                    ",".join(f"{model_id}:{flag}" for model_id, flag in merged_models.items()))
 
 
-def save_config(settings: AppSettings) -> bool:
+def save_config(settings: AppSettings, *, allow_broken: bool = False) -> bool:
     """Saves the AppSettings object to the config.ini file.
 
     Return the persistence result so dialogs can keep unsaved changes open when the
-    configuration file cannot be written.
+    configuration file cannot be written. Automatic/immediate saves are blocked
+    while the loaded config.ini was unreadable; an explicit user save may pass
+    ``allow_broken=True``.
     """
+    if _CONFIG_LOAD_BROKEN and not allow_broken:
+        return False
     write_debug_log(_get_string("ConfigUtils", "Settings_Save_Start"), _get_string)
     # 未知キーの値をそのまま書き戻せるよう補間なしで組み立てる（上記と同じ理由）。
     config = configparser.ConfigParser(interpolation=None)
