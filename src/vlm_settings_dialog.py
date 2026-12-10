@@ -174,7 +174,8 @@ class VlmSettingsDialog(QDialog):
         self._settings = settings
         self._vlm = settings.vlm
         self._config_load_broken = app_settings.config_load_was_broken()
-        self._legacy_unresolved = ""
+        self._legacy_profile_id = ""
+        self._legacy_selection: tuple[str, str] | None = None
         self._vlm_before_dialog = dataclasses.replace(self._vlm)
         self._dialog_saved = False
         self._immediate_settings_saved = False
@@ -454,7 +455,8 @@ class VlmSettingsDialog(QDialog):
             self._vlm.selected_model_id = model_id
             self._vlm.selected_provider_id = r["conn"].provider_id
             self._vlm.model_profile_id = ""
-            self._legacy_unresolved = ""
+            self._legacy_profile_id = ""
+            self._legacy_selection = None
         elif primary == cid and not model_id:
             self._vlm.selected_model_id = ""
             self._vlm.selected_provider_id = ""
@@ -759,15 +761,15 @@ class VlmSettingsDialog(QDialog):
     # --- load / save ---
     def _load(self) -> None:
         old_profile = str(getattr(self._vlm, "model_profile_id", "") or "").strip()
+        self._legacy_profile_id = old_profile
         if old_profile:
             legacy = vlm_config._legacy_selection(self._vlm)
+            self._legacy_selection = legacy
             if legacy is not None:
                 cid, model_id = legacy
                 self._vlm.model_connection_id = cid
                 self._vlm.selected_provider_id = vlm_config._builtin_connection_provider(cid)
                 self._vlm.selected_model_id = model_id
-            else:
-                self._legacy_unresolved = old_profile
         self._rebuild_routes()
 
         self.mode_builtin.setChecked(self._vlm.execution_mode != "custom_single")
@@ -1456,11 +1458,10 @@ class VlmSettingsDialog(QDialog):
             # A disabled route cannot remain the default generation route.
             primary_cid = next((cid for cid in enabled_cids if cid in row_models), "")
         primary_model = row_models.get(primary_cid, "")
-        keep_legacy = (not primary_cid and not row_models
-                       and bool(self._legacy_unresolved))
+        keep_legacy = not primary_cid and bool(self._legacy_profile_id)
         pending = {
-            # Preserve an unresolved old profile id until the user chooses a model.
-            "model_profile_id": (self._legacy_unresolved if keep_legacy else ""),
+            # Preserve the old profile id until a new primary is actually saved.
+            "model_profile_id": (self._legacy_profile_id if keep_legacy else ""),
             "selected_provider_id": (
                 self._route_rows[primary_cid]["conn"].provider_id if primary_cid else ""),
             "selected_model_id": primary_model,
@@ -1482,6 +1483,12 @@ class VlmSettingsDialog(QDialog):
             "language": self.language_combo.currentData() or "en",
             "max_output_tokens": int(self.max_tokens.value()),
         }
+        if keep_legacy and self._legacy_selection is not None:
+            legacy_cid, legacy_model = self._legacy_selection
+            pending["model_connection_id"] = legacy_cid
+            pending["selected_provider_id"] = vlm_config._builtin_connection_provider(
+                legacy_cid)
+            pending["selected_model_id"] = legacy_model
         pending["connection_order"] = ",".join(enabled_providers)
         # ▲▼ の並びは無効行も含めて保存する（connection_order は有効集合専用）。
         pending["route_display_order"] = ",".join(
