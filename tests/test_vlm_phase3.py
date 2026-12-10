@@ -1248,13 +1248,14 @@ def test_partial_legacy_migration_keeps_migrated_route_model():
     s = A.load_settings(A.get_default_config())
     s.vlm.model_profile_id = "gemma-4-31b-it"
     s.vlm.model_id_overrides = (
-        "gemma-4-31b-it:gemini=gemini-override;"
-        "gemma-4-31b-it:ovhcloud=unknown")
-    # The migration helper uses comma-separated storage; construct directly.
-    s.vlm.model_id_overrides = (
         "gemma-4-31b-it:gemini=gemini-override,"
         "gemma-4-31b-it:ovhcloud=unknown")
-    vlm_config.migrate_legacy_model_overrides(s.vlm)
+    assert vlm_config.migrate_legacy_model_overrides(s.vlm) is True
+    # This must remain a partial migration: the unmapped provider keeps the
+    # legacy profile fallback alive and leaves the override entry in place.
+    assert s.vlm.model_profile_id == "gemma-4-31b-it"
+    assert "gemma-4-31b-it:ovhcloud=unknown" in s.vlm.model_id_overrides
+    assert vlm_config.route_model_map(s.vlm)["builtin-gemini"] == "gemini-override"
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
         assert dlg._route_model("builtin-gemini") == "gemini-override"
