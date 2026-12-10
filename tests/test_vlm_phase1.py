@@ -1,6 +1,6 @@
 """VLM Phase 0/1 backend unit tests (260901_VLM_spec.md 12.1).
 
-Offline only - no network, no API keys. Run:  python tests/test_vlm_phase1.py
+Offline only - no network, no API keys. Run:  python -m pytest -q tests/test_vlm_phase1.py
 """
 import io
 import os
@@ -552,3 +552,10 @@ def test_scalar_custom_prompts_json_is_treated_as_empty():
     import vlm_profiles
     for raw in ("123", "null", "true", '{"id": "p"}'):
         assert vlm_profiles.parse_custom_prompts(raw) == []
+
+
+def test_numeric_429_is_rate_limited_before_entitlement():
+    import vlm_errors as E
+    message = "Rate limit exceeded; higher throughput requires a paid plan"
+    assert E.reason_from_provider_code("429", message) is E.VlmErrorReason.RATE_LIMITED
+    assert E.reason_from_provider_code("403", message) is E.VlmErrorReason.AUTH_ERROR

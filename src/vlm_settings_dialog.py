@@ -174,6 +174,7 @@ class VlmSettingsDialog(QDialog):
         self._settings = settings
         self._vlm = settings.vlm
         self._config_load_broken = app_settings.config_load_was_broken()
+        self._legacy_unresolved = ""
         self._vlm_before_dialog = dataclasses.replace(self._vlm)
         self._dialog_saved = False
         self._immediate_settings_saved = False
@@ -453,6 +454,7 @@ class VlmSettingsDialog(QDialog):
             self._vlm.selected_model_id = model_id
             self._vlm.selected_provider_id = r["conn"].provider_id
             self._vlm.model_profile_id = ""
+            self._legacy_unresolved = ""
         elif primary == cid and not model_id:
             self._vlm.selected_model_id = ""
             self._vlm.selected_provider_id = ""
@@ -605,8 +607,12 @@ class VlmSettingsDialog(QDialog):
         combo.blockSignals(False)
         status = self._t("Vlm", "Settings_Route_FetchModels_Ok", n=len(vlm_ids))
         if current:
-            status += " — " + self._t("Vlm", "Settings_Route_FetchModels_Exact",
-                                      id=current)
+            if current in vlm_ids:
+                status += " — " + self._t("Vlm", "Settings_Route_FetchModels_Exact",
+                                          id=current)
+            else:
+                status += " — " + self._t("Vlm", "Settings_Model_Unlisted",
+                                          name=current)
         self._set_route_status(r, status)
 
     def _ml_cleanup(self) -> None:
@@ -752,6 +758,16 @@ class VlmSettingsDialog(QDialog):
 
     # --- load / save ---
     def _load(self) -> None:
+        old_profile = str(getattr(self._vlm, "model_profile_id", "") or "").strip()
+        if old_profile:
+            legacy = vlm_config._legacy_selection(self._vlm)
+            if legacy is not None:
+                cid, model_id = legacy
+                self._vlm.model_connection_id = cid
+                self._vlm.selected_provider_id = vlm_config._builtin_connection_provider(cid)
+                self._vlm.selected_model_id = model_id
+            else:
+                self._legacy_unresolved = old_profile
         self._rebuild_routes()
 
         self.mode_builtin.setChecked(self._vlm.execution_mode != "custom_single")
@@ -857,7 +873,10 @@ class VlmSettingsDialog(QDialog):
         for preset in presets:
             self.prompt_mode_combo.addItem(preset["name"], f"custom:{preset['id']}")
         wanted = current or ""
-        if not wanted and getattr(self._vlm, "prompt_mode", "standard") == "custom":
+        saved_mode = str(getattr(self._vlm, "prompt_mode", "standard") or "standard")
+        if not wanted and saved_mode in _PROMPT_MODE_KEYS:
+            wanted = saved_mode
+        if not wanted and saved_mode == "custom":
             selected_id = str(getattr(self._vlm, "custom_prompt_id", "") or "")
             wanted = f"custom:{selected_id}" if selected_id else ""
         if wanted.startswith("custom:"):
@@ -894,7 +913,7 @@ class VlmSettingsDialog(QDialog):
         self._vlm.prompt_mode = "custom"
         self._vlm.custom_system_prompt = system_prompt
         self._vlm.custom_user_prompt = user_prompt
-        if not self._persist_immediate_settings():
+        if not self._persist_prompt_settings():
             (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
              self._vlm.prompt_mode, self._vlm.custom_system_prompt,
              self._vlm.custom_user_prompt) = previous
@@ -936,7 +955,7 @@ class VlmSettingsDialog(QDialog):
             self._vlm.custom_user_prompt = ""
             if self._vlm.prompt_mode == "custom":
                 self._vlm.prompt_mode = "standard"
-        if not self._persist_immediate_settings():
+        if not self._persist_prompt_settings():
             (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
              self._vlm.prompt_mode, self._vlm.custom_system_prompt,
              self._vlm.custom_user_prompt) = previous
@@ -965,8 +984,13 @@ class VlmSettingsDialog(QDialog):
             custom_user = preset["user_prompt"]
         else:
             prompt_mode = "custom" if value == "custom" else value
-            custom_system = getattr(self._vlm, "custom_system_prompt", "")
-            custom_user = getattr(self._vlm, "custom_user_prompt", "")
+            # A named preset's mirrored text must not override built-in modes.
+            if getattr(self._vlm, "custom_prompt_id", ""):
+                custom_system = ""
+                custom_user = ""
+            else:
+                custom_system = getattr(self._vlm, "custom_system_prompt", "")
+                custom_user = getattr(self._vlm, "custom_user_prompt", "")
         return vlm_profiles.GenerationProfile.from_mapping({
             "profile_id": self._vlm.generation_profile_id,
             "language": self.language_combo.currentData() or "en",
@@ -1266,7 +1290,10 @@ class VlmSettingsDialog(QDialog):
             # The previous account's model list is not evidence for the new account.
             vlm_models.clear_live_models("cloudflare")
             vlm_models.remove_saved_live_models("cloudflare")
-            self._rebuild_routes()
+            # Keep the user's in-progress route order/checks; only the Cloudflare
+            # status depends on the account change.
+            if "builtin-cloudflare" in self._route_rows:
+                self._refresh_route_status("builtin-cloudflare")
         self._persist_immediate_settings()
 
     def _on_anthropic_workspace_saved(self, workspace_id: str) -> None:
@@ -1383,13 +1410,19 @@ class VlmSettingsDialog(QDialog):
 
     def _custom_system_for_save(self) -> str:
         preset = self._selected_custom_prompt()
-        return (preset["system_prompt"] if preset is not None
-                else getattr(self._vlm, "custom_system_prompt", ""))
+        if preset is not None:
+            return preset["system_prompt"]
+        if getattr(self._vlm, "custom_prompt_id", ""):
+            return ""
+        return getattr(self._vlm, "custom_system_prompt", "")
 
     def _custom_user_for_save(self) -> str:
         preset = self._selected_custom_prompt()
-        return (preset["user_prompt"] if preset is not None
-                else getattr(self._vlm, "custom_user_prompt", ""))
+        if preset is not None:
+            return preset["user_prompt"]
+        if getattr(self._vlm, "custom_prompt_id", ""):
+            return ""
+        return getattr(self._vlm, "custom_user_prompt", "")
 
     def _on_save(self) -> None:
         v = self._vlm
@@ -1423,10 +1456,11 @@ class VlmSettingsDialog(QDialog):
             # A disabled route cannot remain the default generation route.
             primary_cid = next((cid for cid in enabled_cids if cid in row_models), "")
         primary_model = row_models.get(primary_cid, "")
+        keep_legacy = (not primary_cid and not row_models
+                       and bool(self._legacy_unresolved))
         pending = {
-            # The legacy profile id is consumed only for migration; new saves use the
-            # connection + model fields below.
-            "model_profile_id": "",
+            # Preserve an unresolved old profile id until the user chooses a model.
+            "model_profile_id": (self._legacy_unresolved if keep_legacy else ""),
             "selected_provider_id": (
                 self._route_rows[primary_cid]["conn"].provider_id if primary_cid else ""),
             "selected_model_id": primary_model,
@@ -1493,6 +1527,22 @@ class VlmSettingsDialog(QDialog):
         if (not self._config_load_broken
                 and app_settings.save_config(self._settings)):
             self._immediate_settings_saved = False
+
+    def _persist_prompt_settings(self) -> bool:
+        """Persist prompt edits without flushing unsaved model/route drafts."""
+        prompt_vlm = dataclasses.replace(
+            self._vlm_before_dialog,
+            custom_prompts=self._vlm.custom_prompts,
+            custom_prompt_id=self._vlm.custom_prompt_id,
+            prompt_mode=self._vlm.prompt_mode,
+            custom_system_prompt=self._vlm.custom_system_prompt,
+            custom_user_prompt=self._vlm.custom_user_prompt,
+        )
+        prompt_settings = dataclasses.replace(self._settings, vlm=prompt_vlm)
+        saved = app_settings.save_config(prompt_settings)
+        if saved:
+            self._immediate_settings_saved = True
+        return saved
 
     def _persist_immediate_settings(self) -> bool:
         saved = app_settings.save_config(self._settings)

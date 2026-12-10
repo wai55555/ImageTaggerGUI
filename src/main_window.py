@@ -247,9 +247,10 @@ class MainWindow(QMainWindow):
     request_overwrite_check = Signal(str, str)
     _request_worker_stop = Signal() # Signal to request workers to stop
     
-    def __init__(self):
+    def __init__(self, startup_settings=None):
         super().__init__()
-        
+        self._startup_settings = startup_settings
+
         self._initialize_settings_and_locale()
         self._initialize_state()
         
@@ -279,6 +280,13 @@ class MainWindow(QMainWindow):
         """Loads configuration and initializes the localization manager."""
         config = load_config()
         self.settings = load_settings(config)
+        self._config_load_broken = app_settings.config_load_was_broken()
+        if (self._startup_settings is not None
+                and getattr(self._startup_settings.vlm,
+                            "custom_connections_seeded", False)):
+            # Keep the one-time seed marker even when the first save was skipped
+            # because config.ini was unreadable.
+            self.settings.vlm.custom_connections_seeded = True
 
         if not self.settings.language_code:
             os_lang = get_os_language()

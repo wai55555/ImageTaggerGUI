@@ -115,14 +115,16 @@ def build_prompt_preview(
     custom_mode = profile.prompt_mode is PromptMode.CUSTOM
     # 旧来の「custom_system_prompt が非空ならモードを問わず上書き」も残す。
     legacy_override = bool(profile.custom_system_prompt.strip()) and not custom_mode
-    custom_system_prompt_active = custom_mode or legacy_override
+    # Custom mode alone is not an override; only a non-empty system prompt replaces
+    # the built-in prompt. A user-prompt-only preset keeps the generated system text.
+    custom_system_prompt_active = bool(profile.custom_system_prompt.strip())
     settings = (
         # CUSTOM は選択されたモードそのもの。旧来の system 上書きだけを
         # 「prompt_mode が上書きされた」と表示する。
         PromptPreviewSetting("prompt_mode", profile.prompt_mode.value, "prompt",
                              legacy_override),
-        PromptPreviewSetting("language", profile.language, "prompt", legacy_override,
-                             profile.prompt_mode is not PromptMode.STANDARD),
+        PromptPreviewSetting("language", profile.language, "prompt", legacy_override),
+
         PromptPreviewSetting("detail_level", profile.detail_level.value, "prompt",
                              legacy_override,
                              profile.prompt_mode is not PromptMode.STANDARD),

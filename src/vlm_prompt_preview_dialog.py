@@ -181,6 +181,10 @@ class VlmPromptPreviewDialog(QDialog):
                 QDialogButtonBox.ButtonRole.AcceptRole)
             save_btn.clicked.connect(self._save_custom_prompts)
         root.addWidget(buttons)
+        if self._on_save is not None and self._current_preset() is not None:
+            # Initial selection must show the preset's raw text, not the rendered
+            # preview system prompt (which can hide an empty system field).
+            self._on_preset_changed()
 
     def _build_preset_group(self, body: QVBoxLayout) -> None:
         group = QGroupBox(self._t("Vlm", "Settings_CustomPrompts"))

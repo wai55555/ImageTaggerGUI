@@ -527,3 +527,81 @@ def test_settings_dialog_opens_with_scalar_custom_prompts():
             assert dlg._custom_prompt_list() == []
         finally:
             dlg.close()
+
+
+def test_prompt_preview_initial_empty_system_shows_raw_empty_preset():
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    saved: list[tuple] = []
+    dialog = VlmPromptPreviewDialog(
+        _preview(custom=True), locale.get_string,
+        on_save=lambda *args: saved.append(args) or "id",
+        custom_prompts=[{"id": "p1", "name": "P", "system_prompt": "",
+                         "user_prompt": "U"}],
+        selected_prompt_id="p1")
+    try:
+        assert dialog.system_edit.toPlainText() == ""
+        dialog._save_custom_prompts()
+        assert saved[-1][2] == ""
+    finally:
+        dialog.close()
+
+
+def test_prompt_preview_marks_only_nonempty_system_and_used_language():
+    from vlm_prompt_preview import build_prompt_preview
+    from vlm_profiles import GenerationProfile, PromptMode
+
+    user_only = build_prompt_preview(GenerationProfile(
+        prompt_mode=PromptMode.CUSTOM, custom_system_prompt="",
+        custom_user_prompt="U"))
+    assert user_only.custom_system_prompt_active is False
+    assert next(s for s in user_only.settings if s.name == "language").ignored_by_mode is False
+
+    tags = build_prompt_preview(GenerationProfile(
+        prompt_mode=PromptMode.SHORT_TAGS, language="ja"))
+    assert next(s for s in tags.settings if s.name == "language").ignored_by_mode is False
+
+
+def test_save_current_config_is_blocked_for_a_broken_config(monkeypatch):
+    from types import SimpleNamespace
+    import settings_binding
+
+    calls = []
+    monkeypatch.setattr(settings_binding, "save_config",
+                        lambda settings: calls.append(settings) or True)
+    mw = SimpleNamespace(_config_load_broken=True, settings=object(),
+                         locale_manager=SimpleNamespace(
+                             get_string=lambda *a, **k: "x"))
+    assert settings_binding.SettingsBinding(mw).save_current_config() is False
+    assert calls == []
+
+
+def test_main_window_keeps_the_seed_marker_from_startup(monkeypatch, tmp_path):
+    import app_settings
+    import constants
+    import main_window
+    import onnx_providers
+    import utils
+
+    monkeypatch.setattr(onnx_providers, "has_nvidia_gpu", lambda *a, **k: False)
+    monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_gpu_setup", lambda self: None)
+    monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_update_check", lambda self: None)
+    config = tmp_path / "config.ini"
+    config.write_text("broken", encoding="utf-8")
+    monkeypatch.setattr(app_settings, "CONFIG_PATH", config)
+    monkeypatch.setattr(constants, "CONFIG_PATH", config)
+    monkeypatch.setattr(utils, "CONFIG_PATH", config)
+    app_settings.load_config()
+    startup = app_settings.load_settings(app_settings.get_default_config())
+    startup.vlm.custom_connections_seeded = True
+    app = _qt_app()
+    window = main_window.MainWindow(startup_settings=startup)
+    try:
+        assert window.settings.vlm.custom_connections_seeded is True
+        assert window._config_load_broken is True
+    finally:
+        window.close()
+        app.processEvents()

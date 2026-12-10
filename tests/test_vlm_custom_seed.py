@@ -160,3 +160,13 @@ def test_new_custom_connection_prefills_the_local_8080_url():
         assert dialog.base_url_edit.text() == "http://127.0.0.1:8080/v1"
     finally:
         dialog.close()
+
+
+def test_seed_marker_is_independent_of_config_save(monkeypatch, tmp_path):
+    path = _isolate(monkeypatch, tmp_path)
+    settings = Vlm()
+    assert vlm_config.ensure_seed_custom_connection(settings) is True
+    assert path.with_name(path.name + ".seeded").is_file()
+    assert vlm_config.save_custom_connections([]) is True
+    assert vlm_config.ensure_seed_custom_connection(Vlm()) is True
+    assert vlm_config.load_custom_connections() == []

@@ -642,6 +642,17 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
                               conn.auth.header_name, conn.auth.query_param)
         apply_request_headers(request, conn.request_headers)
         apply_request_body(request, conn.request_body)
+        # Connection-specific request_body options must not lower the diagnostic
+        # retry budget back to their saved max_tokens value.
+        target = request.json_body
+        parts = str(protocol.max_tokens_field).split(".")
+        for part in parts[:-1]:
+            child = target.get(part)
+            if not isinstance(child, dict):
+                child = {}
+                target[part] = child
+            target = child
+        target[parts[-1]] = max_tokens
         return request
 
     try:

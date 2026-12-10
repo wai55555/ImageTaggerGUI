@@ -82,10 +82,15 @@ def fetch_model_catalog(conn: VlmConnection, api_key: str | None,
     if isinstance(raw, VlmAttemptError):
         return raw
     entries = _extract_catalog(raw, conn.provider_id)
-    if not entries and not _has_known_catalog_envelope(raw):
-        return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
-                               "no model ids in response",
-                               message_key="ModelList_No_Model_Ids")
+    if not entries:
+        if _has_catalog_rows(raw):
+            return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
+                                   "model rows contained no model ids",
+                                   message_key="ModelList_No_Model_Ids")
+        if not _has_known_catalog_envelope(raw):
+            return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
+                                   "no model ids in response",
+                                   message_key="ModelList_No_Model_Ids")
     seen: set[str] = set()
     out: list[ModelCatalogEntry] = []
     for entry in entries:
@@ -150,6 +155,19 @@ def _entry_from_row(provider_id: str, model_id: str, row: dict) -> ModelCatalogE
                              supports_image_input=image_input,
                              supports_text_output=text_output,
                              capability_source=source)
+
+
+def _has_catalog_rows(body) -> bool:
+    """True when the response contains at least one object-shaped model row."""
+    if isinstance(body, list):
+        return any(isinstance(row, dict) for row in body)
+    if not isinstance(body, dict):
+        return False
+    return any(
+        isinstance(rows, list) and any(isinstance(row, dict) for row in rows)
+        for rows in (body.get("data"), body.get("models"), body.get("result"))
+        if isinstance(rows, list)
+    )
 
 
 def _has_known_catalog_envelope(body) -> bool:

@@ -840,3 +840,17 @@ def test_route_model_is_used_when_that_connection_is_selected() -> None:
         "builtin-openrouter", "google/other-model")
     profile = vlm_config.selected_route_profile(s)
     assert profile.binding_for("openrouter").model_id == "google/other-model"
+
+
+def test_legacy_primary_survives_when_migrated_override_is_on_a_disabled_route() -> None:
+    M.set_live_models("gemini", [
+        M.LiveModel("gemma-4-31b-it"), M.LiveModel("gemma-4-26b-a4b-it")])
+    s = _settings(order="gemini")
+    s.model_profile_id = "gemma-4-26b-a4b-it"
+    s.model_id_overrides = (
+        "gemma-4-26b-a4b-it:openrouter=google/gemma-4-31b-it:free")
+    assert vlm_config.migrate_legacy_model_overrides(s) is True
+    assert s.model_connection_id == "builtin-gemini"
+    assert s.selected_model_id == "gemma-4-26b-a4b-it"
+    assert vlm_config.selection_for_settings(s) == (
+        "builtin-gemini", "gemma-4-26b-a4b-it")

@@ -29,6 +29,10 @@ class SettingsBinding:
 
     def save_current_config(self):
         """Updates the settings object with the current UI state and saves it to file."""
+        if getattr(self.mw, "_config_load_broken", False):
+            # Keep an unreadable config.ini and its backup intact until the user
+            # repairs it and restarts with a normal load.
+            return False
         write_debug_log(self.mw.locale_manager.get_string("MainWindow", "Saving_UI_Settings"))
 
         # Only update geometry if in main view and not maximized/minimized

@@ -339,31 +339,45 @@ def test_routes_show_every_route():
     print("  every builtin route is shown: OK")
 
 
-def test_routes_show_all_rows_without_inner_scroll():
-    """All rows are visible on a normal screen (the 4-row cap was removed)."""
+def test_routes_show_all_rows_without_inner_scroll(monkeypatch):
+    """A tall viewport shows every row; a short viewport keeps about four rows."""
+    from PySide6.QtCore import QRect
     import app_settings as A
     from vlm_settings_dialog import VlmSettingsDialog
 
-    s = A.load_settings(A.get_default_config())
-    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
-    try:
-        dlg.show()
-        QApplication.instance().processEvents()
-        full_grid_height = dlg._routes_grid.sizeHint().height()
-        rows = len(dlg._route_order)
-        if dlg._routes_scroll.height() >= full_grid_height:
-            # 画面に余裕があれば全行をそのまま見せる（内側スクロールなし）。
-            assert dlg._routes_scroll.verticalScrollBar().maximum() == 0
-        else:
-            # 画面が低い場合だけ内側スクロールに戻すが、最低4行は見せる。
-            per_row = full_grid_height / rows
-            assert dlg._routes_scroll.height() >= per_row * 4
-            assert dlg._routes_scroll.verticalScrollBar().maximum() > 0
-        for cid, r in dlg._route_rows.items():
-            assert r["name"].isHidden() is False, cid
-    finally:
-        dlg.close()
-    print("  every route row is visible without an inner scrollbar: OK")
+    class _Screen:
+        def __init__(self, height):
+            self._rect = QRect(0, 0, 1920, height)
+        def availableGeometry(self):
+            return self._rect
+
+    for height in (4000, 700):
+        s = A.load_settings(A.get_default_config())
+        dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+        try:
+            monkeypatch.setattr(dlg, "screen", lambda h=height: _Screen(h))
+            dlg.show()
+            QApplication.instance().processEvents()
+            dlg._relayout_routes()
+            QApplication.instance().processEvents()
+            full = dlg._routes_grid.sizeHint().height()
+            rows = len(dlg._route_order)
+            per_row = full / rows
+            if height == 4000:
+                from PySide6.QtCore import Qt
+                assert dlg._routes_scroll.height() >= full - 20
+                assert (dlg._routes_scroll.verticalScrollBarPolicy()
+                        == Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            else:
+                assert dlg._routes_scroll.height() < full
+                assert dlg._routes_scroll.height() >= per_row * 4
+                assert dlg._routes_scroll.verticalScrollBar().maximum() > 0
+            viewport = dlg._routes_scroll.viewport().height()
+            assert viewport > 0
+            last = dlg._route_rows[dlg._route_order[-1]]["name"]
+            assert last.isHidden() is False
+        finally:
+            dlg.close()
 
 
 def test_routes_width_stays_within_the_screen_and_scrolls_horizontally():
@@ -913,5 +927,129 @@ def test_empty_custom_mode_without_text_falls_back_to_standard():
     try:
         assert s.vlm.prompt_mode == "standard"
         assert dlg.prompt_mode_combo.currentData() == "standard"
+    finally:
+        dlg.close()
+
+
+def test_old_profile_selection_survives_token_only_save(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_profile_id = "gemma-4-31b-it"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg.max_tokens.setValue(2048)
+        dlg._on_save()
+    finally:
+        dlg.close()
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.selected_model_id == "gemma-4-31b-it"
+    assert reloaded.vlm.model_profile_id == ""
+
+
+def test_unresolved_old_profile_selection_is_not_erased(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_profile_id = "removed-profile"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg.max_tokens.setValue(2048)
+        dlg._on_save()
+    finally:
+        dlg.close()
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.model_profile_id == "removed-profile"
+
+
+def test_builtin_prompt_mode_is_restored_on_open(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.prompt_mode = "short_tags"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert dlg.prompt_mode_combo.currentData() == "short_tags"
+        dlg.max_tokens.setValue(2048)
+        dlg._on_save()
+    finally:
+        dlg.close()
+    assert A.load_settings(A.load_config()).vlm.prompt_mode == "short_tags"
+
+
+def test_preview_preset_does_not_override_builtin_prompt_mode():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._save_custom_prompt_preset(None, "Preset", "SYS", "USR")
+        dlg.prompt_mode_combo.setCurrentIndex(
+            dlg.prompt_mode_combo.findData("short_tags"))
+        profile = dlg._current_generation_profile()
+        assert profile.custom_system_prompt == ""
+        assert dlg._custom_system_for_save() == ""
+    finally:
+        dlg.close()
+
+
+def test_prompt_save_does_not_persist_an_uncommitted_model(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    A.save_config(s)
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._set_route_model("builtin-gemini", "gemini-b")
+        assert dlg._save_custom_prompt_preset(None, "P", "S", "U")
+        reloaded = A.load_settings(A.load_config())
+        assert reloaded.vlm.selected_model_id == "gemini-a"
+    finally:
+        dlg.close()
+
+
+def test_cloudflare_account_change_keeps_route_draft(monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        order = list(dlg._route_order)
+        order.reverse()
+        dlg._route_order = order
+        dlg._route_rows["builtin-gemini"]["enabled"].setChecked(False)
+        monkeypatch.setattr(dlg, "_persist_immediate_settings", lambda: True)
+        dlg._on_cloudflare_verified("new-account")
+        assert dlg._route_order == order
+        assert not dlg._route_rows["builtin-gemini"]["enabled"].isChecked()
+    finally:
+        dlg.close()
+
+
+def test_fetch_status_marks_missing_current_model_unlisted(monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._on_model_list("builtin-gemini", ["gemini-b"])
+        status = dlg._route_rows["builtin-gemini"]["status"].toolTip()
+        assert "Settings_Model_Unlisted" in status
+        assert "Settings_Route_FetchModels_Exact" not in status
     finally:
         dlg.close()

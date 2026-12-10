@@ -55,3 +55,6 @@ error_log.txt
 gpu_components.json
 # Runtime cache of successful provider model-list fetches
 vlm_model_lists/
+
+# One-time custom-connection seed marker
+vlm_connections.json.seeded

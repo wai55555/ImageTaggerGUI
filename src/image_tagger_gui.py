@@ -142,6 +142,7 @@ def main():
 
     # Add the example custom connection once. The marker is saved so deleting it
     # later does not recreate it (REQ-C1/C2).
+    startup_settings = None
     try:
         import app_settings
         import vlm_config
@@ -155,7 +156,7 @@ def main():
     except Exception:
         pass
 
-    window = MainWindow()
+    window = MainWindow(startup_settings=startup_settings)
     window.show()
 
     sys.exit(app.exec())
