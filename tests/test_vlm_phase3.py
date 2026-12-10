@@ -1239,3 +1239,42 @@ def test_selecting_a_model_on_another_route_switches_primary_in_dialog():
         assert dlg._route_rows["builtin-gemini"]["name"].font().bold()
     finally:
         dlg.close()
+
+
+def test_partial_legacy_migration_keeps_migrated_route_model():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_profile_id = "gemma-4-31b-it"
+    s.vlm.model_id_overrides = (
+        "gemma-4-31b-it:gemini=gemini-override;"
+        "gemma-4-31b-it:ovhcloud=unknown")
+    # The migration helper uses comma-separated storage; construct directly.
+    s.vlm.model_id_overrides = (
+        "gemma-4-31b-it:gemini=gemini-override,"
+        "gemma-4-31b-it:ovhcloud=unknown")
+    vlm_config.migrate_legacy_model_overrides(s.vlm)
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert dlg._route_model("builtin-gemini") == "gemini-override"
+        dlg._on_save()
+    finally:
+        dlg.close()
+    assert vlm_config.route_model_map(s.vlm)["builtin-gemini"] == "gemini-override"
+
+
+def test_explicit_save_clears_broken_config_state(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    A._CONFIG_LOAD_BROKEN = True
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._on_save()
+        assert dlg._config_load_broken is False
+        assert A.config_load_was_broken() is False
+    finally:
+        dlg.close()

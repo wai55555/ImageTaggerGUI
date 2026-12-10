@@ -617,3 +617,15 @@ def test_empty_custom_preview_keeps_detail_controls_used():
     assert preview.custom_system_prompt_active is False
     detail = next(s for s in preview.settings if s.name == "detail_level")
     assert detail.ignored_by_mode is False
+
+
+def test_prompt_preview_marks_language_replaced_by_custom_system():
+    from vlm_prompt_preview import build_prompt_preview
+    from vlm_profiles import GenerationProfile, PromptMode
+
+    preview = build_prompt_preview(GenerationProfile(
+        prompt_mode=PromptMode.CUSTOM, custom_system_prompt="SYS",
+        custom_user_prompt="USER", language="ja"))
+    assert preview.custom_system_prompt_active is True
+    language = next(s for s in preview.settings if s.name == "language")
+    assert language.overridden is True

@@ -1209,3 +1209,14 @@ def test_unrelated_non_string_envelope_id_does_not_fail(monkeypatch):
     monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
         "data": [{"id": "ok-model"}], "meta": {"id": 123}})
     assert [e.model_id for e in L.fetch_model_catalog(conn, None)] == ["ok-model"]
+
+
+def test_name_only_data_row_is_not_a_successful_empty_list(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="openai", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"name": "vision-x"}]})
+    assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
