@@ -577,7 +577,9 @@ def test_custom_prompt_mode_editor_saves_and_survives_cancel(tmp_path, monkeypat
     s = A.load_settings(A.get_default_config())
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
-        assert dlg.prompt_mode_combo.findData("custom") >= 0
+        # Fresh settings only show the three built-in modes; custom presets are
+        # added explicitly (no duplicate generic "custom" entry).
+        assert dlg.prompt_mode_combo.findData("custom") < 0
         pid = dlg._save_custom_prompt_preset(None, "My prompt", "SYS", "USR")
         assert pid
         assert s.vlm.prompt_mode == "custom"
@@ -586,6 +588,7 @@ def test_custom_prompt_mode_editor_saves_and_survives_cancel(tmp_path, monkeypat
         assert s.vlm.custom_user_prompt == "USR"
         prompts = __import__("vlm_profiles").parse_custom_prompts(s.vlm.custom_prompts)
         assert len(prompts) == 1 and prompts[0]["id"] == pid
+        assert dlg.prompt_mode_combo.findData(f"custom:{pid}") >= 0
         profile = build_generation_profile(s.vlm)
         assert build_system_prompt(profile) == "SYS"
         assert build_user_prompt(profile) == "USR"
@@ -642,7 +645,8 @@ def test_custom_mode_disables_detail_settings_with_a_hint():
     s = A.load_settings(A.get_default_config())
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
-        custom_index = dlg.prompt_mode_combo.findData("custom")
+        pid = dlg._save_custom_prompt_preset(None, "Mine", "SYS", "USR")
+        custom_index = dlg.prompt_mode_combo.findData(f"custom:{pid}")
         assert custom_index >= 0
         dlg.prompt_mode_combo.setCurrentIndex(custom_index)
         assert not dlg.detail_combo.isEnabled()
@@ -653,3 +657,46 @@ def test_custom_mode_disables_detail_settings_with_a_hint():
         assert dlg.detail_mode_hint.isHidden()
     finally:
         dlg.close()
+
+
+def test_no_duplicate_custom_prompt_entry_and_legacy_prompt_migration():
+    import app_settings as A
+    import vlm_profiles
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        # Built-ins only; no generic "custom" entry that duplicated the first preset.
+        assert dlg.prompt_mode_combo.count() == len(__import__(
+            "vlm_settings_dialog")._PROMPT_MODE_KEYS)
+        assert all(not str(dlg.prompt_mode_combo.itemData(i)).startswith("custom")
+                   for i in range(dlg.prompt_mode_combo.count()))
+        first = dlg._save_custom_prompt_preset(None, "First", "S1", "U1")
+        second = dlg._save_custom_prompt_preset(None, "Second", "S2", "U2")
+        assert first and second
+        custom_entries = [
+            dlg.prompt_mode_combo.itemData(i)
+            for i in range(dlg.prompt_mode_combo.count())
+            if str(dlg.prompt_mode_combo.itemData(i)).startswith("custom")]
+        assert custom_entries == [f"custom:{first}", f"custom:{second}"]
+    finally:
+        dlg.close()
+
+    # Legacy single custom prompt is migrated to one named preset on open.
+    legacy = A.load_settings(A.get_default_config())
+    legacy.vlm.prompt_mode = "custom"
+    legacy.vlm.custom_system_prompt = "LEGACY SYS"
+    legacy.vlm.custom_user_prompt = "LEGACY USER"
+    legacy.vlm.custom_prompts = ""
+    legacy.vlm.custom_prompt_id = ""
+    dlg2 = VlmSettingsDialog(legacy, lambda sec, key, **kw: key)
+    try:
+        prompts = vlm_profiles.parse_custom_prompts(legacy.vlm.custom_prompts)
+        assert len(prompts) == 1
+        assert prompts[0]["system_prompt"] == "LEGACY SYS"
+        assert legacy.vlm.custom_prompt_id == prompts[0]["id"]
+        assert dlg2.prompt_mode_combo.findData(
+            f"custom:{prompts[0]['id']}") >= 0
+    finally:
+        dlg2.close()

@@ -71,7 +71,7 @@ _DETAIL_KEYS = ["standard", "detailed", "maximum_detail"]
 _SENTENCE_KEYS = ["automatic_long_detailed", "1", "2", "3", "4", "5"]
 _CHARNAME_KEYS = ["do_not_identify", "explicit_only", "allow_guessing"]
 _MARKDOWN_KEYS = ["disabled", "allowed"]
-_PROMPT_MODE_KEYS = ["standard", "dataset_long", "short_tags", "custom"]
+_PROMPT_MODE_KEYS = ["standard", "dataset_long", "short_tags"]
 
 # フォールバック経路グリッドの列。up/down は1セルに横並びで入れる。
 (_ROUTE_COL_UPDOWN, _ROUTE_COL_ENABLED, _ROUTE_COL_NAME, _ROUTE_COL_MODEL,
@@ -760,6 +760,7 @@ class VlmSettingsDialog(QDialog):
         self.custom_select.setEnabled(self.mode_custom.isChecked())
 
         self.fallback_check.setChecked(bool(getattr(self._vlm, "provider_fallback", False)))
+        self._migrate_legacy_custom_prompt()
         self._reload_prompt_modes()
         _select(self.detail_combo, self._vlm.detail_level)
         _select(self.sentence_combo, self._vlm.sentence_mode)
@@ -787,29 +788,59 @@ class VlmSettingsDialog(QDialog):
         return next((p for p in self._custom_prompt_list()
                      if p["id"] == preset_id), None)
 
+    def _default_prompt_name(self, prompts: list[dict]) -> str:
+        base = self._t("Vlm", "CustomPrompt_DefaultName")
+        names = {str(p.get("name", "")) for p in prompts}
+        index = 1
+        while f"{base} {index}" in names:
+            index += 1
+        return f"{base} {index}"
+
+    def _migrate_legacy_custom_prompt(self) -> None:
+        """Turn a legacy single custom prompt into a named preset (in memory)."""
+        if getattr(self._vlm, "prompt_mode", "standard") != "custom":
+            return
+        if str(getattr(self._vlm, "custom_prompt_id", "") or "").strip():
+            return
+        system_prompt = str(getattr(self._vlm, "custom_system_prompt", "") or "")
+        user_prompt = str(getattr(self._vlm, "custom_user_prompt", "") or "")
+        if not system_prompt.strip() and not user_prompt.strip():
+            return
+        prompts = self._custom_prompt_list()
+        preset_id = vlm_profiles.new_custom_prompt_id()
+        prompts.append({
+            "id": preset_id,
+            "name": self._default_prompt_name(prompts),
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+        })
+        self._vlm.custom_prompts = vlm_profiles.custom_prompts_to_json(prompts)
+        self._vlm.custom_prompt_id = preset_id
+
     def _reload_prompt_modes(self, select_value: str | None = None) -> None:
-        """Rebuild the mode combo: built-ins, the generic custom entry, and presets."""
+        """Rebuild the mode combo: built-ins followed by named custom presets."""
         current = (select_value if select_value is not None
                    else self.prompt_mode_combo.currentData())
         self.prompt_mode_combo.blockSignals(True)
         self.prompt_mode_combo.clear()
         for value, label in self._opts("Opt_PromptMode", _PROMPT_MODE_KEYS):
             self.prompt_mode_combo.addItem(label, value)
-        self.prompt_mode_combo.addItem(
-            self._t("Vlm", "Opt_PromptMode_custom"), "custom")
-        for preset in self._custom_prompt_list():
-            self.prompt_mode_combo.addItem(
-                f"{self._t('Vlm', 'Opt_PromptMode_custom')}: {preset['name']}",
-                f"custom:{preset['id']}")
+        presets = self._custom_prompt_list()
+        for preset in presets:
+            # Plain names keep the list readable; the "Custom prompts..." button
+            # and the preview dialog make the preset's nature clear.
+            self.prompt_mode_combo.addItem(preset["name"], f"custom:{preset['id']}")
         wanted = current or ""
         if getattr(self._vlm, "prompt_mode", "standard") == "custom" and not wanted:
             selected_id = str(getattr(self._vlm, "custom_prompt_id", "") or "")
-            wanted = f"custom:{selected_id}" if selected_id else "custom"
+            wanted = f"custom:{selected_id}" if selected_id else ""
+            if not wanted and presets:
+                wanted = f"custom:{presets[0]['id']}"
         if not wanted:
             wanted = "standard"
         index = self.prompt_mode_combo.findData(wanted)
-        if index < 0 and wanted.startswith("custom:"):
-            index = self.prompt_mode_combo.findData("custom")
+        if index < 0 and wanted.startswith("custom:") and presets:
+            index = self.prompt_mode_combo.findData(f"custom:{presets[0]['id']}")
         self.prompt_mode_combo.setCurrentIndex(max(index, 0))
         self.prompt_mode_combo.blockSignals(False)
 
@@ -818,7 +849,7 @@ class VlmSettingsDialog(QDialog):
                                    ) -> str | None:
         """Create or update a named custom prompt and persist it immediately."""
         prompts = self._custom_prompt_list()
-        name = name.strip() or self._t("Vlm", "CustomPrompt_DefaultName")
+        name = name.strip() or self._default_prompt_name(prompts)
         pid = (preset_id or "").strip()
         entry = next((p for p in prompts if p["id"] == pid), None)
         if entry is None:

@@ -213,7 +213,7 @@ class VlmPromptPreviewDialog(QDialog):
         self.preset_combo.clear()
         if not select_id:
             self.preset_combo.addItem(
-                self._t("Vlm", "CustomPrompt_DefaultName"), "")
+                self._t("Vlm", "CustomPrompt_New"), "")
         for preset in self._custom_prompts:
             self.preset_combo.addItem(preset["name"], preset["id"])
         index = self.preset_combo.findData(select_id) if select_id else 0
