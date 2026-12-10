@@ -145,8 +145,12 @@ def _entry_from_row(provider_id: str, model_id: str, row: dict) -> ModelCatalogE
     # metadata に画像入力があっても、description/task が画像生成・安全性モデルと
     # 明示する場合は caption VLM として扱わない（is_vlm=False を優先）。
     image_input = (("image" in inputs) and is_vlm is not False) if inputs is not None else is_vlm
-    display = str(row.get("display_name") or row.get("displayName")
-                  or row.get("name") or "").strip()
+    display = ""
+    for key in ("display_name", "displayName", "name"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            display = value.strip()
+            break
     if display.startswith("models/"):
         display = display[len("models/"):]
     if display == model_id:
@@ -155,6 +159,14 @@ def _entry_from_row(provider_id: str, model_id: str, row: dict) -> ModelCatalogE
                              supports_image_input=image_input,
                              supports_text_output=text_output,
                              capability_source=source)
+
+
+def _first_nonempty_string(row: dict, *keys: str) -> str:
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 def _catalog_row_lists(body):
@@ -221,8 +233,7 @@ def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
             for extra in model_rows:
                 if not isinstance(extra, dict):
                     continue
-                raw_id = extra.get("id", extra.get("model", extra.get("name", "")))
-                extra_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                extra_id = _first_nonempty_string(extra, "id", "model", "name")
                 if extra_id:
                     extras[extra_id] = extra
         out = []

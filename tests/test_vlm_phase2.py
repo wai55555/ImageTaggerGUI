@@ -1220,3 +1220,70 @@ def test_name_only_data_row_is_not_a_successful_empty_list(monkeypatch):
     monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
         "data": [{"name": "vision-x"}]})
     assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
+
+
+def test_llama_cpp_extra_capability_falls_back_to_model_then_name(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="openai", auth=AuthSpec(type="none"))
+    body = {
+        "data": [{"id": "vision-x"}],
+        "models": [{"id": None, "model": "vision-x",
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"]}],
+    }
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+    entry = L.fetch_model_catalog(conn, None)[0]
+    assert entry.supports_image_input is True
+    assert entry.capability_source == "model list input/output modalities"
+
+    body["models"][0] = {"id": " ", "model": None, "name": "vision-x",
+                         "input_modalities": ["text", "image"],
+                         "output_modalities": ["text"]}
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+    entry = L.fetch_model_catalog(conn, None)[0]
+    assert entry.supports_image_input is True
+
+
+def test_non_string_display_name_is_not_stringified(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="openai", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"id": "model-a", "name": 123}]})
+    assert L.fetch_model_catalog(conn, None)[0].display_name == ""
+
+
+def test_unconsumed_envelope_non_string_id_is_ignored(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="openai", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"id": "model-a"}],
+        "models": [{"id": 123, "name": "unused"}],
+    })
+    assert [e.model_id for e in L.fetch_model_catalog(conn, None)] == ["model-a"]
+
+
+def test_all_non_string_names_are_errors_for_cloudflare_and_gemini(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+
+    def conn(provider):
+        return VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                             "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                             provider_id=provider, auth=AuthSpec(type="none"))
+
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "result": [{"name": 123}]})
+    assert isinstance(L.fetch_model_catalog(conn("cloudflare"), None), L.VlmAttemptError)
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "models": [{"name": 123,
+                    "supportedGenerationMethods": ["generateContent"]}]})
+    assert isinstance(L.fetch_model_catalog(conn("gemini"), None), L.VlmAttemptError)
