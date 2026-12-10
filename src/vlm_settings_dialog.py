@@ -453,21 +453,30 @@ class VlmSettingsDialog(QDialog):
         r["conn"].model_id = model_id
         if model_id:
             self._draft_models[cid] = model_id
-        else:
-            self._draft_models.pop(cid, None)
-        primary = self._draft_primary_cid
-        if model_id and (not primary or primary == cid):
+            r["enabled"].setChecked(True)
+            # Choosing a model on any route makes that route the primary one.
             self._draft_primary_cid = cid
             self._draft_primary_model = model_id
             self._draft_primary_provider = r["conn"].provider_id
             self._legacy_profile_id = ""
             self._legacy_selection = None
-        elif primary == cid and not model_id:
-            self._draft_primary_cid = ""
-            self._draft_primary_model = ""
-            self._draft_primary_provider = ""
+        else:
+            self._draft_models.pop(cid, None)
+            if self._draft_primary_cid == cid:
+                self._draft_primary_cid = ""
+                self._draft_primary_model = ""
+                self._draft_primary_provider = ""
+        self._refresh_primary_style()
         self._refresh_route_status(cid)
         self._relayout_routes()
+
+    def _refresh_primary_style(self) -> None:
+        """Bold the route that will actually be used for generation."""
+        for cid, row in self._route_rows.items():
+            font = row["name"].font()
+            font.setBold(cid == self._draft_primary_cid
+                         and bool(self._draft_primary_model))
+            row["name"].setFont(font)
 
     def _open_model_picker(self, cid: str) -> None:
         r = self._route_rows.get(cid)
@@ -520,6 +529,7 @@ class VlmSettingsDialog(QDialog):
             row = self._make_route_row(conn)
             self._route_rows[conn.connection_id] = row
             self._route_order.append(conn.connection_id)
+        self._refresh_primary_style()
         self._apply_route_states()
         for r in self._route_rows.values():
             r["enabled"].toggled.connect(lambda _checked: self._relayout_routes())

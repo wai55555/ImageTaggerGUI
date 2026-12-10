@@ -1197,3 +1197,43 @@ def test_uncommitted_model_draft_is_not_visible_to_generation(tmp_path, monkeypa
         dlg.close()
     reloaded = A.load_settings(A.load_config())
     assert reloaded.vlm.selected_model_id == "gemini-b"
+
+
+def test_primary_route_is_bold_and_switches_with_model_selection(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._set_route_model("builtin-openrouter", "openrouter-b")
+        assert dlg._draft_primary_cid == "builtin-openrouter"
+        assert dlg._route_rows["builtin-openrouter"]["name"].font().bold()
+        assert not dlg._route_rows["builtin-gemini"]["name"].font().bold()
+        dlg._on_save()
+    finally:
+        dlg.close()
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.model_connection_id == "builtin-openrouter"
+    assert reloaded.vlm.selected_model_id == "openrouter-b"
+
+
+def test_selecting_a_model_on_another_route_switches_primary_in_dialog():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._set_route_model("builtin-openrouter", "openrouter-b")
+        assert dlg._draft_primary_cid == "builtin-openrouter"
+        dlg._set_route_model("builtin-gemini", "gemini-c")
+        assert dlg._draft_primary_cid == "builtin-gemini"
+        assert dlg._route_rows["builtin-gemini"]["name"].font().bold()
+    finally:
+        dlg.close()
