@@ -198,15 +198,18 @@ def _has_any_model_ids(body) -> bool:
         return True
     models = body.get("models")
     if isinstance(models, list) and any(
-            isinstance(row, dict)
-            and ((isinstance(row.get("id"), str) and row["id"].strip())
-                 or (isinstance(row.get("name"), str) and row["name"].strip()))
-            for row in models):
+            isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row["id"].strip() for row in models):
         return True
+    # Extraction stops at result (Cloudflare) before Gemini models[].name.
     result = body.get("result")
-    return bool(isinstance(result, list) and any(
+    if isinstance(result, list):
+        return any(isinstance(row, dict)
+                   and isinstance(row.get("name"), str) and row["name"].strip()
+                   for row in result)
+    return bool(isinstance(models, list) and any(
         isinstance(row, dict) and isinstance(row.get("name"), str)
-        and row["name"].strip() for row in result))
+        and row["name"].strip() for row in models))
 
 
 def _has_known_catalog_envelope(body) -> bool:

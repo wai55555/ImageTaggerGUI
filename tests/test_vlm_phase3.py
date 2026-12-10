@@ -1278,3 +1278,67 @@ def test_explicit_save_clears_broken_config_state(tmp_path, monkeypatch):
         assert A.config_load_was_broken() is False
     finally:
         dlg.close()
+
+
+def test_explicit_primary_is_not_overwritten_by_legacy_profile(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_profile_id = "gemma-4-31b-it"
+    s.vlm.model_connection_id = "builtin-openrouter"
+    s.vlm.selected_model_id = "openrouter-x"
+    s.vlm.connection_order = "openrouter,gemini"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert dlg._draft_primary_cid == "builtin-openrouter"
+        assert dlg._draft_primary_model == "openrouter-x"
+        dlg._on_save()
+    finally:
+        dlg.close()
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.model_connection_id == "builtin-openrouter"
+    assert reloaded.vlm.selected_model_id == "openrouter-x"
+
+
+def test_primary_bold_follows_effective_enabled_route():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    s.vlm.connection_order = "gemini,openrouter"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._set_route_model("builtin-openrouter", "openrouter-b")
+        # Selecting another route switches primary; now disable it and check
+        # that the first remaining enabled route is shown as primary.
+        dlg._set_route_model("builtin-gemini", "gemini-c")
+        dlg._set_route_model("builtin-openrouter", "openrouter-b")
+        dlg._route_rows["builtin-openrouter"]["enabled"].setChecked(False)
+        dlg._relayout_routes()
+        assert dlg._effective_primary_cid() == "builtin-gemini"
+        assert dlg._route_rows["builtin-gemini"]["name"].font().bold()
+        assert not dlg._route_rows["builtin-openrouter"]["name"].font().bold()
+    finally:
+        dlg.close()
+
+
+def test_confirming_same_model_does_not_enable_or_switch_primary():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    s.vlm.route_models = '{"builtin-openrouter": "openrouter-b"}'
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._route_rows["builtin-openrouter"]["enabled"].setChecked(False)
+        dlg._set_route_model("builtin-openrouter", "openrouter-b")
+        assert not dlg._route_rows["builtin-openrouter"]["enabled"].isChecked()
+        assert dlg._draft_primary_cid == "builtin-gemini"
+    finally:
+        dlg.close()

@@ -1287,3 +1287,22 @@ def test_all_non_string_names_are_errors_for_cloudflare_and_gemini(monkeypatch):
         "models": [{"name": 123,
                     "supportedGenerationMethods": ["generateContent"]}]})
     assert isinstance(L.fetch_model_catalog(conn("gemini"), None), L.VlmAttemptError)
+
+
+def test_model_list_judgement_matches_extraction_priority(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+
+    # data has only an empty id, so extraction falls through to Gemini name.
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"id": ""}], "models": [{"name": "models/gem"}]})
+    assert [e.model_id for e in L.fetch_model_catalog(conn, None)] == ["gem"]
+
+    # result is the selected Cloudflare envelope and is empty; a stray Gemini
+    # models[].name must not make this look like a non-empty successful list.
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "result": [], "models": [{"name": "models/gem"}]})
+    assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)

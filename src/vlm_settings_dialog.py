@@ -444,6 +444,10 @@ class VlmSettingsDialog(QDialog):
         if r is None:
             return
         model_id = str(model_id or "").strip()
+        if model_id == self._route_model(cid):
+            r["conn"].model_id = model_id
+            self._refresh_primary_style()
+            return
         combo = r["model_edit"]
         combo.blockSignals(True)
         combo.clear()
@@ -470,12 +474,24 @@ class VlmSettingsDialog(QDialog):
         self._refresh_route_status(cid)
         self._relayout_routes()
 
+    def _effective_primary_cid(self) -> str:
+        row_models = {
+            cid: row["model_edit"].currentText().strip()
+            for cid, row in self._route_rows.items()
+            if row["model_edit"].currentText().strip()
+        }
+        enabled = [cid for cid in self._route_order
+                   if self._route_rows[cid]["enabled"].isChecked()]
+        if self._draft_primary_cid in enabled and self._draft_primary_cid in row_models:
+            return self._draft_primary_cid
+        return next((cid for cid in enabled if cid in row_models), "")
+
     def _refresh_primary_style(self) -> None:
-        """Bold the route that will actually be used for generation."""
+        """Bold the effective route that Save will use for generation."""
+        effective = self._effective_primary_cid()
         for cid, row in self._route_rows.items():
             font = row["name"].font()
-            font.setBold(cid == self._draft_primary_cid
-                         and bool(self._draft_primary_model))
+            font.setBold(cid == effective)
             row["name"].setFont(font)
 
     def _open_model_picker(self, cid: str) -> None:
@@ -789,7 +805,7 @@ class VlmSettingsDialog(QDialog):
         if old_profile:
             legacy = vlm_config._legacy_selection(self._vlm)
             self._legacy_selection = legacy
-            if legacy is not None:
+            if legacy is not None and not self._draft_primary_cid:
                 cid, model_id = legacy
                 self._draft_primary_cid = cid
                 self._draft_primary_model = model_id
@@ -1480,10 +1496,7 @@ class VlmSettingsDialog(QDialog):
         enabled_cids = [
             cid for cid in self._route_order
             if self._route_rows[cid]["enabled"].isChecked()]
-        primary_cid = str(self._draft_primary_cid or "")
-        if (primary_cid not in row_models or primary_cid not in enabled_cids):
-            # A disabled route cannot remain the default generation route.
-            primary_cid = next((cid for cid in enabled_cids if cid in row_models), "")
+        primary_cid = self._effective_primary_cid()
         primary_model = row_models.get(primary_cid, "")
         keep_legacy = not primary_cid and bool(self._legacy_profile_id)
         pending = {
