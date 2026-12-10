@@ -460,3 +460,70 @@ def test_vlm_prompt_preview_dialog_shows_the_selected_preset_name():
         assert dialog.preset_name_edit.text() == "Preset One"
     finally:
         dialog.close()
+
+
+def test_vlm_prompt_preview_clears_edits_after_deleting_the_last_preset():
+    from PySide6.QtWidgets import QMessageBox
+
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    saved: list[tuple] = []
+    dialog = VlmPromptPreviewDialog(
+        _preview(custom=True), locale.get_string,
+        on_save=lambda *args: saved.append(args) or "new-id",
+        on_delete=lambda preset_id: True,
+        custom_prompts=[{"id": "p1", "name": "One",
+                         "system_prompt": "S", "user_prompt": "U"}],
+        selected_prompt_id="p1")
+    try:
+        QMessageBox.question = staticmethod(
+            lambda *a, **k: QMessageBox.StandardButton.Yes)
+        dialog._delete_preset()
+        assert dialog._custom_prompts == []
+        assert dialog.system_edit.toPlainText() == ""
+        assert dialog.user_edit.toPlainText() == ""
+        dialog._save_custom_prompts()
+        assert saved[-1][2:] == ("", "")
+    finally:
+        dialog.close()
+
+
+def test_vlm_prompt_preview_new_preset_name_avoids_existing_names():
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    dialog = VlmPromptPreviewDialog(
+        _preview(custom=True), locale.get_string,
+        on_save=lambda *args: "new-id",
+        custom_prompts=[
+            {"id": "p1", "name": f"{locale.get_string('Vlm', 'CustomPrompt_DefaultName')} 1",
+             "system_prompt": "", "user_prompt": ""},
+            {"id": "p2", "name": f"{locale.get_string('Vlm', 'CustomPrompt_DefaultName')} 2",
+             "system_prompt": "", "user_prompt": ""},
+        ])
+    try:
+        dialog._new_preset()
+        names = [p["name"] for p in dialog._custom_prompts]
+        assert len(names) == len(set(names))
+    finally:
+        dialog.close()
+
+
+def test_settings_dialog_opens_with_scalar_custom_prompts():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _qt_app()
+    for raw in ("123", "null", "true", '{"id": "p"}'):
+        s = A.load_settings(A.get_default_config())
+        s.vlm.custom_prompts = raw
+        dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+        try:
+            assert dlg._custom_prompt_list() == []
+        finally:
+            dlg.close()

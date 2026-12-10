@@ -796,26 +796,54 @@ class VlmSettingsDialog(QDialog):
             index += 1
         return f"{base} {index}"
 
+    @staticmethod
+    def _unique_prompt_name(prompts: list[dict], name: str,
+                            exclude_id: str = "") -> str:
+        names = {str(p.get("name", "")) for p in prompts if p["id"] != exclude_id}
+        if name not in names:
+            return name
+        index = 2
+        while f"{name} ({index})" in names:
+            index += 1
+        return f"{name} ({index})"
+
     def _migrate_legacy_custom_prompt(self) -> None:
         """Turn a legacy single custom prompt into a named preset (in memory)."""
         if getattr(self._vlm, "prompt_mode", "standard") != "custom":
             return
-        if str(getattr(self._vlm, "custom_prompt_id", "") or "").strip():
-            return
+        prompts = self._custom_prompt_list()
+        current_id = str(getattr(self._vlm, "custom_prompt_id", "") or "").strip()
+        current = next((p for p in prompts if p["id"] == current_id), None)
         system_prompt = str(getattr(self._vlm, "custom_system_prompt", "") or "")
         user_prompt = str(getattr(self._vlm, "custom_user_prompt", "") or "")
-        if not system_prompt.strip() and not user_prompt.strip():
+        if current is not None:
+            # Keep the raw generation fields in sync with the selected preset, even
+            # when a hand-edited config left them stale.
+            self._vlm.custom_system_prompt = current["system_prompt"]
+            self._vlm.custom_user_prompt = current["user_prompt"]
             return
-        prompts = self._custom_prompt_list()
-        preset_id = vlm_profiles.new_custom_prompt_id()
-        prompts.append({
-            "id": preset_id,
-            "name": self._default_prompt_name(prompts),
-            "system_prompt": system_prompt,
-            "user_prompt": user_prompt,
-        })
-        self._vlm.custom_prompts = vlm_profiles.custom_prompts_to_json(prompts)
-        self._vlm.custom_prompt_id = preset_id
+        if not system_prompt.strip() and not user_prompt.strip():
+            # A missing/stale id with no legacy text cannot select a preset; avoid
+            # showing a preset while generation still uses custom mode.
+            self._vlm.custom_prompt_id = ""
+            self._vlm.prompt_mode = "standard"
+            return
+        existing = next(
+            (p for p in prompts
+             if p["system_prompt"] == system_prompt
+             and p["user_prompt"] == user_prompt), None)
+        if existing is None:
+            existing = {
+                "id": vlm_profiles.new_custom_prompt_id(),
+                "name": self._default_prompt_name(prompts),
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+            }
+            prompts.append(existing)
+            self._vlm.custom_prompts = vlm_profiles.custom_prompts_to_json(prompts)
+        self._vlm.custom_prompt_id = existing["id"]
+        self._vlm.custom_system_prompt = existing["system_prompt"]
+        self._vlm.custom_user_prompt = existing["user_prompt"]
 
     def _reload_prompt_modes(self, select_value: str | None = None) -> None:
         """Rebuild the mode combo: built-ins followed by named custom presets."""
@@ -827,20 +855,19 @@ class VlmSettingsDialog(QDialog):
             self.prompt_mode_combo.addItem(label, value)
         presets = self._custom_prompt_list()
         for preset in presets:
-            # Plain names keep the list readable; the "Custom prompts..." button
-            # and the preview dialog make the preset's nature clear.
             self.prompt_mode_combo.addItem(preset["name"], f"custom:{preset['id']}")
         wanted = current or ""
-        if getattr(self._vlm, "prompt_mode", "standard") == "custom" and not wanted:
+        if not wanted and getattr(self._vlm, "prompt_mode", "standard") == "custom":
             selected_id = str(getattr(self._vlm, "custom_prompt_id", "") or "")
             wanted = f"custom:{selected_id}" if selected_id else ""
-            if not wanted and presets:
-                wanted = f"custom:{presets[0]['id']}"
-        if not wanted:
-            wanted = "standard"
-        index = self.prompt_mode_combo.findData(wanted)
-        if index < 0 and wanted.startswith("custom:") and presets:
-            index = self.prompt_mode_combo.findData(f"custom:{presets[0]['id']}")
+        if wanted.startswith("custom:"):
+            index = self.prompt_mode_combo.findData(wanted)
+            if index < 0:
+                # Never silently select a different preset for a stale id.
+                wanted = "standard"
+                index = self.prompt_mode_combo.findData(wanted)
+        else:
+            index = self.prompt_mode_combo.findData(wanted or "standard")
         self.prompt_mode_combo.setCurrentIndex(max(index, 0))
         self.prompt_mode_combo.blockSignals(False)
 
@@ -856,6 +883,7 @@ class VlmSettingsDialog(QDialog):
             pid = vlm_profiles.new_custom_prompt_id()
             entry = {"id": pid, "name": name}
             prompts.append(entry)
+        name = self._unique_prompt_name(prompts, name, exclude_id=pid)
         entry.update({"name": name, "system_prompt": system_prompt,
                       "user_prompt": user_prompt})
         previous = (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
@@ -885,32 +913,45 @@ class VlmSettingsDialog(QDialog):
     def _delete_custom_prompt(self, preset_id: str) -> bool:
         """Delete a named custom prompt and persist immediately."""
         prompts = [p for p in self._custom_prompt_list() if p["id"] != preset_id]
+        was_selected = self._vlm.custom_prompt_id == preset_id
         previous = (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
-                    self._vlm.custom_system_prompt, self._vlm.custom_user_prompt)
+                    self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+                    self._vlm.custom_user_prompt)
         self._vlm.custom_prompts = vlm_profiles.custom_prompts_to_json(prompts)
         selected = ""
         if prompts:
-            selected = (prompts[0]["id"] if self._vlm.custom_prompt_id == preset_id
-                        else self._vlm.custom_prompt_id)
-            entry = next((p for p in prompts if p["id"] == selected), prompts[0])
-            self._vlm.custom_prompt_id = entry["id"]
-            self._vlm.custom_system_prompt = entry["system_prompt"]
-            self._vlm.custom_user_prompt = entry["user_prompt"]
+            if was_selected:
+                entry = prompts[0]
+                selected = entry["id"]
+                self._vlm.custom_prompt_id = entry["id"]
+                self._vlm.custom_system_prompt = entry["system_prompt"]
+                self._vlm.custom_user_prompt = entry["user_prompt"]
+            else:
+                # Deleting a non-selected preset must not rewrite the selected
+                # preset or the prompt mode.
+                selected = self._vlm.custom_prompt_id
         else:
             self._vlm.custom_prompt_id = ""
             self._vlm.custom_system_prompt = ""
             self._vlm.custom_user_prompt = ""
+            if self._vlm.prompt_mode == "custom":
+                self._vlm.prompt_mode = "standard"
         if not self._persist_immediate_settings():
             (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
-             self._vlm.custom_system_prompt, self._vlm.custom_user_prompt) = previous
+             self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+             self._vlm.custom_user_prompt) = previous
             QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
                                  self._t("Vlm", "Settings_Save_Failed"))
             return False
         self._vlm_before_dialog.custom_prompts = self._vlm.custom_prompts
         self._vlm_before_dialog.custom_prompt_id = self._vlm.custom_prompt_id
+        self._vlm_before_dialog.prompt_mode = self._vlm.prompt_mode
         self._vlm_before_dialog.custom_system_prompt = self._vlm.custom_system_prompt
         self._vlm_before_dialog.custom_user_prompt = self._vlm.custom_user_prompt
-        self._reload_prompt_modes(f"custom:{selected}" if selected else "custom")
+        if was_selected and selected:
+            self._reload_prompt_modes(f"custom:{selected}")
+        else:
+            self._reload_prompt_modes()
         self._on_prompt_mode_changed()
         return True
 

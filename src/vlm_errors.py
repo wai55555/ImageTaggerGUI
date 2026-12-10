@@ -185,10 +185,7 @@ _POLICY_CODES = {"content_filter", "content_policy", "safety", "refusal", "block
 _ENTITLEMENT_MARKERS = (
     "not available on the workers free plan",
     "not available on the workers paid plan",
-    "not available on your plan",
     "upgrade to access this model",
-    "requires a paid plan",
-    "plan does not include",
 )
 
 
@@ -245,7 +242,10 @@ def reason_from_http_status(status: int, message: str = "",
         return VlmErrorReason.TIMEOUT
     if status == 429:
         return VlmErrorReason.RATE_LIMITED
-    if status in (401, 403):
+    if status == 401:
+        # A 401 is an authentication failure regardless of plan-related wording.
+        return VlmErrorReason.AUTH_ERROR
+    if status == 403:
         # 403 でも「モデルがプラン外」はキー不正ではない。
         if is_model_entitlement_block(message):
             return VlmErrorReason.MODEL_UNSUPPORTED

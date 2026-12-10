@@ -23,6 +23,7 @@ _APP = QApplication.instance() or QApplication([])
 
 import vlm_config
 import vlm_models as M
+import vlm_profiles
 import vlm_secrets
 import vlm_transport as T
 from vlm_transport import RawHttpResponse
@@ -527,11 +528,11 @@ def test_route_display_order_keeps_enabled_providers_first_for_old_settings():
     from vlm_settings_dialog import VlmSettingsDialog
 
     s = A.load_settings(A.get_default_config())
-    s.vlm.connection_order = "openrouter"
+    s.vlm.connection_order = "openrouter,anthropic"
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
         order = _dialog_provider_order(dlg)
-        assert order[:2] == ["openrouter", "gemini"]
+        assert order[:2] == ["openrouter", "anthropic"]
         assert set(order) == set(dlg._route_rows[cid]["conn"].provider_id
                                 for cid in dlg._route_rows)
     finally:
@@ -556,12 +557,15 @@ def test_route_display_order_persists_reordering_of_disabled_rows(tmp_path, monk
         dlg.close()
 
     reloaded = A.load_settings(A.load_config())
-    assert reloaded.vlm.route_display_order.split(",")[0] == "xai"
+    saved_order = reloaded.vlm.route_display_order.split(",")
+    assert saved_order[0] == "xai"
+    assert saved_order[-1] == "huggingface"
+    assert len(saved_order) == len(set(saved_order))
     # The enabled set is unchanged; display order is separate.
     assert reloaded.vlm.connection_order == "gemini"
     dlg2 = VlmSettingsDialog(reloaded, lambda sec, key, **kw: key)
     try:
-        assert _dialog_provider_order(dlg2)[0] == "xai"
+        assert _dialog_provider_order(dlg2) == saved_order
     finally:
         dlg2.close()
 
@@ -598,6 +602,8 @@ def test_custom_prompt_mode_editor_saves_and_survives_cancel(tmp_path, monkeypat
         # The preview dialog saves immediately; Cancel must keep it.
         dlg._restore_unsaved_vlm()
         assert s.vlm.prompt_mode == "custom"
+        assert s.vlm.custom_prompt_id == pid
+        assert dlg.prompt_mode_combo.currentData() == f"custom:{pid}"
         assert s.vlm.custom_user_prompt == "USR"
     finally:
         dlg.close()
@@ -631,6 +637,10 @@ def test_multiple_custom_prompts_can_be_added_selected_and_deleted(tmp_path, mon
         assert dlg._delete_custom_prompt(second) is True
         prompts = vlm_profiles.parse_custom_prompts(s.vlm.custom_prompts)
         assert [p["name"] for p in prompts] == ["First"]
+        assert s.vlm.custom_prompt_id == first
+        assert s.vlm.custom_system_prompt == "SYS1"
+        assert s.vlm.custom_user_prompt == "USER1"
+        assert dlg.prompt_mode_combo.currentData() == f"custom:{first}"
         reloaded = A.load_settings(A.load_config())
         assert [p["name"] for p in vlm_profiles.parse_custom_prompts(
             reloaded.vlm.custom_prompts)] == ["First"]
@@ -700,3 +710,208 @@ def test_no_duplicate_custom_prompt_entry_and_legacy_prompt_migration():
             f"custom:{prompts[0]['id']}") >= 0
     finally:
         dlg2.close()
+
+
+def test_legacy_migration_survives_save_and_cancel():
+    import app_settings as A
+    import vlm_profiles
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    legacy = A.load_settings(A.get_default_config())
+    legacy.vlm.prompt_mode = "custom"
+    legacy.vlm.custom_system_prompt = "LEGACY SYS"
+    legacy.vlm.custom_user_prompt = "LEGACY USER"
+    legacy.vlm.custom_prompts = ""
+    legacy.vlm.custom_prompt_id = ""
+    dlg = VlmSettingsDialog(legacy, lambda sec, key, **kw: key)
+    try:
+        prompts = vlm_profiles.parse_custom_prompts(legacy.vlm.custom_prompts)
+        assert len(prompts) == 1
+        assert prompts[0]["system_prompt"] == "LEGACY SYS"
+        saved = dlg._vlm.custom_prompt_id
+        dlg._restore_unsaved_vlm()
+        assert legacy.vlm.custom_system_prompt == "LEGACY SYS"
+        assert legacy.vlm.custom_user_prompt == "LEGACY USER"
+        assert saved
+    finally:
+        dlg.close()
+
+
+def test_last_custom_prompt_deletion_clears_mode_and_fields(tmp_path, monkeypatch):
+    import app_settings as A
+    import vlm_profiles
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    config_path = tmp_path / "config.ini"
+    monkeypatch.setattr(A, "CONFIG_PATH", config_path)
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        pid = dlg._save_custom_prompt_preset(None, "Only", "S", "U")
+        assert pid and s.vlm.prompt_mode == "custom"
+        assert dlg._delete_custom_prompt(pid) is True
+        assert s.vlm.prompt_mode == "standard"
+        assert s.vlm.custom_prompt_id == ""
+        assert s.vlm.custom_system_prompt == ""
+        assert s.vlm.custom_user_prompt == ""
+        assert dlg._vlm_before_dialog.prompt_mode == "standard"
+        reloaded = A.load_settings(A.load_config())
+        assert reloaded.vlm.prompt_mode == "standard"
+        assert reloaded.vlm.custom_prompt_id == ""
+    finally:
+        dlg.close()
+
+
+def test_deleting_unselected_preset_keeps_standard_mode_and_legacy_text(
+        tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.prompt_mode = "standard"
+    s.vlm.custom_prompt_id = ""
+    s.vlm.custom_system_prompt = "KEEP SYS"
+    s.vlm.custom_user_prompt = "KEEP USER"
+    s.vlm.custom_prompts = vlm_profiles.custom_prompts_to_json([
+        {"id": "a", "name": "A", "system_prompt": "A SYS", "user_prompt": "A USER"},
+        {"id": "b", "name": "B", "system_prompt": "B SYS", "user_prompt": "B USER"},
+    ])
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert dlg._delete_custom_prompt("b") is True
+        assert s.vlm.prompt_mode == "standard"
+        assert s.vlm.custom_system_prompt == "KEEP SYS"
+        assert s.vlm.custom_user_prompt == "KEEP USER"
+        assert s.vlm.custom_prompt_id == ""
+    finally:
+        dlg.close()
+
+
+def test_stale_custom_prompt_id_is_not_replaced_by_first_preset(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.prompt_mode = "custom"
+    s.vlm.custom_prompt_id = "stale"
+    s.vlm.custom_system_prompt = ""
+    s.vlm.custom_user_prompt = ""
+    s.vlm.custom_prompts = vlm_profiles.custom_prompts_to_json([
+        {"id": "first", "name": "First", "system_prompt": "S", "user_prompt": "U"},
+    ])
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._on_save()
+        reloaded = A.load_settings(A.load_config())
+        assert reloaded.vlm.custom_prompt_id != "first"
+        assert reloaded.vlm.prompt_mode == "standard"
+    finally:
+        dlg.close()
+
+
+def test_legacy_migration_persists_after_save(tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    legacy = A.load_settings(A.get_default_config())
+    legacy.vlm.prompt_mode = "custom"
+    legacy.vlm.custom_system_prompt = "LEGACY SYS"
+    legacy.vlm.custom_user_prompt = "LEGACY USER"
+    legacy.vlm.custom_prompts = ""
+    legacy.vlm.custom_prompt_id = ""
+    dlg = VlmSettingsDialog(legacy, lambda sec, key, **kw: key)
+    try:
+        dlg._on_save()
+    finally:
+        dlg.close()
+    reloaded = A.load_settings(A.load_config())
+    prompts = vlm_profiles.parse_custom_prompts(reloaded.vlm.custom_prompts)
+    assert len(prompts) == 1
+    assert prompts[0]["system_prompt"] == "LEGACY SYS"
+    assert reloaded.vlm.custom_prompt_id == prompts[0]["id"]
+
+
+def test_legacy_migration_reuses_an_identical_existing_preset():
+    import app_settings as A
+    import vlm_profiles
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.prompt_mode = "custom"
+    s.vlm.custom_prompt_id = ""
+    s.vlm.custom_system_prompt = "SAME SYS"
+    s.vlm.custom_user_prompt = "SAME USER"
+    s.vlm.custom_prompts = vlm_profiles.custom_prompts_to_json([
+        {"id": "existing", "name": "Existing",
+         "system_prompt": "SAME SYS", "user_prompt": "SAME USER"},
+    ])
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        prompts = vlm_profiles.parse_custom_prompts(s.vlm.custom_prompts)
+        assert len(prompts) == 1
+        assert s.vlm.custom_prompt_id == "existing"
+    finally:
+        dlg.close()
+
+
+def test_stale_prompt_id_preview_matches_generation_prompt():
+    import app_settings as A
+    from vlm_config import build_generation_profile
+    from vlm_profiles import build_system_prompt
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.prompt_mode = "custom"
+    s.vlm.custom_prompt_id = "stale"
+    s.vlm.custom_system_prompt = "STALE SYS"
+    s.vlm.custom_user_prompt = "STALE USER"
+    s.vlm.custom_prompts = ""
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        preview = dlg._current_generation_profile()
+        generated = build_generation_profile(s.vlm)
+        assert preview.custom_system_prompt == generated.custom_system_prompt
+        assert build_system_prompt(preview) == build_system_prompt(generated)
+        assert s.vlm.custom_prompt_id != "stale"
+    finally:
+        dlg.close()
+
+
+def test_custom_prompt_save_renames_a_duplicate_name(tmp_path, monkeypatch):
+    import app_settings as A
+    import vlm_profiles
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        first = dlg._save_custom_prompt_preset(None, "Same", "S1", "U1")
+        second = dlg._save_custom_prompt_preset(None, "Same", "S2", "U2")
+        assert first and second
+        names = [p["name"] for p in vlm_profiles.parse_custom_prompts(
+            s.vlm.custom_prompts)]
+        assert len(names) == len(set(names))
+    finally:
+        dlg.close()
+
+
+def test_empty_custom_mode_without_text_falls_back_to_standard():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.prompt_mode = "custom"
+    s.vlm.custom_prompt_id = ""
+    s.vlm.custom_system_prompt = ""
+    s.vlm.custom_user_prompt = ""
+    s.vlm.custom_prompts = ""
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert s.vlm.prompt_mode == "standard"
+        assert dlg.prompt_mode_combo.currentData() == "standard"
+    finally:
+        dlg.close()

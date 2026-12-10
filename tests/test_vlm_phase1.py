@@ -535,3 +535,20 @@ def test_catalog_capability_classification_covers_all_builtin_providers():
     print("  capability catalog: all enabled providers + metadata: OK")
 
 
+
+
+def test_plan_entitlement_is_only_a_403_model_error():
+    import vlm_errors as E
+    entitlement = ("AiError: Model @cf/thinkingmachines/inkling-2-small is not "
+                   "available on the Workers Free plan")
+    assert E.reason_from_http_status(403, entitlement) is E.VlmErrorReason.MODEL_UNSUPPORTED
+    assert E.reason_from_http_status(401, entitlement) is E.VlmErrorReason.AUTH_ERROR
+    feature_plan = "This feature is not available on your plan"
+    assert E.is_model_entitlement_block(feature_plan) is False
+    assert E.reason_from_http_status(403, feature_plan) is E.VlmErrorReason.AUTH_ERROR
+
+
+def test_scalar_custom_prompts_json_is_treated_as_empty():
+    import vlm_profiles
+    for raw in ("123", "null", "true", '{"id": "p"}'):
+        assert vlm_profiles.parse_custom_prompts(raw) == []

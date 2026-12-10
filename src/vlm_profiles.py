@@ -55,6 +55,8 @@ def parse_custom_prompts(raw: object) -> list[dict]:
         data = list(raw)
     else:
         return []
+    if not isinstance(data, (list, tuple)):
+        return []
     out: list[dict] = []
     seen: set[str] = set()
     for item in data:

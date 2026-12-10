@@ -231,17 +231,27 @@ class VlmPromptPreviewDialog(QDialog):
         preset = self._current_preset()
         self.preset_delete_btn.setEnabled(preset is not None)
         if preset is None:
-            self.preset_name_edit.setText(
-                self._t("Vlm", "CustomPrompt_DefaultName"))
+            self.preset_name_edit.setText(self._default_preset_name())
+            self.system_edit.clear()
+            self.user_edit.clear()
+            self.save_status.setText("")
             return
         self.preset_name_edit.setText(preset["name"])
         self.system_edit.setPlainText(preset["system_prompt"])
         self.user_edit.setPlainText(preset["user_prompt"])
         self.save_status.setText("")
 
+    def _default_preset_name(self) -> str:
+        base = self._t("Vlm", "CustomPrompt_DefaultName")
+        names = {str(p.get("name", "")) for p in self._custom_prompts}
+        index = 1
+        while f"{base} {index}" in names:
+            index += 1
+        return f"{base} {index}"
+
     def _new_preset(self) -> None:
         pid = vlm_profiles.new_custom_prompt_id()
-        name = f"{self._t('Vlm', 'CustomPrompt_DefaultName')} {len(self._custom_prompts) + 1}"
+        name = self._default_preset_name()
         self._custom_prompts.append({
             "id": pid, "name": name, "system_prompt": "", "user_prompt": ""})
         self._reload_preset_combo(pid)

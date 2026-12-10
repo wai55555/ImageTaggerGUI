@@ -64,6 +64,9 @@ _DIAG_MAX_OUTPUT_TOKENS = 128
 # 128 で打ち切られた場合だけ、推論型 VLM の本文まで確認するために1回だけ
 # 大きな上限で再試行する。通常モデルは1回のままなので診断は速い。
 _DIAG_RETRY_MAX_OUTPUT_TOKENS = 1024
+# Connection/model keys whose retry budget was already exhausted. Re-running the
+# same diagnostic should not spend a second API call again.
+_RETRY_EXHAUSTED: set[tuple[str, str]] = set()
 
 DIAG_ITEM_LABEL_KEYS: dict[str, str] = {
     "URL format": "Diag_Item_Url_Format",
@@ -388,7 +391,7 @@ def _run_lightweight_probe(rep: DiagReport, conn: VlmConnection,
     rep.http_status = raw.status
     provider_detail = _response_error_detail(raw)
     rep.billing_blocked = is_billing_or_credit_block(provider_detail)
-    entitlement_blocked = is_model_entitlement_block(provider_detail)
+    entitlement_blocked = raw.status == 403 and is_model_entitlement_block(provider_detail)
     if raw.status == 200 and isinstance(raw.json_body, (dict, list)):
         try:
             model_entries = _extract_catalog(raw.json_body, conn.provider_id)
@@ -684,7 +687,7 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
     rep.http_status = raw.status
     provider_detail = _response_error_detail(raw)
     billing_blocked = is_billing_or_credit_block(provider_detail)
-    entitlement_blocked = is_model_entitlement_block(provider_detail)
+    entitlement_blocked = raw.status == 403 and is_model_entitlement_block(provider_detail)
     rep.billing_blocked = billing_blocked
     if raw.status == 200:
         rep.add("HTTP response", DiagStatus.PASS, "200 OK",
@@ -762,8 +765,10 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
     ext = _classify_extraction(raw, protocol, conn.text_path)
     # 128 で打ち切られた場合だけ、推論型モデルの本文まで確認するために
     # 1回だけ大きな上限で再試行する（通常モデルはここを通らない）。
+    retry_key = (conn.connection_id, conn.model_id)
     if (raw.status == 200 and ext[0] is DiagStatus.WARN
-            and ext[2] == "Diag_D_Extract_Truncated"):
+            and ext[2] == "Diag_D_Extract_Truncated"
+            and retry_key not in _RETRY_EXHAUSTED):
         try:
             retry_req = _build_diagnostic_request(_DIAG_RETRY_MAX_OUTPUT_TOKENS)
             retry_raw = execute_http(
@@ -779,6 +784,7 @@ def diagnose(conn: VlmConnection, api_key: str | None, *,
             if retry_ext[0] is DiagStatus.PASS:
                 ext = retry_ext
             elif retry_ext[2] == "Diag_D_Extract_Truncated":
+                _RETRY_EXHAUSTED.add(retry_key)
                 detail = (
                     "response still truncated at diagnostic retry "
                     f"max_output_tokens={_DIAG_RETRY_MAX_OUTPUT_TOKENS}; endpoint is "

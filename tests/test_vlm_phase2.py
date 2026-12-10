@@ -1001,3 +1001,87 @@ def test_diagnostics_retries_truncated_reasoning_model_once(monkeypatch):
     monkeypatch.setattr(D, "execute_http", _answered)
     D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
     assert calls == [D._DIAG_MAX_OUTPUT_TOKENS]
+
+
+def test_diagnostics_does_not_retry_an_exhausted_model_again(monkeypatch):
+    import vlm_diagnostics as D
+    from vlm_transport import RawHttpResponse
+
+    cf = VlmConnection(
+        "retry-exhausted-test", "Cloudflare", ConnectionKind.BUILTIN,
+        "openai_chat_completions",
+        "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1",
+        "@cf/thinkingmachines/inkling-2-small",
+        auth=AuthSpec(type="bearer", secret_ref="x"),
+        provider_id="cloudflare")
+    truncated = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    calls: list[int] = []
+
+    def _always(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, truncated, "")
+
+    D._RETRY_EXHAUSTED.discard((cf.connection_id, cf.model_id))
+    monkeypatch.setattr(D, "execute_http", _always)
+    try:
+        D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+        assert calls == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+        calls.clear()
+        D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+        assert calls == [D._DIAG_MAX_OUTPUT_TOKENS]
+    finally:
+        D._RETRY_EXHAUSTED.discard((cf.connection_id, cf.model_id))
+
+
+def test_diagnostics_does_not_retry_non_200_or_extraction_failure(monkeypatch):
+    import vlm_diagnostics as D
+    from vlm_transport import RawHttpResponse
+
+    conn = VlmConnection(
+        "retry-no-test", "Test", ConnectionKind.BUILTIN,
+        "openai_chat_completions", "http://127.0.0.1:9/v1", "model",
+        auth=AuthSpec(type="bearer", secret_ref="x"), provider_id="openai")
+    calls: list[int] = []
+
+    def _500(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(500, {}, {"error": "server"}, "server")
+
+    monkeypatch.setattr(D, "execute_http", _500)
+    D.diagnose(conn, api_key="key", do_live_request=True)
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS]
+
+    calls.clear()
+    empty_stop = {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}
+
+    def _empty(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, empty_stop, "")
+
+    monkeypatch.setattr(D, "execute_http", _empty)
+    D.diagnose(conn, api_key="key", do_live_request=True)
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS]
+
+
+def test_diagnostics_retry_failure_keeps_the_first_result(monkeypatch):
+    import vlm_diagnostics as D
+    from vlm_transport import RawHttpResponse
+
+    conn = VlmConnection(
+        "retry-fail-test", "Test", ConnectionKind.BUILTIN,
+        "openai_chat_completions", "http://127.0.0.1:9/v1", "model",
+        auth=AuthSpec(type="bearer", secret_ref="x"), provider_id="openai")
+    truncated = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    calls: list[int] = []
+
+    def _fake(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        if len(calls) == 1:
+            return RawHttpResponse(200, {}, truncated, "")
+        raise RuntimeError("retry failed")
+
+    monkeypatch.setattr(D, "execute_http", _fake)
+    rep = D.diagnose(conn, api_key="key", do_live_request=True)
+    item = {i.name: i for i in rep.items}["Caption extraction"]
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+    assert item.status is D.DiagStatus.WARN
