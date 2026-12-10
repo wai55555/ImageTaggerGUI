@@ -82,10 +82,6 @@ def fetch_model_catalog(conn: VlmConnection, api_key: str | None,
     if isinstance(raw, VlmAttemptError):
         return raw
     entries = _extract_catalog(raw, conn.provider_id)
-    if _has_non_string_model_ids(raw):
-        return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
-                               "model ids must be strings",
-                               message_key="ModelList_No_Model_Ids")
     if not entries:
         if _has_catalog_rows(raw) and not _has_any_model_ids(raw):
             return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
@@ -201,17 +197,6 @@ def _has_any_model_ids(body) -> bool:
         and row["name"].strip() for row in result))
 
 
-def _has_non_string_model_ids(body) -> bool:
-    for rows in _catalog_row_lists(body):
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            value = row.get("id")
-            if value is not None and not isinstance(value, str):
-                return True
-    return False
-
-
 def _has_known_catalog_envelope(body) -> bool:
     """Distinguish a valid empty list from an unrecognised response shape."""
     if isinstance(body, list):
@@ -225,7 +210,9 @@ def _has_known_catalog_envelope(body) -> bool:
 def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
     """プロバイダー別レスポンスを能力付きの共通行へ変換する。"""
     rows = body.get("data") if isinstance(body, dict) else body
-    if isinstance(rows, list) and any(isinstance(row, dict) and "id" in row for row in rows):
+    if isinstance(rows, list) and any(
+            isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row["id"].strip() for row in rows):
         # llama.cpp は OpenAI 形式の data[].id と、能力情報を含む互換形式の
         # models[].model/capabilities を併せて返す。IDをキーに能力情報を補う。
         extras = {}
@@ -234,14 +221,15 @@ def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
             for extra in model_rows:
                 if not isinstance(extra, dict):
                     continue
-                extra_id = str(extra.get("id") or extra.get("model") or extra.get("name") or "").strip()
+                raw_id = extra.get("id", extra.get("model", extra.get("name", "")))
+                extra_id = raw_id.strip() if isinstance(raw_id, str) else ""
                 if extra_id:
                     extras[extra_id] = extra
         out = []
         for row in rows:
-            if not isinstance(row, dict) or not row.get("id"):
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
-            mid = str(row["id"]).strip()
+            mid = row["id"].strip()
             if mid:
                 metadata = dict(row)
                 for key, value in extras.get(mid, {}).items():
@@ -254,12 +242,13 @@ def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
     # （Gemini の models[].name とは別形式。id を持つ行だけをここで拾う。）
     id_rows = body.get("models") if isinstance(body, dict) else None
     if isinstance(id_rows, list) and any(
-            isinstance(row, dict) and str(row.get("id", "")).strip() for row in id_rows):
+            isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row["id"].strip() for row in id_rows):
         out = []
         for row in id_rows:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
-            mid = str(row.get("id", "")).strip()
+            mid = row["id"].strip()
             if mid:
                 out.append(_entry_from_row(provider_id, mid, row))
         return out
@@ -269,9 +258,9 @@ def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
     if isinstance(cf, list):
         out = []
         for row in cf:
-            if not isinstance(row, dict) or not row.get("name"):
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str):
                 continue
-            mid = str(row["name"]).strip()
+            mid = row["name"].strip()
             if mid:
                 out.append(_entry_from_row(provider_id, mid, row))
         return out
@@ -286,7 +275,9 @@ def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
             methods = row.get("supportedGenerationMethods") or row.get("supported_generation_methods") or []
             if methods and "generateContent" not in methods:
                 continue
-            name = str(row.get("name", "")).strip()
+            if not isinstance(row.get("name"), str):
+                continue
+            name = row["name"].strip()
             mid = name[len("models/"):] if name.startswith("models/") else name
             if mid:
                 out.append(_entry_from_row(provider_id, mid, row))
