@@ -1111,3 +1111,47 @@ def test_old_profile_id_survives_when_its_route_is_disabled(tmp_path, monkeypatc
     reloaded.vlm.connection_order = "gemini,openrouter"
     assert vlm_config.selection_for_settings(reloaded.vlm) == (
         "builtin-gemini", "gemma-4-31b-it")
+
+
+def test_disabling_the_legacy_route_in_dialog_does_not_make_it_primary(
+        tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_profile_id = "gemma-4-31b-it"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._route_rows["builtin-gemini"]["enabled"].setChecked(False)
+        dlg._on_save()
+    finally:
+        dlg.close()
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.model_profile_id == "gemma-4-31b-it"
+    assert reloaded.vlm.model_connection_id == ""
+    assert reloaded.vlm.selected_model_id == ""
+    reloaded.vlm.connection_order = "gemini"
+    assert vlm_config.selection_for_settings(reloaded.vlm) == (
+        "builtin-gemini", "gemma-4-31b-it")
+
+
+def test_clearing_the_legacy_route_model_does_not_restore_it_as_primary(
+        tmp_path, monkeypatch):
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_profile_id = "gemma-4-31b-it"
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._set_route_model("builtin-gemini", "")
+        dlg._on_save()
+    finally:
+        dlg.close()
+    reloaded = A.load_settings(A.load_config())
+    assert reloaded.vlm.model_profile_id == "gemma-4-31b-it"
+    assert reloaded.vlm.model_connection_id == ""
+    assert reloaded.vlm.selected_model_id == ""
+    assert "builtin-gemini" not in vlm_config.route_model_map(reloaded.vlm)

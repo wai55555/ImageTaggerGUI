@@ -1483,12 +1483,16 @@ class VlmSettingsDialog(QDialog):
             "language": self.language_combo.currentData() or "en",
             "max_output_tokens": int(self.max_tokens.value()),
         }
-        if keep_legacy and self._legacy_selection is not None:
+        if (keep_legacy and self._legacy_selection is not None):
             legacy_cid, legacy_model = self._legacy_selection
-            pending["model_connection_id"] = legacy_cid
-            pending["selected_provider_id"] = vlm_config._builtin_connection_provider(
-                legacy_cid)
-            pending["selected_model_id"] = legacy_model
+            # Restore the legacy route only if it is still enabled and still has
+            # a model in this dialog. Otherwise keep only the old profile id so a
+            # route the user just disabled/cleared cannot become primary again.
+            if legacy_cid in enabled_cids and legacy_cid in row_models:
+                pending["model_connection_id"] = legacy_cid
+                pending["selected_provider_id"] = (
+                    vlm_config._builtin_connection_provider(legacy_cid))
+                pending["selected_model_id"] = legacy_model
         pending["connection_order"] = ",".join(enabled_providers)
         # ▲▼ の並びは無効行も含めて保存する（connection_order は有効集合専用）。
         pending["route_display_order"] = ",".join(
