@@ -794,7 +794,7 @@ class VlmSettingsDialog(QDialog):
                 self._draft_primary_cid = cid
                 self._draft_primary_model = model_id
                 self._draft_primary_provider = vlm_config._builtin_connection_provider(cid)
-                self._draft_models[cid] = model_id
+                self._draft_models.setdefault(cid, model_id)
         self._rebuild_routes()
 
         self.mode_builtin.setChecked(self._vlm.execution_mode != "custom_single")
@@ -1543,6 +1543,12 @@ class VlmSettingsDialog(QDialog):
                                  self._t("Vlm", "Settings_Save_Failed"))
             return
         self._dialog_saved = True
+        # The explicit save repaired the file; resume normal automatic saves.
+        app_settings._CONFIG_LOAD_BROKEN = False
+        self._config_load_broken = False
+        parent = self.parentWidget()
+        if parent is not None and hasattr(parent, "_config_load_broken"):
+            parent._config_load_broken = False
         self.accept()
 
     def _restore_unsaved_vlm(self) -> None:

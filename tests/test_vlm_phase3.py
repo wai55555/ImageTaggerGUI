@@ -1163,7 +1163,7 @@ def test_deleting_unselected_last_preset_keeps_custom_text(tmp_path, monkeypatch
 
     monkeypatch.setattr(A, "CONFIG_PATH", tmp_path / "config.ini")
     s = A.load_settings(A.get_default_config())
-    s.vlm.prompt_mode = "custom"
+    s.vlm.prompt_mode = "standard"
     s.vlm.custom_prompt_id = ""
     s.vlm.custom_system_prompt = "KEEP"
     s.vlm.custom_user_prompt = "KEEP U"
@@ -1172,8 +1172,10 @@ def test_deleting_unselected_last_preset_keeps_custom_text(tmp_path, monkeypatch
     ])
     dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
     try:
+        assert len(dlg._custom_prompt_list()) == 1
         assert dlg._delete_custom_prompt("a") is True
-        assert s.vlm.prompt_mode == "custom"
+        assert dlg._custom_prompt_list() == []
+        assert s.vlm.prompt_mode == "standard"
         assert s.vlm.custom_system_prompt == "KEEP"
         assert s.vlm.custom_user_prompt == "KEEP U"
     finally:

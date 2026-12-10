@@ -176,13 +176,29 @@ def _has_catalog_rows(body) -> bool:
 
 
 def _has_any_model_ids(body) -> bool:
-    for rows in _catalog_row_lists(body):
-        for row in rows:
-            if isinstance(row, dict) and any(
-                    isinstance(row.get(key), str) and row.get(key).strip()
-                    for key in ("id", "name", "model")):
-                return True
-    return False
+    """Match the id sources that _extract_catalog() actually consumes."""
+    if isinstance(body, list):
+        return any(isinstance(row, dict)
+                   and isinstance(row.get("id"), str) and row["id"].strip()
+                   for row in body)
+    if not isinstance(body, dict):
+        return False
+    data = body.get("data")
+    if isinstance(data, list) and any(
+            isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row["id"].strip() for row in data):
+        return True
+    models = body.get("models")
+    if isinstance(models, list) and any(
+            isinstance(row, dict)
+            and ((isinstance(row.get("id"), str) and row["id"].strip())
+                 or (isinstance(row.get("name"), str) and row["name"].strip()))
+            for row in models):
+        return True
+    result = body.get("result")
+    return bool(isinstance(result, list) and any(
+        isinstance(row, dict) and isinstance(row.get("name"), str)
+        and row["name"].strip() for row in result))
 
 
 def _has_non_string_model_ids(body) -> bool:

@@ -126,7 +126,8 @@ def build_prompt_preview(
         # 「prompt_mode が上書きされた」と表示する。
         PromptPreviewSetting("prompt_mode", profile.prompt_mode.value, "prompt",
                              legacy_override),
-        PromptPreviewSetting("language", profile.language, "prompt", legacy_override),
+        PromptPreviewSetting("language", profile.language, "prompt",
+                             custom_system_prompt_active),
 
         PromptPreviewSetting("detail_level", profile.detail_level.value, "prompt",
                              legacy_override,
