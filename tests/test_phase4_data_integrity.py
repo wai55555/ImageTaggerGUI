@@ -378,3 +378,17 @@ def test_tag_map_is_reloaded_when_the_primary_csv_appears(monkeypatch, tmp_path)
     finally:
         window.close()
         app.processEvents()
+
+
+def test_null_version_connections_json_is_backed_up_before_save(monkeypatch, tmp_path):
+    import vlm_config
+
+    path = tmp_path / "vlm_connections.json"
+    original = '{"version": null, "connections": []}'
+    path.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(vlm_config, "VLM_CONNECTIONS_PATH", path)
+    assert vlm_config.load_custom_connections() == []
+    assert vlm_config.save_custom_connections([]) is True
+    backups = list(tmp_path.glob("vlm_connections.json.broken-*.bak"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == original

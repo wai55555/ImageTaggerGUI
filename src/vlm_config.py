@@ -73,8 +73,8 @@ def _reader_accepts(raw: bytes, *, expected_version: int, list_key: str) -> bool
         return False
     if not isinstance(data, dict):
         return False
-    version = data.get("version")
-    if version is not None:
+    if "version" in data:
+        version = data.get("version")
         if isinstance(version, bool):
             return False
         try:
@@ -520,7 +520,7 @@ def migrate_legacy_model_overrides(vlm_settings) -> bool:
             connection_id, model_id = legacy_selection
             vlm_settings.model_connection_id = connection_id
             vlm_settings.selected_provider_id = _builtin_connection_provider(connection_id)
-            vlm_settings.selected_model_id = model_id
+            vlm_settings.selected_model_id = rows.get(connection_id, model_id)
         else:
             for provider in enabled_order:
                 cid = _builtin_connection_id(provider)

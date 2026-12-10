@@ -605,3 +605,15 @@ def test_main_window_keeps_the_seed_marker_from_startup(monkeypatch, tmp_path):
     finally:
         window.close()
         app.processEvents()
+
+
+def test_empty_custom_preview_keeps_detail_controls_used():
+    from vlm_prompt_preview import build_prompt_preview
+    from vlm_profiles import GenerationProfile, PromptMode
+
+    preview = build_prompt_preview(GenerationProfile(
+        prompt_mode=PromptMode.CUSTOM, custom_system_prompt="",
+        custom_user_prompt="U"))
+    assert preview.custom_system_prompt_active is False
+    detail = next(s for s in preview.settings if s.name == "detail_level")
+    assert detail.ignored_by_mode is False

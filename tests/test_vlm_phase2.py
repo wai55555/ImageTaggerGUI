@@ -522,6 +522,25 @@ def test_diagnostics_cloudflare_token_verify(monkeypatch):
     import vlm_diagnostics as D
     from vlm_transport import RawHttpResponse
 
+    class _Sock:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def settimeout(self, *args):
+            pass
+
+    class _Ctx:
+        check_hostname = True
+        verify_mode = None
+        def wrap_socket(self, sock, server_hostname=None):
+            return _Sock()
+
+    monkeypatch.setattr(D.socket, "getaddrinfo",
+                        lambda *a, **k: [(2, 1, 6, "", ("127.0.0.1", 443))])
+    monkeypatch.setattr(D.socket, "create_connection", lambda *a, **k: _Sock())
+    monkeypatch.setattr(D.ssl, "create_default_context", lambda: _Ctx())
+
     cf = VlmConnection("builtin-cloudflare", "Cloudflare", ConnectionKind.BUILTIN,
                        "openai_chat_completions",
                        "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
@@ -1142,3 +1161,14 @@ def test_all_filtered_rows_are_a_successful_empty_list(monkeypatch):
                         "supportedGenerationMethods": ["countTokens"]}]}
     monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
     assert L.fetch_model_catalog(conn, None) == []
+
+
+def test_non_string_name_with_valid_id_does_not_fail_the_list(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+    body = {"data": [{"id": "model-a", "name": 123}]}
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+    assert L.fetch_model_catalog(conn, None)[0].model_id == "model-a"

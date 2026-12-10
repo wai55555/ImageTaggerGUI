@@ -895,3 +895,16 @@ def test_fallback_on_tries_the_selected_connection_first(monkeypatch):
     runtime = worker._build_runtime()
     assert runtime is not None
     assert runtime["candidates"].connection_ids[0] == "builtin-gemini"
+
+
+def test_legacy_primary_uses_its_migrated_override_model() -> None:
+    s = _settings(order="gemini")
+    s.model_profile_id = "gemma-4-31b-it"
+    s.model_id_overrides = "gemma-4-31b-it:gemini=gemini-override"
+    assert vlm_config.migrate_legacy_model_overrides(s) is True
+    assert s.model_connection_id == "builtin-gemini"
+    assert s.selected_model_id == "gemini-override"
+
+
+def test_cache_save_failure_is_reported_by_return_value() -> None:
+    assert M.save_live_models("gemini", [M.LiveModel("m", "\ud800")]) is False

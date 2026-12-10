@@ -559,3 +559,10 @@ def test_numeric_429_is_rate_limited_before_entitlement():
     message = "Rate limit exceeded; higher throughput requires a paid plan"
     assert E.reason_from_provider_code("429", message) is E.VlmErrorReason.RATE_LIMITED
     assert E.reason_from_provider_code("403", message) is E.VlmErrorReason.AUTH_ERROR
+
+
+def test_numeric_403_uses_entitlement_message_for_model_error():
+    import vlm_errors as E
+    msg = "Model x is not available on the Workers Free plan"
+    assert E.reason_from_provider_code("403", msg) is E.VlmErrorReason.MODEL_UNSUPPORTED
+    assert E.reason_from_provider_code("401", msg) is E.VlmErrorReason.AUTH_ERROR

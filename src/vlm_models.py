@@ -152,7 +152,7 @@ def save_live_models(provider_id: str, models, fetched_at: str | None = None) ->
         with _LIVE_LOCK:
             _LIVE_FETCHED_AT[provider] = stamp
         return True
-    except OSError:
+    except (OSError, UnicodeError, ValueError, TypeError):
         return False
 
 

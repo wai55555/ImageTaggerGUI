@@ -190,10 +190,9 @@ def _has_non_string_model_ids(body) -> bool:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            for key in ("id", "name", "model"):
-                value = row.get(key)
-                if value is not None and not isinstance(value, str):
-                    return True
+            value = row.get("id")
+            if value is not None and not isinstance(value, str):
+                return True
     return False
 
 

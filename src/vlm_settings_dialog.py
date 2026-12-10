@@ -444,7 +444,6 @@ class VlmSettingsDialog(QDialog):
         if r is None:
             return
         model_id = str(model_id or "").strip()
-        vlm_config.set_route_model(self._vlm, cid, model_id)
         combo = r["model_edit"]
         combo.blockSignals(True)
         combo.clear()
@@ -601,8 +600,10 @@ class VlmSettingsDialog(QDialog):
         if vlm_ids:
             vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
         if not vlm_ids:
-            self._set_route_status(r, self._t(
-                "Vlm", "Settings_Route_FetchModels_NoMatch"))
+            status = self._t("Vlm", "Settings_Route_FetchModels_NoMatch")
+            if cache_saved is False:
+                status += " — " + self._t("Vlm", "Settings_Route_FetchModels_CacheFailed")
+            self._set_route_status(r, status)
             return
         # Keep the row's current choice (even if it is now unlisted). The picker
         # owns the searchable list; do not flatten every id into this combo.

@@ -118,6 +118,9 @@ def build_prompt_preview(
     # Custom mode alone is not an override; only a non-empty system prompt replaces
     # the built-in prompt. A user-prompt-only preset keeps the generated system text.
     custom_system_prompt_active = bool(profile.custom_system_prompt.strip())
+    uses_standard_controls = (
+        profile.prompt_mode is PromptMode.STANDARD
+        or (custom_mode and not profile.custom_system_prompt.strip()))
     settings = (
         # CUSTOM は選択されたモードそのもの。旧来の system 上書きだけを
         # 「prompt_mode が上書きされた」と表示する。
@@ -127,16 +130,16 @@ def build_prompt_preview(
 
         PromptPreviewSetting("detail_level", profile.detail_level.value, "prompt",
                              legacy_override,
-                             profile.prompt_mode is not PromptMode.STANDARD),
+                             not uses_standard_controls),
         PromptPreviewSetting("sentence_mode", profile.sentence_mode.value, "prompt",
                              legacy_override,
-                             profile.prompt_mode is not PromptMode.STANDARD),
+                             not uses_standard_controls),
         PromptPreviewSetting("character_name_mode", profile.character_name_mode.value, "prompt",
                              legacy_override,
-                             profile.prompt_mode is not PromptMode.STANDARD),
+                             not uses_standard_controls),
         PromptPreviewSetting("markdown", profile.markdown.value, "prompt",
                              legacy_override,
-                             profile.prompt_mode is not PromptMode.STANDARD),
+                             not uses_standard_controls),
         PromptPreviewSetting("max_output_tokens", str(profile.max_output_tokens), "api_parameter"),
         PromptPreviewSetting("temperature", _display_optional(profile.temperature), "api_parameter"),
         PromptPreviewSetting("top_p", _display_optional(profile.top_p), "api_parameter"),

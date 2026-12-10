@@ -207,6 +207,8 @@ def reason_from_provider_code(code: str, message: str = "") -> VlmErrorReason | 
         numeric_status = int(low_code)
         if numeric_status == 429:
             return VlmErrorReason.RATE_LIMITED
+        if numeric_status == 403 and is_model_entitlement_block(message):
+            return VlmErrorReason.MODEL_UNSUPPORTED
         if numeric_status in (401, 403):
             return VlmErrorReason.AUTH_ERROR
     if low_code not in _RATE_LIMIT_CODES and is_model_entitlement_block(message):
