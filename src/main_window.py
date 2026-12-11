@@ -406,7 +406,7 @@ class MainWindow(QMainWindow):
         self._tag_map_abandoned_at: float | None = None
         # キャプション編集欄が最後にロード／保存した内容（REQ-4.3 の dirty 判定）。
         self._caption_loaded_text: str = ""
-        self._tag_display_language: str = "English"
+        # タグ表示言語の正本は TagPanel が持つ（コンボは表示専用）。
         self._current_caption_image_path: Path | None = None
 
         # Tag cache for hover highlight feature
@@ -657,7 +657,7 @@ class MainWindow(QMainWindow):
         self.display_current_tag_page()
         self._display_image_tag_page()
         self.grid_view_widget.set_tag_display_language(
-            self._tag_display_language, self.tag_translation_map)
+            self._tag_panel._tag_display_language, self.tag_translation_map)
         return True
 
     def _maybe_prompt_gpu_setup(self):

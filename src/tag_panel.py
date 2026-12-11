@@ -26,6 +26,10 @@ class TagPanel:
 
     def __init__(self, mw) -> None:
         self.mw = mw
+        # タグ表示言語の正本はこちらの文字列。言語コンボは表示専用とし、切替時は
+        # index からこの一覧で決める（ウィジェットの表示テキストを正本にしない）。
+        # 一覧の順序は ui_main_window の言語コンボの並びに合わせること。
+        self._tag_display_language: str = "English"
         # ホバー・ハイライトの自前状態。旧来は初回ハイライト時に遅延生成され、
         # 読み取り側が getattr で防御していたが、所有する初期値はここで明示する。
         self._highlighted_items: list = []
@@ -49,7 +53,7 @@ class TagPanel:
             current_page_tags = self.mw._all_tags[start_index:end_index]
             
             # 翻訳リストのインデックスを取得
-            lang_index = self.mw._get_translation_index(self.mw._tag_display_language)
+            lang_index = self.mw._get_translation_index(self._tag_display_language)
 
             for i, (tag_name, count) in enumerate(current_page_tags):
                 display_text = tag_name
@@ -97,7 +101,7 @@ class TagPanel:
         start = self.mw._current_image_tag_page * tags_per_page
         end = min(start + tags_per_page, total_tags)
         
-        lang_index = self.mw._get_translation_index(self.mw._tag_display_language)
+        lang_index = self.mw._get_translation_index(self._tag_display_language)
 
         for i, tag_name in enumerate(self.mw._current_image_tags[start:end]):
             display_text = tag_name
@@ -128,13 +132,20 @@ class TagPanel:
         self.mw.image_tag_next_page_btn.setEnabled(end < total_tags)
         _ui("QTimer").singleShot(0, self.mw.update_all_button_alignments)
 
+    # 言語コンボの表示順（ui_main_window）に対応する表示言語の一覧。
+    TAG_DISPLAY_LANGUAGES = (
+        "English", "日本語", "Français", "Deutsch", "Español",
+        "Русский", "简体中文", "繁體中文", "한국어",
+    )
+
     @Slot(int)
     def toggle_tag_language(self, index: int):
         """Toggles the display language of tags between English and Japanese."""
-        self.mw._tag_display_language = self.mw.language_combo.currentText()
+        if 0 <= index < len(self.TAG_DISPLAY_LANGUAGES):
+            self._tag_display_language = self.TAG_DISPLAY_LANGUAGES[index]
         self.mw.display_current_tag_page()
         self.mw._display_image_tag_page()
-        self.mw.grid_view_widget.set_tag_display_language(self.mw._tag_display_language, self.mw.tag_translation_map)
+        self.mw.grid_view_widget.set_tag_display_language(self._tag_display_language, self.mw.tag_translation_map)
 
     def _get_image_tags_per_page(self) -> int:
         """Returns the number of tags to display per page for the current image."""
