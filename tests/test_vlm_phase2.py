@@ -1336,3 +1336,28 @@ def test_diagnostics_report_dialog_has_a_readable_size():
     finally:
         dlg.close()
         app.processEvents()
+
+
+def test_diagnostics_report_dialog_fits_a_small_screen(monkeypatch):
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QApplication
+
+    from vlm_diagnostics_dialog import VlmDiagnosticsReportDialog
+
+    app = QApplication.instance() or QApplication([])
+
+    class _Screen:
+        def availableGeometry(self):
+            return QRect(0, 0, 500, 400)
+
+    monkeypatch.setattr(QApplication, "primaryScreen", staticmethod(lambda: _Screen()))
+    dlg = VlmDiagnosticsReportDialog(
+        "Diagnose", "Gemini: PASS", "line", lambda *a, **k: "Close")
+    try:
+        assert dlg.width() <= 420
+        assert dlg.height() <= 320
+        assert dlg.minimumWidth() <= 420
+        assert dlg.minimumHeight() <= 320
+    finally:
+        dlg.close()
+        app.processEvents()
