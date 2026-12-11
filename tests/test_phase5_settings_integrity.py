@@ -269,7 +269,7 @@ def test_slider_changes_are_saved_after_a_debounce(monkeypatch, tmp_path):
         app.processEvents()
         assert saves == []                 # 1 目盛りごとには書かない
 
-        window._config_save_timer.timeout.emit()   # デバウンス満了相当
+        window._settings_binding._config_save_timer.timeout.emit()   # デバウンス満了相当
         assert saves == [1]
     finally:
         window.close()
@@ -284,8 +284,8 @@ def test_programmatic_slider_sync_does_not_save(monkeypatch, tmp_path):
         window.settings.thresholds.general = 0.11
         window._sync_settings_sliders()
         app.processEvents()
-        if hasattr(window, "_config_save_timer"):
-            window._config_save_timer.stop()
+        if window._settings_binding._config_save_timer is not None:
+            window._settings_binding._config_save_timer.stop()
         assert saves == []
     finally:
         window.close()

@@ -26,6 +26,9 @@ class SettingsBinding:
 
     def __init__(self, mw) -> None:
         self.mw = mw
+        # 設定保存の debounce タイマー。旧来は初回保存時に self.mw へ動的生成していたが、
+        # 生成・所有・破棄はこの結線の責務なので自前状態として持つ（親は mw のまま）。
+        self._config_save_timer = None
 
     def save_current_config(self):
         """Updates the settings object with the current UI state and saves it to file."""
@@ -88,12 +91,12 @@ class SettingsBinding:
 
     def _save_config_soon(self) -> None:
         """スライダー操作の保存をまとめる（既定 400ms。REQ-5.5 / R7-6）。"""
-        if not hasattr(self.mw, "_config_save_timer"):
-            self.mw._config_save_timer = _ui("QTimer")(self.mw)
-            self.mw._config_save_timer.setSingleShot(True)
-            self.mw._config_save_timer.setInterval(400)
-            self.mw._config_save_timer.timeout.connect(self.mw.save_current_config)
-        self.mw._config_save_timer.start()
+        if self._config_save_timer is None:
+            self._config_save_timer = _ui("QTimer")(self.mw)
+            self._config_save_timer.setSingleShot(True)
+            self._config_save_timer.setInterval(400)
+            self._config_save_timer.timeout.connect(self.mw.save_current_config)
+        self._config_save_timer.start()
 
     def _sync_settings_sliders(self):
         """Refresh the four main-window sliders (general/character threshold & max) from
