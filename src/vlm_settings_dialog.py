@@ -675,6 +675,7 @@ class VlmSettingsDialog(QDialog):
         short screen it falls back to an inner scrollbar so the dialog buttons
         stay reachable.
         """
+        self._refresh_primary_style()
         self.setUpdatesEnabled(False)
         try:
             while self._routes_grid.count():

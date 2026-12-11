@@ -1306,3 +1306,14 @@ def test_model_list_judgement_matches_extraction_priority(monkeypatch):
     monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
         "result": [], "models": [{"name": "models/gem"}]})
     assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
+
+
+def test_prefix_only_gemini_name_is_not_a_successful_empty_list(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "models": [{"name": "models/"}]})
+    assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)

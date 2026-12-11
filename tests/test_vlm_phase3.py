@@ -1343,3 +1343,43 @@ def test_confirming_same_model_does_not_enable_or_switch_primary():
         assert dlg._draft_primary_cid == "builtin-gemini"
     finally:
         dlg.close()
+
+
+def test_primary_is_bold_on_initial_open_and_moves_when_disabled():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_connection_id = "builtin-gemini"
+    s.vlm.selected_model_id = "gemini-a"
+    s.vlm.connection_order = "gemini,openrouter"
+    s.vlm.route_models = '{"builtin-openrouter": "openrouter-b"}'
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        assert dlg._route_rows["builtin-gemini"]["name"].font().bold()
+        dlg._route_rows["builtin-gemini"]["enabled"].setChecked(False)
+        dlg._relayout_routes()
+        assert dlg._effective_primary_cid() == "builtin-openrouter"
+        assert dlg._route_rows["builtin-openrouter"]["name"].font().bold()
+        assert not dlg._route_rows["builtin-gemini"]["name"].font().bold()
+    finally:
+        dlg.close()
+
+
+def test_primary_bold_moves_after_route_reordering():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    s = A.load_settings(A.get_default_config())
+    s.vlm.model_connection_id = "builtin-openrouter"
+    s.vlm.selected_model_id = "openrouter-b"
+    s.vlm.connection_order = "gemini,openrouter"
+    s.vlm.route_models = '{"builtin-gemini": "gemini-a"}'
+    dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+    try:
+        dlg._route_rows["builtin-openrouter"]["enabled"].setChecked(False)
+        dlg._relayout_routes()
+        assert dlg._effective_primary_cid() == "builtin-gemini"
+        assert dlg._route_rows["builtin-gemini"]["name"].font().bold()
+    finally:
+        dlg.close()

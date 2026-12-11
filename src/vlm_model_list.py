@@ -207,9 +207,15 @@ def _has_any_model_ids(body) -> bool:
         return any(isinstance(row, dict)
                    and isinstance(row.get("name"), str) and row["name"].strip()
                    for row in result)
+    def _gemini_name(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        name = value.strip()
+        return name[len("models/"):] if name.startswith("models/") else name
+
     return bool(isinstance(models, list) and any(
-        isinstance(row, dict) and isinstance(row.get("name"), str)
-        and row["name"].strip() for row in models))
+        isinstance(row, dict) and _gemini_name(row.get("name")).strip()
+        for row in models))
 
 
 def _has_known_catalog_envelope(body) -> bool:
