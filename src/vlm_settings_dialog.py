@@ -1437,10 +1437,12 @@ class VlmSettingsDialog(QDialog):
             lines.append(f"[{status_label(DiagStatus.PASS, self._t)}] "
                          + self._t("Vlm", summary_key))
         from vlm_diagnostics_dialog import VlmDiagnosticsReportDialog
-        VlmDiagnosticsReportDialog(
+        dlg = VlmDiagnosticsReportDialog(
             self._t("Vlm", "Settings_Diagnose"),
             f"{conn.display_name}: {status_label(report.overall, self._t)}",
-            "\n".join(lines), self._t, self).exec()
+            "\n".join(lines), self._t, self)
+        dlg.exec()
+        dlg.deleteLater()
 
     def _prompt_mode_for_save(self) -> str:
         value = self.prompt_mode_combo.currentData() or "standard"

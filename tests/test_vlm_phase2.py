@@ -1319,11 +1319,17 @@ def test_prefix_only_gemini_name_is_not_a_successful_empty_list(monkeypatch):
     assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
 
 
-def test_diagnostics_report_dialog_has_a_readable_size():
+def test_diagnostics_report_dialog_has_a_readable_size(monkeypatch):
+    from PySide6.QtCore import QRect
     from PySide6.QtWidgets import QApplication
 
     from vlm_diagnostics_dialog import VlmDiagnosticsReportDialog
 
+    class _Screen:
+        def availableGeometry(self):
+            return QRect(0, 0, 1920, 1080)
+
+    monkeypatch.setattr(QApplication, "primaryScreen", staticmethod(lambda: _Screen()))
     app = QApplication.instance() or QApplication([])
     dlg = VlmDiagnosticsReportDialog(
         "Diagnose", "Gemini: PASS", "line 1\nline 2",
