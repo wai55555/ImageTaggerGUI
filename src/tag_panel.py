@@ -26,6 +26,10 @@ class TagPanel:
 
     def __init__(self, mw) -> None:
         self.mw = mw
+        # ホバー・ハイライトの自前状態。旧来は初回ハイライト時に遅延生成され、
+        # 読み取り側が getattr で防御していたが、所有する初期値はここで明示する。
+        self._highlighted_items: list = []
+        self._highlighted_tag = None
 
     def display_current_tag_page(self):
         """Displays the current page of bulk tags."""
@@ -331,7 +335,7 @@ class TagPanel:
         """
         from PySide6.QtGui import QBrush, QColor
 
-        if getattr(self, "_highlighted_tag", None) == tag_name and getattr(self, "_highlighted_items", None):
+        if self._highlighted_tag == tag_name and self._highlighted_items:
             # 同じタグを塗り直さない（REQ-8A.4 / R12-2: 再入時の無駄な全件走査を避ける）。
             return
         self._clear_highlight()
@@ -356,7 +360,7 @@ class TagPanel:
         from PySide6.QtGui import QBrush
 
         default_brush = QBrush()
-        for item in getattr(self, "_highlighted_items", []):
+        for item in self._highlighted_items:
             try:
                 item.setBackground(default_brush)
             except RuntimeError:
