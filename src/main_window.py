@@ -1256,19 +1256,11 @@ class MainWindow(QMainWindow):
     def toggle_tag_language(self, index: int):
         return self._tag_panel.toggle_tag_language(index)
 
-    # .txt を書きうる実行が 1 つでも進行中か（REQ-2.2 の正本）。各ハンドラは
-    # 自前の部分的なガードではなくこの判定を見る。ダウンロードは .txt を書かないが、
-    # ロック中に編集経路だけが通る非対称を作らないため含める。メモリ内の状態だけを
-    # 参照し、経路ごとにファイル I/O を足さない（REQ-2.7）。状態の所有者は既存の
-    # フラグ群のままで、判定だけをここへ一本化する（NFR-9）。
+    # 処理中かどうかの判定の正本は WorkerHost._is_processing() にある
+    # （REQ-2.2 / REQ-2.7 / NFR-9）。ここは従来の呼出し側のための委譲に留める。
     def _is_processing(self) -> bool:
         """True while a run that can write .txt files is active."""
-        return bool(
-            self._is_downloading
-            or self._is_bulk_deleting
-            or (self._tagger_thread is not None and self._tagger_thread.isRunning())
-            or (self._bulk_tag_thread is not None and self._bulk_tag_thread.isRunning())
-        )
+        return self._workers._is_processing()
 
     def _update_ui_for_processing(self, is_running: bool, process_type: str):
         """Updates UI elements based on whether a process is starting or stopping."""

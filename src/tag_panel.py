@@ -1,6 +1,6 @@
 """タグ表示・編集パネル（ページング表示、単体タグ追加/削除、翻訳マップの反映、
 ホバーハイライト用キャッシュ）。REQ-6.4 / Phase 6 で main_window.py から切り出した。
-ロック判定の正本は MainWindow._is_processing() のまま（このクラスは状態を持たない）。"""
+ロック判定の正本は WorkerHost._is_processing() にあり、MainWindow 経由で委譲される。"""
 from __future__ import annotations
 
 import functools
