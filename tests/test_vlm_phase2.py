@@ -1333,6 +1333,9 @@ def test_diagnostics_report_dialog_has_a_readable_size():
         assert dlg.minimumHeight() >= 520
         assert dlg.report_edit.toPlainText() == "line 1\nline 2"
         assert dlg.report_edit.isReadOnly()
+        from PySide6.QtWidgets import QPlainTextEdit
+        assert (dlg.report_edit.lineWrapMode()
+                == QPlainTextEdit.LineWrapMode.WidgetWidth)
     finally:
         dlg.close()
         app.processEvents()

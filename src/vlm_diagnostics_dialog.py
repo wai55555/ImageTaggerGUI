@@ -36,7 +36,7 @@ class VlmDiagnosticsReportDialog(QDialog):
         self.report_edit = QPlainTextEdit()
         self.report_edit.setReadOnly(True)
         self.report_edit.setPlainText(text)
-        self.report_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.report_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.report_edit.setFont(
             QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         layout.addWidget(self.report_edit, 1)
