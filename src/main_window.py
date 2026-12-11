@@ -317,11 +317,8 @@ class MainWindow(QMainWindow):
         self._vlm_settings_dialog = None
         self._download_thread: QThread | None = None
         self._downloader_worker: DownloaderWorker | None = None
-        self._gpu_dl_thread: QThread | None = None
-        self._gpu_dl_worker: GpuRuntimeDownloadWorker | None = None
-        self._gpu_dl_progress: QProgressDialog | None = None
-        self._update_check_thread: QThread | None = None
-        self._update_check_worker: UpdateCheckWorker | None = None
+        # 更新チェックと GPU ダウンロードのスレッド/ワーカー/進捗ダイアログは
+        # StartupPrompts が自前で持つ（生成も終了時の停止もそちらが担当する）。
         self._bulk_tag_thread: QThread | None = None
         self._bulk_tag_worker: BulkTagWorker | None = None
         self.tag_thread: QThread | None = None
@@ -1386,8 +1383,6 @@ class MainWindow(QMainWindow):
 
         threads_to_stop: list[tuple[QThread | None, StoppableWorker | None]] = [ # type: ignore
             (self._download_thread, self._downloader_worker),
-            (self._gpu_dl_thread, self._gpu_dl_worker),
-            (self._update_check_thread, self._update_check_worker),
             (self._tagger_thread, self._tagger_worker),
             (self._bulk_tag_thread, self._bulk_tag_worker),
             (self.tag_thread, self.tag_worker)
@@ -1405,6 +1400,9 @@ class MainWindow(QMainWindow):
                     write_debug_log(f"DEBUG: closeEvent: Returned from stop() on worker {type(worker).__name__}.")
                 write_debug_log(f"DEBUG: closeEvent: Calling quit() on thread {thread}.")
                 thread.quit()
+
+        # 更新チェックと GPU ダウンロードは StartupPrompts が自分の系統を止めて待つ
+        self._startup.stop_all()
 
         # Now, wait for them to finish
         for thread, worker in threads_to_stop:
