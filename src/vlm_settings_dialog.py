@@ -1436,15 +1436,11 @@ class VlmSettingsDialog(QDialog):
                            else "Settings_Diagnose_Reachability_Verified")
             lines.append(f"[{status_label(DiagStatus.PASS, self._t)}] "
                          + self._t("Vlm", summary_key))
-        icon = {DiagStatus.PASS: QMessageBox.Icon.Information,
-                DiagStatus.WARN: QMessageBox.Icon.Warning,
-                DiagStatus.FAIL: QMessageBox.Icon.Critical}.get(report.overall, QMessageBox.Icon.Information)
-        box = QMessageBox(self)
-        box.setIcon(icon)
-        box.setWindowTitle(self._t("Vlm", "Settings_Diagnose"))
-        box.setText(f"{conn.display_name}: {status_label(report.overall, self._t)}")
-        box.setDetailedText("\n".join(lines))
-        box.exec()
+        from vlm_diagnostics_dialog import VlmDiagnosticsReportDialog
+        VlmDiagnosticsReportDialog(
+            self._t("Vlm", "Settings_Diagnose"),
+            f"{conn.display_name}: {status_label(report.overall, self._t)}",
+            "\n".join(lines), self._t, self).exec()
 
     def _prompt_mode_for_save(self) -> str:
         value = self.prompt_mode_combo.currentData() or "standard"

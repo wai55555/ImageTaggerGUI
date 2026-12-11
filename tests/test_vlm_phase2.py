@@ -3,17 +3,16 @@
 Offline only. Run:  rtk pytest tests/test_vlm_phase2.py -q
 """
 import sys
-import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import vlm_transport as T
-from vlm_transport import RawHttpResponse, VlmExecutor
+from vlm_connections import AuthSpec, ConnectionKind, RetryPolicy, VlmConnection
 from vlm_errors import VlmAttemptError, VlmErrorReason
-from vlm_connections import VlmConnection, ConnectionKind, AuthSpec, RetryPolicy
 from vlm_image import PreparedImage
 from vlm_profiles import GenerationProfile
+from vlm_transport import RawHttpResponse, VlmExecutor
 
 
 def _conn(cid, protocol="openai_chat_completions"):
@@ -180,8 +179,6 @@ def test_429_failover():
 
 def test_timeout_retry_then_failover():
     conns = {"a": _conn("a"), "b": _conn("b")}
-    seq = {"a": [VlmAttemptError(VlmErrorReason.TIMEOUT, None, "t1"),
-                 VlmAttemptError(VlmErrorReason.TIMEOUT, None, "t2")]}
 
     def responder(req, *, connect_timeout, read_timeout, verify_tls=True, **_kwargs):
         # first two calls (connection a) time out, then b succeeds
@@ -792,7 +789,7 @@ def test_diagnostics_billing_block_is_not_auth_failure():
 
 def test_model_list_fetch():
     import vlm_model_list as ML
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec, RetryPolicy
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     oai = VlmConnection("c", "c", ConnectionKind.BUILTIN, "openai_chat_completions",
                         "https://x/v1", "m", auth=AuthSpec(type="bearer", secret_ref="r"))
     gem = VlmConnection("g", "g", ConnectionKind.BUILTIN, "gemini_generate_content",
@@ -892,9 +889,9 @@ def test_model_list_fetch():
 def test_worker_batch_with_mock(tmp_path, monkeypatch):
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QCoreApplication
     from PIL import Image
-    app = QCoreApplication.instance() or QCoreApplication([])
+    from PySide6.QtCore import QCoreApplication
+    QCoreApplication.instance() or QCoreApplication([])
 
     d = tmp_path
     for i in range(3):
@@ -914,7 +911,9 @@ def test_worker_batch_with_mock(tmp_path, monkeypatch):
     # multiple candidates and the cross-provider fallback enabled (default off).
     s.vlm.connection_order = "gemini,openrouter,cloudflare"
     s.vlm.provider_fallback = True
-    import vlm_models as M, vlm_secrets, vlm_config
+    import vlm_config
+    import vlm_models as M
+    import vlm_secrets
     test_profile = M.VlmModelProfile(
         "test-gemma", "Gemma test", "gemma-4-26b-a4b-it",
         bindings={
@@ -1107,7 +1106,7 @@ def test_diagnostics_retry_failure_keeps_the_first_result(monkeypatch):
 
 def test_model_list_invalid_rows_are_an_error_but_empty_list_is_valid(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="gemini", auth=AuthSpec(type="none"))
@@ -1142,18 +1141,19 @@ def test_diagnostic_retry_keeps_1024_despite_connection_request_body(monkeypatch
 
 def test_invalid_model_rows_and_non_string_ids_fail_fetch(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="gemini", auth=AuthSpec(type="none"))
     for body in ({"data": ["model-a", None]}, {"data": [{"id": 123}]}):
-        monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+        monkeypatch.setattr(L, "_fetch_model_body",
+                            lambda *a, _body=body, **k: _body)
         assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
 
 
 def test_all_filtered_rows_are_a_successful_empty_list(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="gemini", auth=AuthSpec(type="none"))
@@ -1165,7 +1165,7 @@ def test_all_filtered_rows_are_a_successful_empty_list(monkeypatch):
 
 def test_non_string_name_with_valid_id_does_not_fail_the_list(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="gemini", auth=AuthSpec(type="none"))
@@ -1176,7 +1176,7 @@ def test_non_string_name_with_valid_id_does_not_fail_the_list(monkeypatch):
 
 def test_mixed_non_string_model_names_are_dropped_per_row(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
 
     def code(provider):
         return VlmConnection("x", "X", ConnectionKind.BUILTIN,
@@ -1202,7 +1202,7 @@ def test_mixed_non_string_model_names_are_dropped_per_row(monkeypatch):
 
 def test_unrelated_non_string_envelope_id_does_not_fail(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="openai", auth=AuthSpec(type="none"))
@@ -1213,7 +1213,7 @@ def test_unrelated_non_string_envelope_id_does_not_fail(monkeypatch):
 
 def test_name_only_data_row_is_not_a_successful_empty_list(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="openai", auth=AuthSpec(type="none"))
@@ -1224,7 +1224,7 @@ def test_name_only_data_row_is_not_a_successful_empty_list(monkeypatch):
 
 def test_llama_cpp_extra_capability_falls_back_to_model_then_name(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="openai", auth=AuthSpec(type="none"))
@@ -1249,7 +1249,7 @@ def test_llama_cpp_extra_capability_falls_back_to_model_then_name(monkeypatch):
 
 def test_non_string_display_name_is_not_stringified(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="openai", auth=AuthSpec(type="none"))
@@ -1260,7 +1260,7 @@ def test_non_string_display_name_is_not_stringified(monkeypatch):
 
 def test_unconsumed_envelope_non_string_id_is_ignored(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="openai", auth=AuthSpec(type="none"))
@@ -1273,7 +1273,7 @@ def test_unconsumed_envelope_non_string_id_is_ignored(monkeypatch):
 
 def test_all_non_string_names_are_errors_for_cloudflare_and_gemini(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
 
     def conn(provider):
         return VlmConnection("x", "X", ConnectionKind.BUILTIN,
@@ -1291,7 +1291,7 @@ def test_all_non_string_names_are_errors_for_cloudflare_and_gemini(monkeypatch):
 
 def test_model_list_judgement_matches_extraction_priority(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="gemini", auth=AuthSpec(type="none"))
@@ -1310,10 +1310,29 @@ def test_model_list_judgement_matches_extraction_priority(monkeypatch):
 
 def test_prefix_only_gemini_name_is_not_a_successful_empty_list(monkeypatch):
     import vlm_model_list as L
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
                          "openai_chat_completions", "http://127.0.0.1/v1", "m",
                          provider_id="gemini", auth=AuthSpec(type="none"))
     monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
         "models": [{"name": "models/"}]})
     assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
+
+
+def test_diagnostics_report_dialog_has_a_readable_size():
+    from PySide6.QtWidgets import QApplication
+
+    from vlm_diagnostics_dialog import VlmDiagnosticsReportDialog
+
+    app = QApplication.instance() or QApplication([])
+    dlg = VlmDiagnosticsReportDialog(
+        "Diagnose", "Gemini: PASS", "line 1\nline 2",
+        lambda *a, **k: "x")
+    try:
+        assert dlg.minimumWidth() >= 720
+        assert dlg.minimumHeight() >= 520
+        assert dlg.report_edit.toPlainText() == "line 1\nline 2"
+        assert dlg.report_edit.isReadOnly()
+    finally:
+        dlg.close()
+        app.processEvents()
