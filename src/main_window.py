@@ -853,10 +853,9 @@ class MainWindow(QMainWindow):
             # The bulk add/delete UI is hidden in caption mode anyway (spec.md 8.3節).
             return
 
-        if preserve_page:
-            self._saved_bulk_page = self._current_page
-        else:
-            self._saved_bulk_page = None
+        # 再読込前のページは完了時に引数で渡す（属性への退避をやめ、読み込み中の
+        # ページ変更や古い完了通知と混線しない形にする）。
+        saved_page = self._current_page if preserve_page else None
 
         if self.tag_thread and self.tag_thread.isRunning():
             old_thread, old_worker = self.tag_thread, self.tag_worker
@@ -865,13 +864,16 @@ class MainWindow(QMainWindow):
                 old_worker.stop()
                 # 古いスレッドのシグナルを切断して二重発火・混線を防ぐ
                 # （REQ-6.6(b) / R8-1: tags_loaded だけでなく finished も切る）。
-                for signal, slot in (
-                        (old_worker.tags_loaded, self._update_bulk_tag_buttons),
-                        (old_worker.finished, self._on_tag_loader_finished)):
-                    try:
-                        signal.disconnect(slot)
-                    except (RuntimeError, TypeError):
-                        pass
+                # tags_loaded 側は引数を捕捉した lambda を繋ぐため個別切断ができず、
+                # このシグナルの接続は全て外す（繋ぐのはこの完了スロットだけ）。
+                try:
+                    old_worker.tags_loaded.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+                try:
+                    old_worker.finished.disconnect(self._on_tag_loader_finished)
+                except (RuntimeError, TypeError):
+                    pass
             old_thread.quit()
             if not self._wait_for_tagger_thread_stop(old_thread, timeout=1.0):
                 # U-6: terminate() は使わない（読み取り専用のローダなので自然終了を待てる）。
@@ -897,7 +899,8 @@ class MainWindow(QMainWindow):
         self.tag_worker.moveToThread(self.tag_thread)
         
         self.tag_thread.started.connect(self.tag_worker.run)
-        self.tag_worker.tags_loaded.connect(self._update_bulk_tag_buttons)
+        self.tag_worker.tags_loaded.connect(
+            lambda tags, _saved=saved_page: self._update_bulk_tag_buttons(tags, _saved))
         self.tag_worker.finished.connect(self._on_tag_loader_finished)
         
         if self.loading_timer is None:
@@ -1230,8 +1233,8 @@ class MainWindow(QMainWindow):
         if self._image_viewer_dialog:
             self._image_viewer_dialog.close()
 
-    def _update_bulk_tag_buttons(self, all_tags: list[tuple[str, int]]):
-        return self._tag_panel._update_bulk_tag_buttons(all_tags)
+    def _update_bulk_tag_buttons(self, all_tags: list[tuple[str, int]], saved_page: int | None = None):
+        return self._tag_panel._update_bulk_tag_buttons(all_tags, saved_page)
 
     def _tag_display_grid_dims(self) -> tuple[int, int]:
         return self._tag_panel._tag_display_grid_dims()
@@ -1674,11 +1677,7 @@ class MainWindow(QMainWindow):
 
     def _change_tag_page(self, delta: int):
         """Changes the displayed page for bulk tags."""
-        new_page = self._current_page + delta
-        total_pages = (len(self._all_tags) + constants.TAGS_PER_PAGE - 1) // constants.TAGS_PER_PAGE
-        if 0 <= new_page < total_pages:
-            self._current_page = new_page
-            self.display_current_tag_page()
+        return self._tag_panel.change_bulk_page(delta)
 
     def _change_image_tag_page(self, delta: int):
         """Changes the displayed page for single image tags."""

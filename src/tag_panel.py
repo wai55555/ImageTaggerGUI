@@ -162,21 +162,34 @@ class TagPanel:
             window.tag_display_rows = 6
         return max(1, window.tag_display_cols), max(1, window.tag_display_rows)
 
-    def _update_bulk_tag_buttons(self, all_tags: list[tuple[str, int]]):
-        """Updates the bulk tag deletion buttons with new tag data."""
+    def _clamped_bulk_page(self, total_tags: int, saved_page: int | None) -> int:
+        """再読込前のページを新しいタグ総数に収める（保存ページなしは先頭へ）。"""
+        if saved_page is None:
+            return 0
+        total_pages = max(1, (total_tags + constants.TAGS_PER_PAGE - 1) // constants.TAGS_PER_PAGE)
+        return min(saved_page, total_pages - 1)
+
+    def change_bulk_page(self, delta: int) -> None:
+        """一括タグ表示のページ送り（範囲内だけ現在ページを更新する）。"""
+        new_page = self.mw._current_page + delta
+        total_pages = (len(self.mw._all_tags) + constants.TAGS_PER_PAGE - 1) // constants.TAGS_PER_PAGE
+        if 0 <= new_page < total_pages:
+            self.mw._current_page = new_page
+            self.mw.display_current_tag_page()
+
+    def _update_bulk_tag_buttons(self, all_tags: list[tuple[str, int]], saved_page: int | None = None):
+        """Updates the bulk tag deletion buttons with new tag data.
+
+        saved_page は再読込前のページ。呼出し側（MainWindow.reload_tags_only）が
+        読み込み開始時点で捕捉して引数で渡す。旧来は MainWindow 属性への退避と
+        getattr 経由の受け渡しだったが、完了時点の現在値と混線しないよう引数化した。
+        """
         if self.mw.loading_timer:
             self.mw.loading_timer.stop()
         # REQ-2.4: ローダ完了は「読む側」の完了であって、書く側の錠を解く理由ではない。
         # ここで _is_bulk_deleting を落とすと、一括処理中でもガードが外れる（R12-6）。
         self.mw._all_tags = all_tags
-
-        saved_page = getattr(self.mw, '_saved_bulk_page', None)
-        if saved_page is not None:
-            total_pages = max(1, (len(all_tags) + constants.TAGS_PER_PAGE - 1) // constants.TAGS_PER_PAGE)
-            self.mw._current_page = min(saved_page, total_pages - 1)
-        else:
-            self.mw._current_page = 0
-        self.mw._saved_bulk_page = None
+        self.mw._current_page = self._clamped_bulk_page(len(all_tags), saved_page)
 
         self.mw.display_current_tag_page()
         self.mw._build_tag_cache()
