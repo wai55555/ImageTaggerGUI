@@ -47,7 +47,10 @@ models/pixai-tagger-v0.9/selected_tags_en.csv
 .omo/
 .venv-wsl/
 diff.patch
-docs/
+docs/*
+# 状態所有権の棚卸し文書だけは追跡対象にする（docs/ 配下の除外に対する例外）
+!docs/state-ownership-inventory/
+!docs/state-ownership-inventory/**
 onnx_model/
 debug_log.*.txt
 error_log.txt
