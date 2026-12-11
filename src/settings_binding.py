@@ -29,13 +29,17 @@ class SettingsBinding:
 
     def save_current_config(self):
         """Updates the settings object with the current UI state and saves it to file."""
+        if getattr(self.mw, "_config_load_broken", False):
+            # Keep an unreadable config.ini and its backup intact until the user
+            # repairs it and restarts with a normal load.
+            return False
         write_debug_log(self.mw.locale_manager.get_string("MainWindow", "Saving_UI_Settings"))
 
         # Only update geometry if in main view and not maximized/minimized
         if self.mw.central_widget.currentWidget() == self.mw.main_view_widget and not self.mw.isMaximized() and not self.mw.isMinimized():
             self.mw.settings.window.geometry = f"{self.mw.width()}x{self.mw.height()}+{self.mw.x()}+{self.mw.y()}"
 
-        save_config(self.mw.settings)
+        return save_config(self.mw.settings)
 
     def create_slider_group(self, layout: QGridLayout, section: str, min_val: float, max_val: float, step: float, keys: Mapping[str, int]):
         """Creates a labeled slider and connects it to the settings object."""

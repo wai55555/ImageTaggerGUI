@@ -351,3 +351,281 @@ def test_vlm_prompt_preview_dialog_marks_a_custom_system_prompt():
         assert locale.get_string("Vlm", "PromptPreview_CustomOverride") in texts
     finally:
         dialog.close()
+
+
+def test_vlm_prompt_preview_dialog_edits_and_saves_custom_prompts():
+    from PySide6.QtWidgets import QPushButton
+
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    saved: list[tuple[str | None, str, str, str]] = []
+
+    def _save(preset_id, name, system, user):
+        saved.append((preset_id, name, system, user))
+        return "saved-id"
+
+    dialog = VlmPromptPreviewDialog(
+        _preview(), locale.get_string, on_save=_save)
+    try:
+        assert not dialog.system_edit.isReadOnly()
+        assert not dialog.user_edit.isReadOnly()
+        dialog.system_edit.setPlainText("NEW SYSTEM")
+        dialog.user_edit.setPlainText("NEW USER")
+        save_text = locale.get_string("Vlm", "PromptPreview_SaveCustom")
+        save_btn = next(b for b in dialog.findChildren(QPushButton)
+                        if b.text() == save_text)
+        save_btn.click()
+        assert saved == [(None, locale.get_string("Vlm", "CustomPrompt_DefaultName"),
+                          "NEW SYSTEM", "NEW USER")]
+        assert dialog.save_status.text() == locale.get_string("Vlm", "CustomPrompt_Saved")
+    finally:
+        dialog.close()
+
+
+def test_vlm_prompt_preview_dialog_adds_and_deletes_custom_prompts(monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    saved: list[tuple[str | None, str, str, str]] = []
+    deleted: list[str] = []
+
+    def _save(preset_id, name, system, user):
+        saved.append((preset_id, name, system, user))
+        return preset_id or "new-id"
+
+    dialog = VlmPromptPreviewDialog(
+        _preview(), locale.get_string,
+        on_save=_save,
+        on_delete=lambda preset_id: deleted.append(preset_id) or True)
+    try:
+        dialog._new_preset()
+        dialog.preset_name_edit.setText("Mine")
+        dialog.system_edit.setPlainText("S")
+        dialog.user_edit.setPlainText("U")
+        dialog._save_custom_prompts()
+        assert saved and saved[0][1] == "Mine"
+        assert saved[0][2:] == ("S", "U")
+        assert dialog.save_status.text() == locale.get_string("Vlm", "CustomPrompt_Saved")
+        monkeypatch.setattr(QMessageBox, "question",
+                            lambda *a, **k: QMessageBox.StandardButton.Yes)
+        dialog._delete_preset()
+        assert deleted and deleted[0] == saved[0][0]
+        assert dialog._custom_prompts == []
+    finally:
+        dialog.close()
+
+
+def test_vlm_prompt_preview_dialog_replaces_local_new_preset_when_parent_reassigns_id():
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    dialog = VlmPromptPreviewDialog(
+        _preview(), locale.get_string,
+        on_save=lambda preset_id, name, system, user: "parent-id")
+    try:
+        dialog._new_preset()
+        dialog.preset_name_edit.setText("Mine")
+        dialog.system_edit.setPlainText("S")
+        dialog.user_edit.setPlainText("U")
+        dialog._save_custom_prompts()
+        assert [p["id"] for p in dialog._custom_prompts] == ["parent-id"]
+        assert dialog.preset_combo.currentData() == "parent-id"
+    finally:
+        dialog.close()
+
+
+def test_vlm_prompt_preview_dialog_shows_the_selected_preset_name():
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    dialog = VlmPromptPreviewDialog(
+        _preview(), locale.get_string,
+        on_save=lambda preset_id, name, system, user: preset_id,
+        custom_prompts=[{"id": "p1", "name": "Preset One",
+                         "system_prompt": "S", "user_prompt": "U"}],
+        selected_prompt_id="p1")
+    try:
+        assert dialog.preset_combo.currentData() == "p1"
+        assert dialog.preset_name_edit.text() == "Preset One"
+    finally:
+        dialog.close()
+
+
+def test_vlm_prompt_preview_clears_edits_after_deleting_the_last_preset(monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    saved: list[tuple] = []
+    dialog = VlmPromptPreviewDialog(
+        _preview(custom=True), locale.get_string,
+        on_save=lambda *args: saved.append(args) or "new-id",
+        on_delete=lambda preset_id: True,
+        custom_prompts=[{"id": "p1", "name": "One",
+                         "system_prompt": "S", "user_prompt": "U"}],
+        selected_prompt_id="p1")
+    try:
+        monkeypatch.setattr(QMessageBox, "question",
+                            lambda *a, **k: QMessageBox.StandardButton.Yes)
+        dialog._delete_preset()
+        assert dialog._custom_prompts == []
+        assert dialog.system_edit.toPlainText() == ""
+        assert dialog.user_edit.toPlainText() == ""
+        dialog._save_custom_prompts()
+        assert saved == []
+    finally:
+        dialog.close()
+
+
+def test_vlm_prompt_preview_new_preset_name_avoids_existing_names():
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    dialog = VlmPromptPreviewDialog(
+        _preview(custom=True), locale.get_string,
+        on_save=lambda *args: "new-id",
+        custom_prompts=[
+            {"id": "p1", "name": f"{locale.get_string('Vlm', 'CustomPrompt_DefaultName')} 1",
+             "system_prompt": "", "user_prompt": ""},
+            {"id": "p2", "name": f"{locale.get_string('Vlm', 'CustomPrompt_DefaultName')} 2",
+             "system_prompt": "", "user_prompt": ""},
+        ])
+    try:
+        dialog._new_preset()
+        names = [p["name"] for p in dialog._custom_prompts]
+        assert len(names) == len(set(names))
+    finally:
+        dialog.close()
+
+
+def test_settings_dialog_opens_with_scalar_custom_prompts():
+    import app_settings as A
+    from vlm_settings_dialog import VlmSettingsDialog
+
+    _qt_app()
+    for raw in ("123", "null", "true", '{"id": "p"}'):
+        s = A.load_settings(A.get_default_config())
+        s.vlm.custom_prompts = raw
+        dlg = VlmSettingsDialog(s, lambda sec, key, **kw: key)
+        try:
+            assert dlg._custom_prompt_list() == []
+        finally:
+            dlg.close()
+
+
+def test_prompt_preview_initial_empty_system_shows_raw_empty_preset():
+    from locale_manager import LocaleManager
+    from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
+
+    _qt_app()
+    locale = LocaleManager("en", REPO_ROOT / "lang")
+    saved: list[tuple] = []
+    dialog = VlmPromptPreviewDialog(
+        _preview(custom=True), locale.get_string,
+        on_save=lambda *args: saved.append(args) or "id",
+        custom_prompts=[{"id": "p1", "name": "P", "system_prompt": "",
+                         "user_prompt": "U"}],
+        selected_prompt_id="p1")
+    try:
+        assert dialog.system_edit.toPlainText() == ""
+        dialog._save_custom_prompts()
+        assert saved[-1][2] == ""
+    finally:
+        dialog.close()
+
+
+def test_prompt_preview_marks_only_nonempty_system_and_used_language():
+    from vlm_prompt_preview import build_prompt_preview
+    from vlm_profiles import GenerationProfile, PromptMode
+
+    user_only = build_prompt_preview(GenerationProfile(
+        prompt_mode=PromptMode.CUSTOM, custom_system_prompt="",
+        custom_user_prompt="U"))
+    assert user_only.custom_system_prompt_active is False
+    assert next(s for s in user_only.settings if s.name == "language").ignored_by_mode is False
+
+    tags = build_prompt_preview(GenerationProfile(
+        prompt_mode=PromptMode.SHORT_TAGS, language="ja"))
+    assert next(s for s in tags.settings if s.name == "language").ignored_by_mode is False
+
+
+def test_save_current_config_is_blocked_for_a_broken_config(monkeypatch):
+    from types import SimpleNamespace
+    import settings_binding
+
+    calls = []
+    monkeypatch.setattr(settings_binding, "save_config",
+                        lambda settings: calls.append(settings) or True)
+    mw = SimpleNamespace(_config_load_broken=True, settings=object(),
+                         locale_manager=SimpleNamespace(
+                             get_string=lambda *a, **k: "x"))
+    assert settings_binding.SettingsBinding(mw).save_current_config() is False
+    assert calls == []
+
+
+def test_main_window_keeps_the_seed_marker_from_startup(monkeypatch, tmp_path):
+    import app_settings
+    import constants
+    import main_window
+    import onnx_providers
+    import utils
+
+    monkeypatch.setattr(onnx_providers, "has_nvidia_gpu", lambda *a, **k: False)
+    monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_gpu_setup", lambda self: None)
+    monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_update_check", lambda self: None)
+    config = tmp_path / "config.ini"
+    config.write_text("broken", encoding="utf-8")
+    monkeypatch.setattr(app_settings, "CONFIG_PATH", config)
+    monkeypatch.setattr(constants, "CONFIG_PATH", config)
+    monkeypatch.setattr(utils, "CONFIG_PATH", config)
+    app_settings.load_config()
+    startup = app_settings.load_settings(app_settings.get_default_config())
+    startup.vlm.custom_connections_seeded = True
+    app = _qt_app()
+    window = main_window.MainWindow(startup_settings=startup)
+    try:
+        assert window.settings.vlm.custom_connections_seeded is True
+        assert window._config_load_broken is True
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_empty_custom_preview_keeps_detail_controls_used():
+    from vlm_prompt_preview import build_prompt_preview
+    from vlm_profiles import GenerationProfile, PromptMode
+
+    preview = build_prompt_preview(GenerationProfile(
+        prompt_mode=PromptMode.CUSTOM, custom_system_prompt="",
+        custom_user_prompt="U"))
+    assert preview.custom_system_prompt_active is False
+    detail = next(s for s in preview.settings if s.name == "detail_level")
+    assert detail.ignored_by_mode is False
+
+
+def test_prompt_preview_marks_language_replaced_by_custom_system():
+    from vlm_prompt_preview import build_prompt_preview
+    from vlm_profiles import GenerationProfile, PromptMode
+
+    preview = build_prompt_preview(GenerationProfile(
+        prompt_mode=PromptMode.CUSTOM, custom_system_prompt="SYS",
+        custom_user_prompt="USER", language="ja"))
+    assert preview.custom_system_prompt_active is True
+    language = next(s for s in preview.settings if s.name == "language")
+    assert language.overridden is True

@@ -44,7 +44,6 @@ if str(SRC_DIR) not in sys.path:
 # ブートストラップである conftest で 1 度だけ既定値を入れる（テストごとの
 # 差し替えではないので、他テストへ漏れる種類のグローバル変更ではない）。
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 import app_settings
 import constants
 import tagging_core
@@ -197,6 +196,16 @@ def real_state(_session_isolation):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_vlm_live_models(tmp_path, monkeypatch):
+    """Live provider lists are process-global; never leak them across tests."""
+    import vlm_models
+    monkeypatch.setattr(vlm_models, "LIVE_MODEL_LISTS_DIR", tmp_path / "vlm_model_lists")
+    vlm_models.clear_live_models()
+    yield
+    vlm_models.clear_live_models()
+
+
+@pytest.fixture(autouse=True)
 def isolated_app_config(tmp_path, monkeypatch):
     """テストごとに専用の config.ini と input_dir を与える（REQ-1.1〜1.2）。
 
@@ -266,3 +275,18 @@ def pytest_collection_modifyitems(config, items):
     if not seed:
         return
     random.Random(seed).shuffle(items)
+
+
+@pytest.fixture(autouse=True)
+def _reset_diagnostic_retry_state():
+    import vlm_diagnostics
+    vlm_diagnostics._RETRY_EXHAUSTED.clear()
+    yield
+    vlm_diagnostics._RETRY_EXHAUSTED.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_config_load_broken_flag():
+    """A broken-config test must not leak its flag into later tests."""
+    yield
+    app_settings._CONFIG_LOAD_BROKEN = False

@@ -2,8 +2,8 @@
 
 通常画面に複雑な HTTP 設定は出さず、ここで管理する:
   - キャプションプロファイル（表示のみ）
-  - 実行モード（内蔵の厳格フォールバック / カスタム接続単独）
-  - フォールバック経路（内蔵3接続の有効・APIキー・診断）
+  - 実行モード（内蔵経路 / カスタム接続単独）
+  - 経路（内蔵接続の有効・APIキー・診断）と、失敗時のプロバイダー切替可否
   - 接続経路とプロバイダー側の料金注意
   - 詳細な出力設定（プロンプトモード・詳細度・文数・キャラクター名・Markdown・最大トークン）
   - カスタム接続の追加・編集・削除
@@ -11,28 +11,50 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Callable
+import json
+from collections.abc import Callable
 
 from PySide6.QtCore import Qt, QThread, QTimer, Slot
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMessageBox, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
 )
 
+import app_settings
 import vlm_config
 import vlm_connections
 import vlm_models
 import vlm_profiles
 import vlm_secrets
-import app_settings
-from utils import write_debug_log
 from custom_connection_dialog import CustomConnectionDialog
+from utils import write_debug_log
 from vlm_connections import ConnectionKind, VlmConnection
 from vlm_diagnostics import DiagStatus, format_report_lines, status_label
 from vlm_errors import VlmAttemptError, attempt_error_text
 from vlm_model_list import (
-    ModelCatalogEntry, catalog_entry_from_id, filter_vlm_catalog,
+    ModelCatalogEntry,
+    catalog_entry_from_id,
+    filter_vlm_catalog,
 )
 from vlm_prompt_preview import PromptPreviewRoute, build_prompt_preview
 from vlm_prompt_preview_dialog import VlmPromptPreviewDialog
@@ -53,30 +75,14 @@ _PROMPT_MODE_KEYS = ["standard", "dataset_long", "short_tags"]
 
 # フォールバック経路グリッドの列。up/down は1セルに横並びで入れる。
 (_ROUTE_COL_UPDOWN, _ROUTE_COL_ENABLED, _ROUTE_COL_NAME, _ROUTE_COL_MODEL,
- _ROUTE_COL_LIST, _ROUTE_COL_REGISTER, _ROUTE_COL_STATUS, _ROUTE_COL_DIAG) = range(8)
+ _ROUTE_COL_PICK, _ROUTE_COL_LIST, _ROUTE_COL_REGISTER, _ROUTE_COL_STATUS,
+ _ROUTE_COL_DIAG) = range(9)
 
-# 「おすすめ / すべて表示」切替ボタンをタブ風に見せるQSS。palette(highlight)/palette(mid)は
-# OSのテーマ(ダーク/ライト)へ自動追従するため、決め打ちの色コードは使わない。
-_ROUTES_MODE_BTN_QSS = """
-QPushButton#routesModeBtn {
-    border: none;
-    border-bottom: 2px solid transparent;
-    border-radius: 0px;
-    padding: 4px 12px;
-    background: transparent;
-}
-QPushButton#routesModeBtn:checked {
-    border-bottom: 2px solid palette(highlight);
-    font-weight: 600;
-}
-QPushButton#routesModeBtn:hover:!checked {
-    border-bottom: 2px solid palette(mid);
-}
-"""
-
-# 経路グリッドの行間隔(px)。「おすすめ」は1〜2行想定で余白を広めに、
-# 「すべて表示」は10行を詰めて並べるため現行の4pxを維持する。
-_ROUTES_GRID_VSPACING = {"recommended": 10, "all": 4}
+# 経路グリッドの行間隔(px)。全行を詰めて並べる。
+_ROUTES_GRID_VSPACING = 4
+# 経路欄より下（実行モード・詳細設定・カスタム接続・ボタン）の高さの目安。
+# 画面が低いときに経路欄だけを内側スクロールへ戻すための余白。
+_ROUTES_OTHER_CONTENT_RESERVE = 560
 
 # カスタム接続リストの各項目に connection_id を持たせるための data role。
 # Qt.ItemDataRole.UserRole は 0x0100(256) で、アプリ独自 role はそこから数える。
@@ -167,6 +173,13 @@ class VlmSettingsDialog(QDialog):
         super().__init__(parent)
         self._settings = settings
         self._vlm = settings.vlm
+        self._config_load_broken = app_settings.config_load_was_broken()
+        self._legacy_profile_id = ""
+        self._legacy_selection: tuple[str, str] | None = None
+        self._draft_models = vlm_config.route_model_map(self._vlm)
+        self._draft_primary_cid = str(self._vlm.model_connection_id or "")
+        self._draft_primary_model = str(self._vlm.selected_model_id or "")
+        self._draft_primary_provider = str(self._vlm.selected_provider_id or "")
         self._vlm_before_dialog = dataclasses.replace(self._vlm)
         self._dialog_saved = False
         self._immediate_settings_saved = False
@@ -176,9 +189,6 @@ class VlmSettingsDialog(QDialog):
         self._diag_worker: VlmDiagnosticsWorker | None = None
         self._diag_pending_profile_id: str | None = None
         self._pending_done: int | None = None
-        # タブ選択(おすすめ/すべて表示)はconfig.iniへ永続化しない。ダイアログを
-        # 開くたびに常に「おすすめ」から始める(260922_vlm_fallback_ui_candidate_c_plan.md 3節)。
-        self._routes_view_mode: str = "recommended"
         self.setWindowTitle(get_string("Vlm", "Settings_Title"))
         self.setMinimumWidth(_DIALOG_MIN_WIDTH)
         self._build()
@@ -220,29 +230,6 @@ class VlmSettingsDialog(QDialog):
     def _build(self) -> None:
         root = QVBoxLayout(self)
 
-        prof = QGroupBox(self._t("Vlm", "Settings_Profile"))
-        pf = QFormLayout(prof)
-        prow = QHBoxLayout()
-        self.profile_combo = QComboBox()
-        prow.addWidget(self.profile_combo, 1)
-        self.profile_new_btn = QPushButton(self._t("Vlm", "Profile_New"))
-        self.profile_dup_btn = QPushButton(self._t("Vlm", "Profile_Duplicate"))
-        self.profile_edit_btn = QPushButton(self._t("Vlm", "Profile_Edit"))
-        self.profile_del_btn = QPushButton(self._t("Vlm", "Profile_Delete"))
-        self.profile_new_btn.clicked.connect(self._new_profile)
-        self.profile_dup_btn.clicked.connect(self._dup_profile)
-        self.profile_edit_btn.clicked.connect(self._edit_profile)
-        self.profile_del_btn.clicked.connect(self._del_profile)
-        for b in (self.profile_new_btn, self.profile_dup_btn, self.profile_edit_btn, self.profile_del_btn):
-            prow.addWidget(b)
-        pf.addRow(self._t("Vlm", "Settings_Caption_Profile"), prow)
-        self.profile_canon_label = QLabel()
-        self.profile_canon_label.setStyleSheet("color: gray;")
-        self.profile_canon_label.setWordWrap(True)
-        pf.addRow("", self.profile_canon_label)
-        root.addWidget(prof)
-        self._reload_profiles()
-
         mode = QGroupBox(self._t("Vlm", "Settings_Exec_Mode"))
         mv = QVBoxLayout(mode)
         self.mode_builtin = QRadioButton(self._t("Vlm", "Settings_Mode_Builtin"))
@@ -250,7 +237,10 @@ class VlmSettingsDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(self.mode_custom)
         self.custom_select = QComboBox()
-        row.addWidget(self.custom_select, 1)
+        # 経路欄が広いため、モード行のコンボがダイアログ幅いっぱいに伸びないようにする。
+        self.custom_select.setMaximumWidth(420)
+        row.addWidget(self.custom_select, 0)
+        row.addStretch(1)
         mv.addWidget(self.mode_builtin)
         mv.addLayout(row)
         root.addWidget(mode)
@@ -261,31 +251,7 @@ class VlmSettingsDialog(QDialog):
         # 経路の優先順位はこのリストの順。▲▼ ボタンで並べ替える。
         self._route_order: list[str] = []
 
-        # 「おすすめ / すべて表示」切替(260922_vlm_fallback_ui_candidate_c_plan.md 2.1節)。
-        # 本物のQTabWidgetで行ウィジェットを複製せず、同じ _routes_grid の表示フィルタを
-        # 切り替えるだけにする(状態の二重管理を避けるため、同計画1節)。
-        mode_row = QHBoxLayout()
-        mode_row.setContentsMargins(0, 0, 0, 0)
-        mode_row.setSpacing(4)
-        self.routes_mode_recommended = QPushButton(self._t("Vlm", "Settings_Routes_Mode_Recommended"))
-        self.routes_mode_all = QPushButton(self._t("Vlm", "Settings_Routes_Mode_All"))
-        for b in (self.routes_mode_recommended, self.routes_mode_all):
-            b.setObjectName("routesModeBtn")
-            b.setStyleSheet(_ROUTES_MODE_BTN_QSS)
-            b.setCheckable(True)
-            mode_row.addWidget(b)
-        mode_row.addStretch(1)
-        self.routes_mode_recommended.setChecked(True)
-        self._routes_mode_group = QButtonGroup(self)
-        self._routes_mode_group.setExclusive(True)
-        self._routes_mode_group.addButton(self.routes_mode_recommended)
-        self._routes_mode_group.addButton(self.routes_mode_all)
-        self.routes_mode_recommended.toggled.connect(
-            lambda on: on and self._set_routes_view_mode("recommended"))
-        self.routes_mode_all.toggled.connect(
-            lambda on: on and self._set_routes_view_mode("all"))
-        rv.addLayout(mode_row)
-        rv.addSpacing(6)
+        rv.addSpacing(4)
 
         # 経路行は QGridLayout で組む。行ごとに別レイアウトにすると、プロバイダー名や
         # モデルID・状態ラベルの文字幅の違いで列がガタガタにずれるため（グリッドなら
@@ -293,7 +259,7 @@ class VlmSettingsDialog(QDialog):
         self._routes_grid = QGridLayout()
         self._routes_grid.setContentsMargins(0, 0, 0, 0)
         self._routes_grid.setHorizontalSpacing(6)
-        self._routes_grid.setVerticalSpacing(_ROUTES_GRID_VSPACING[self._routes_view_mode])
+        self._routes_grid.setVerticalSpacing(_ROUTES_GRID_VSPACING)
         self._routes_grid.setColumnStretch(_ROUTE_COL_MODEL, 1)
         # 「すべて表示」(最大10行)をそのまま並べるとダイアログの縦がとても長くなる
         # (実測: プロファイルによっては1000px近い)。経路欄だけを約4行分の高さで
@@ -315,10 +281,11 @@ class VlmSettingsDialog(QDialog):
         self._routes_empty_label.setWordWrap(True)
         self._routes_empty_label.setVisible(False)
         rv.addWidget(self._routes_empty_label)
-        self.profile_combo.currentIndexChanged.connect(self._on_profile_changed)
-        self.strict_check = QCheckBox(self._t("Vlm", "Settings_Strict_Identity"))
-        self.strict_check.setToolTip(self._t("Vlm", "Settings_Strict_Identity_Tooltip"))
-        rv.addWidget(self.strict_check)
+        # REQ-23: 同一性判定を廃止し、判定なしの単純切替だけを設定で選べるようにする。
+        # 既定オフ（切替先が有料経路だと課金されうるため）。説明文に課金の可能性を明記する。
+        self.fallback_check = QCheckBox(self._t("Vlm", "Settings_Provider_Fallback"))
+        self.fallback_check.setToolTip(self._t("Vlm", "Settings_Provider_Fallback_Tooltip"))
+        rv.addWidget(self.fallback_check)
         self.route_cost_note = QLabel(self._t("Vlm", "Settings_Route_Cost_Note"))
         self.route_cost_note.setStyleSheet("color: gray;")
         self.route_cost_note.setToolTip(self._t("Vlm", "Settings_Route_Cost_Note"))
@@ -327,7 +294,7 @@ class VlmSettingsDialog(QDialog):
 
         det = QGroupBox(self._t("Vlm", "Settings_Detail"))
         dfrm = QFormLayout(det)
-        self.prompt_mode_combo = _combo(self._opts("Opt_PromptMode", _PROMPT_MODE_KEYS))
+        self.prompt_mode_combo = QComboBox()
         self.prompt_mode_combo.setToolTip(self._t("Vlm", "Settings_PromptMode_Tooltip"))
         self.detail_combo = _combo(self._opts("Opt_Detail", _DETAIL_KEYS))
         self.sentence_combo = _combo(self._opts("Opt_Sentence", _SENTENCE_KEYS))
@@ -343,6 +310,15 @@ class VlmSettingsDialog(QDialog):
         self.max_tokens.setRange(vlm_profiles.MIN_MAX_OUTPUT_TOKENS,
                                  vlm_profiles.MAX_MAX_OUTPUT_TOKENS)
         dfrm.addRow(self._t("Vlm", "Settings_PromptMode"), self.prompt_mode_combo)
+        self.custom_prompt_btn = QPushButton(self._t("Vlm", "Settings_CustomPrompts"))
+        self.custom_prompt_btn.setToolTip(self._t("Vlm", "Settings_CustomPrompts"))
+        self.custom_prompt_btn.clicked.connect(self._open_prompt_preview)
+        dfrm.addRow("", self.custom_prompt_btn)
+        self.detail_mode_hint = QLabel(self._t("Vlm", "Settings_Detail_Mode_Hint"))
+        self.detail_mode_hint.setWordWrap(True)
+        self.detail_mode_hint.setStyleSheet("color: gray;")
+        self.detail_mode_hint.setVisible(False)
+        dfrm.addRow("", self.detail_mode_hint)
         dfrm.addRow(self._t("Vlm", "Settings_Language"), self.language_combo)
         dfrm.addRow(self._t("Vlm", "Settings_DetailLevel"), self.detail_combo)
         dfrm.addRow(self._t("Vlm", "Settings_SentenceMode"), self.sentence_combo)
@@ -359,6 +335,16 @@ class VlmSettingsDialog(QDialog):
         cust = QGroupBox(self._t("Vlm", "Settings_Custom"))
         cvv = QVBoxLayout(cust)
         self.custom_list = QListWidget()
+        # 数が増えてもダイアログを横に広げず、リスト内をホイール／スクロールバーで
+        # 移動できる高さに固定する。
+        self.custom_list.setMinimumWidth(260)
+        self.custom_list.setMaximumWidth(520)
+        self.custom_list.setMinimumHeight(90)
+        self.custom_list.setMaximumHeight(160)
+        self.custom_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.custom_list.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         cvv.addWidget(self.custom_list)
         cbtns = QHBoxLayout()
         self.add_custom_btn = QPushButton(self._t("Vlm", "Settings_Custom_Add"))
@@ -369,6 +355,7 @@ class VlmSettingsDialog(QDialog):
         self.del_custom_btn.clicked.connect(self._delete_custom)
         for b in (self.add_custom_btn, self.edit_custom_btn, self.del_custom_btn):
             cbtns.addWidget(b)
+        cbtns.addStretch(1)
         cvv.addLayout(cbtns)
         root.addWidget(cust)
 
@@ -398,20 +385,19 @@ class VlmSettingsDialog(QDialog):
         # プロバイダー名は全行の左端をそろえる。Cloudflareの表示名は短い固定名にする。
         name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         model_combo = QComboBox()
-        model_combo.setEditable(True)
-        model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        # The searchable list is opened by pick_btn. This combo only holds the
+        # currently selected id; it must not be a flat all-models combo.
+        model_combo.setEditable(False)
         model_combo.setMinimumWidth(190)
-        model_combo.lineEdit().setPlaceholderText(self._t("Vlm", "Settings_Route_ModelId"))
         model_combo.setToolTip(self._t("Vlm", "Settings_Route_ModelId_Tooltip"))
         if conn.model_id:
             model_combo.addItem(conn.model_id)
             model_combo.setCurrentText(conn.model_id)
         else:
-            model_combo.setCurrentText("")
-        model_combo.lineEdit().editingFinished.connect(
-            lambda cid=conn.connection_id: self._on_model_id_edited(cid))
-        model_combo.activated.connect(
-            lambda _i, cid=conn.connection_id: self._on_model_id_edited(cid))
+            model_combo.addItem("")
+        pick_btn = QPushButton(self._t("Vlm", "Settings_Route_PickModel"))
+        pick_btn.setToolTip(self._t("Vlm", "Settings_Route_PickModel_Tooltip"))
+        pick_btn.clicked.connect(lambda _=False, cid=conn.connection_id: self._open_model_picker(cid))
         list_btn = QPushButton(self._t("Vlm", "Settings_Route_FetchModels"))
         list_btn.setToolTip(self._t("Vlm", "Settings_Route_FetchModels_Tooltip"))
         list_btn.clicked.connect(lambda _=False, cid=conn.connection_id: self._fetch_models(cid))
@@ -430,7 +416,8 @@ class VlmSettingsDialog(QDialog):
         diag_btn.clicked.connect(lambda _=False, cid=conn.connection_id: self._diagnose_one(cid))
         return {
             "updown": updown, "up": up, "down": down, "name": name,
-            "enabled": enabled, "model_edit": model_combo, "list_btn": list_btn,
+            "enabled": enabled, "model_edit": model_combo, "pick_btn": pick_btn,
+            "list_btn": list_btn,
             "register": register_btn,
             "status": status, "diag_btn": diag_btn,
             "secret_ref": _BUILTIN_SECRET_REF.get(conn.connection_id, conn.auth.secret_ref),
@@ -440,206 +427,142 @@ class VlmSettingsDialog(QDialog):
     _ROUTE_CELLS = (
         ("updown", _ROUTE_COL_UPDOWN), ("enabled", _ROUTE_COL_ENABLED),
         ("name", _ROUTE_COL_NAME), ("model_edit", _ROUTE_COL_MODEL),
-        ("list_btn", _ROUTE_COL_LIST), ("register", _ROUTE_COL_REGISTER),
+        ("pick_btn", _ROUTE_COL_PICK), ("list_btn", _ROUTE_COL_LIST),
+        ("register", _ROUTE_COL_REGISTER),
         ("status", _ROUTE_COL_STATUS), ("diag_btn", _ROUTE_COL_DIAG),
     )
 
+    def _route_model(self, cid: str) -> str:
+        if cid in self._draft_models:
+            return self._draft_models[cid]
+        if cid == self._draft_primary_cid:
+            return self._draft_primary_model
+        return ""
+
+    def _set_route_model(self, cid: str, model_id: str) -> None:
+        r = self._route_rows.get(cid)
+        if r is None:
+            return
+        model_id = str(model_id or "").strip()
+        if model_id == self._route_model(cid):
+            r["conn"].model_id = model_id
+            self._refresh_primary_style()
+            return
+        combo = r["model_edit"]
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(model_id)
+        combo.setCurrentText(model_id)
+        combo.blockSignals(False)
+        r["conn"].model_id = model_id
+        if model_id:
+            self._draft_models[cid] = model_id
+            r["enabled"].setChecked(True)
+            # Choosing a model on any route makes that route the primary one.
+            self._draft_primary_cid = cid
+            self._draft_primary_model = model_id
+            self._draft_primary_provider = r["conn"].provider_id
+            self._legacy_profile_id = ""
+            self._legacy_selection = None
+        else:
+            self._draft_models.pop(cid, None)
+            if self._draft_primary_cid == cid:
+                self._draft_primary_cid = ""
+                self._draft_primary_model = ""
+                self._draft_primary_provider = ""
+        self._refresh_primary_style()
+        self._refresh_route_status(cid)
+        self._relayout_routes()
+
+    def _effective_primary_cid(self) -> str:
+        row_models = {
+            cid: row["model_edit"].currentText().strip()
+            for cid, row in self._route_rows.items()
+            if row["model_edit"].currentText().strip()
+        }
+        enabled = [cid for cid in self._route_order
+                   if self._route_rows[cid]["enabled"].isChecked()]
+        if self._draft_primary_cid in enabled and self._draft_primary_cid in row_models:
+            return self._draft_primary_cid
+        return next((cid for cid in enabled if cid in row_models), "")
+
+    def _refresh_primary_style(self) -> None:
+        """Bold the effective route that Save will use for generation."""
+        effective = self._effective_primary_cid()
+        for cid, row in self._route_rows.items():
+            font = row["name"].font()
+            font.setBold(cid == effective)
+            row["name"].setFont(font)
+
+    def _open_model_picker(self, cid: str) -> None:
+        r = self._route_rows.get(cid)
+        if r is None:
+            return
+        provider = r["conn"].provider_id
+        models = list(vlm_models.live_models(provider))
+        selected = self._route_model(cid)
+        if not models and not selected:
+            QMessageBox.information(
+                self, self._t("Vlm", "Settings_Routes"),
+                self._t("Vlm", "Settings_Route_PickModel_NoList"))
+            return
+        from vlm_model_picker_dialog import VlmModelPickerDialog
+        dlg = VlmModelPickerDialog(
+            r["conn"].display_name, provider, models, selected, self._t, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._set_route_model(cid, dlg.selected_model_id())
+
     def _rebuild_routes(self) -> None:
-        """内蔵経路の行を作り直す。全プロバイダーを出し、選択プロファイルに binding が
-        あるものはその model_id を、無いものは空欄（＝ここに実 ID を入れて接続を試す）。"""
+        """Build one row per built-in connection. The row owns its model choice."""
         for r in self._route_rows.values():
-            for key in ("updown", "enabled", "name", "model_edit", "list_btn",
-                        "register", "status", "diag_btn"):
+            for key in ("updown", "enabled", "name", "model_edit", "pick_btn",
+                        "list_btn", "register", "status", "diag_btn"):
                 w = r[key]
                 w.setParent(None)
                 w.deleteLater()
         self._route_rows.clear()
         self._route_order.clear()
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        if hasattr(self, "profile_canon_label"):
-            self.profile_canon_label.setText(
-                self._t("Vlm", "Settings_Profile_Canonical",
-                        id=profile.canonical_model_id) if profile is not None else "")
-        conns = [c for c in vlm_config.build_connection_map(self._vlm, profile).values()
+        conns = [c for c in vlm_config.build_connection_map(self._vlm, None).values()
                  if c.kind is ConnectionKind.BUILTIN]
-        order = vlm_config.ordered_builtin_provider_ids(self._vlm, profile)
-        conns.sort(key=lambda c: order.index(c.provider_id) if c.provider_id in order else 99)
-        overrides = self._vlm.model_id_override_map()
+        # The saved display order covers disabled rows too. For older settings
+        # (no display order yet), keep the enabled providers first and then use
+        # the category default order.
+        display = [p.strip() for p in
+                   str(getattr(self._vlm, "route_display_order", "") or "").split(",")
+                   if p.strip()]
+        if not display:
+            display = list(self._vlm.order_list())
+            display += [p for p in vlm_connections.builtin_display_order()
+                        if p not in display]
+        display += [p for p in vlm_connections.builtin_display_order()
+                    if p not in display]
+        display += [c.provider_id for c in conns if c.provider_id not in display]
+        conns.sort(key=lambda c: display.index(c.provider_id)
+                   if c.provider_id in display else 10 ** 6)
         for conn in conns:
+            mid = self._route_model(conn.connection_id)
+            conn.model_id = mid
             row = self._make_route_row(conn)
-            # このプロファイルに binding が無い経路でも、APIキー登録後に公式のVLM一覧を
-            # 探索・診断できるようにする。bindingがない経路は同一モデルの自動フォール
-            # バックには入れないため、実行対象チェックは既定で無効化する。
-            has_binding = profile is None or profile.binding_for(conn.provider_id) is not None
-            row["has_binding"] = has_binding
-            # ただし「モデル一覧を取得」で明示的にモデルIDを選び、手動上書きとして
-            # 保存済みの経路は例外。同一モデルの保証は無くなる(=フォールバックの
-            # 自動選定ロジックには乗らない)が、それを承知の上で利用者が能動的に
-            # 選んだ経路なのでチェック自体は押せるようにする(過去にOpenRouter等、
-            # モデル一覧に実在するIDを選んでもグレーアウトのままチェックできない
-            # という報告があった)。
-            has_override = bool(
-                profile is not None
-                and overrides.get(f"{profile.profile_id}:{conn.provider_id}"))
-            row["has_override"] = has_override
-            if not has_binding:
-                row["name"].setStyleSheet("color: gray;")
-                row["name"].setToolTip(self._t(
-                    "Vlm", "Settings_Route_No_Binding_Override"
-                    if has_override else "Settings_Route_No_Binding"))
-                row["enabled"].setEnabled(has_override)
             self._route_rows[conn.connection_id] = row
             self._route_order.append(conn.connection_id)
+        self._refresh_primary_style()
         self._apply_route_states()
-        # 「おすすめ」タブ表示中にチェックを外すと、その行は表示条件を満たさなくなり
-        # 消える(空メッセージへ切り替わる)。_apply_route_states() の初期チェック設定が
-        # 終わった後に配線し、初期化中の余分な再レイアウトを避ける。
         for r in self._route_rows.values():
             r["enabled"].toggled.connect(lambda _checked: self._relayout_routes())
         self._relayout_routes()
 
     def _apply_route_states(self) -> None:
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        order = set(vlm_config.ordered_builtin_provider_ids(self._vlm, profile))
+        order = set(self._vlm.order_list())
         for cid, r in self._route_rows.items():
-            provider = r["conn"].provider_id
-            r["enabled"].setChecked(provider in order)
+            r["enabled"].setChecked(r["conn"].provider_id in order)
             self._refresh_route_status(cid)
 
-    def _on_profile_changed(self) -> None:
-        pid = self.profile_combo.currentData()
-        is_user = vlm_config.is_user_profile(pid or "")
-        self.profile_edit_btn.setEnabled(is_user)
-        self.profile_del_btn.setEnabled(is_user)
-        if not pid or pid == self._vlm.model_profile_id:
-            return
-        self._vlm.model_profile_id = pid
-        self._rebuild_routes()
-
-    def _reload_profiles(self, select_id: str | None = None) -> None:
-        want = select_id or self.profile_combo.currentData() or self._vlm.model_profile_id
-        self.profile_combo.blockSignals(True)
-        self.profile_combo.clear()
-        for p in vlm_config.all_profiles():
-            self.profile_combo.addItem(p.display_name, p.profile_id)
-        i = self.profile_combo.findData(want)
-        self.profile_combo.setCurrentIndex(i if i >= 0 else 0)
-        self.profile_combo.blockSignals(False)
-        pid = self.profile_combo.currentData() or ""
-        is_user = vlm_config.is_user_profile(pid)
-        self.profile_edit_btn.setEnabled(is_user)
-        self.profile_del_btn.setEnabled(is_user)
-
-    def _profile_dict_for(self, profile_id: str) -> dict:
-        p = next((x for x in vlm_config.all_profiles() if x.profile_id == profile_id), None)
-        if p is None:
-            return {}
-        return {
-            "profile_id": p.profile_id, "display_name": p.display_name,
-            "canonical_model_id": p.canonical_model_id,
-            "bindings": {prov: {"model_id": b.model_id,
-                                 "vlm_capable": b.vlm_capable}
-                         for prov, b in p.bindings.items()},
-        }
-
-    def _open_profile_editor(self, src: dict | None, *, read_only: bool = False) -> None:
-        from vlm_profile_editor import ProfileEditorDialog
-        dlg = ProfileEditorDialog(self._t, src, read_only=read_only, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.result_profile() is None:
-            return
-        result = dlg.result_profile()
-        users = [d for d in vlm_config.load_user_profiles() if d.get("profile_id") != result["profile_id"]]
-        users.append(result)
-        if not vlm_config.save_user_profiles(users):
-            # 書き込みに失敗したのに未保存のプロファイルを選択・永続化しない。
-            QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
-                                 self._t("Vlm", "Settings_Save_Failed"))
-            return
-        self._vlm.model_profile_id = result["profile_id"]
-        self._reload_profiles(result["profile_id"])
-        self._rebuild_routes()
-
-    def _new_profile(self) -> None:
-        self._open_profile_editor(None)
-
-    def _dup_profile(self) -> None:
-        src = self._profile_dict_for(self.profile_combo.currentData() or "")
-        if src:
-            src.pop("profile_id", None)   # 新規 ID を振らせる
-            src["display_name"] = f'{src.get("display_name", "")} (copy)'
-        self._open_profile_editor(src)
-
-    def _edit_profile(self) -> None:
-        pid = self.profile_combo.currentData() or ""
-        if vlm_config.is_user_profile(pid):
-            self._open_profile_editor(self._profile_dict_for(pid))
-
-    def _del_profile(self) -> None:
-        pid = self.profile_combo.currentData() or ""
-        if not vlm_config.is_user_profile(pid):
-            return
-        if QMessageBox.question(self, self._t("Vlm", "Settings_Profile"),
-                                self._t("Vlm", "Profile_Delete_Confirm")) != QMessageBox.StandardButton.Yes:
-            return
-        previous_users = vlm_config.load_user_profiles()
-        users = [d for d in previous_users if d.get("profile_id") != pid]
-        if not vlm_config.save_user_profiles(users):
-            QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
-                                 self._t("Vlm", "Settings_Save_Failed"))
-            return
-        self._reload_profiles(vlm_config.all_profiles()[0].profile_id if vlm_config.all_profiles() else None)
-        self._vlm.model_profile_id = self.profile_combo.currentData() or self._vlm.model_profile_id
-        if self._vlm_before_dialog.model_profile_id == pid:
-            # Profile deletion is immediate. Persist its fallback and move the
-            # cancellation snapshot too, so Cancel cannot resurrect a deleted ID.
-            if not self._persist_immediate_settings():
-                vlm_config.save_user_profiles(previous_users)
-                self._vlm.model_profile_id = pid
-                self._reload_profiles(pid)
-                QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
-                                     self._t("Vlm", "Settings_Save_Failed"))
-                return
-            self._vlm_before_dialog.model_profile_id = self._vlm.model_profile_id
-        self._rebuild_routes()
-
-    def _on_model_id_edited(self, cid: str) -> None:
-        r = self._route_rows.get(cid)
-        if r is None:
-            return
-        text = r["model_edit"].currentText().strip()
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        if text and not vlm_models.is_vlm_model_id(profile, r["conn"].provider_id, text):
-            # 手入力でも非VLM／別プロファイルのモデルを採用しない。build_connection_map
-            # が使う現在の安全なIDへ表示を戻し、既存の有効なoverrideは保持する。
-            combo = r["model_edit"]
-            combo.blockSignals(True)
-            combo.setCurrentText(r["conn"].model_id)
-            combo.blockSignals(False)
-            self._set_route_status(r, self._t(
-                "Vlm", "Settings_Route_ModelId_NotVlm",
-                profile=(profile.display_name if profile else self._vlm.model_profile_id)))
-            return
-        vlm_config.set_model_id_override(self._vlm, r["conn"].provider_id, text,
-                                         profile_id=self._vlm.model_profile_id)
-        if text:
-            r["conn"].model_id = text   # 診断・キー登録がこの場で新IDを使えるように
-            # このIDが「モデル一覧を取得」で拾ったVLM（出荷カタログに無いかもしれない）
-            # なら、能力判定を再起動後も引き継げるよう保存する。プロセス内登録
-            # （register_discovered_vlm_ids）だけでは再起動後に非VLM扱いへ戻り、
-            # 利用者が選んだ経路が黙って別経路へ差し替わっていた。
-            if text in (r.get("model_ids") or ()):
-                vlm_config.mark_override_vlm_capable(
-                    self._vlm, r["conn"].provider_id, text,
-                    profile_id=self._vlm.model_profile_id)
-        # bindingが無い経路でも、有効なオーバーライドを設定した直後ならチェックを
-        # 押せるようにする(次にダイアログを開き直すまで待たせない)。
-        if not r.get("has_binding", True):
-            has_override = bool(text)
-            r["has_override"] = has_override
-            r["enabled"].setEnabled(has_override)
-            r["name"].setToolTip(self._t(
-                "Vlm", "Settings_Route_No_Binding_Override"
-                if has_override else "Settings_Route_No_Binding"))
+    def _connection_for(self, cid: str):
+        conn_map = vlm_config.build_connection_map(self._vlm, None)
+        conn = conn_map.get(cid)
+        if conn is not None:
+            conn.model_id = self._route_model(cid)
+        return conn
 
     # --- モデル一覧の取得 -------------------------------------------------------
     def _fetch_models(self, cid: str) -> None:
@@ -648,14 +571,14 @@ class VlmSettingsDialog(QDialog):
         r = self._route_rows.get(cid)
         if r is None:
             return
-        conn_map = vlm_config.build_connection_map(
-            self._vlm, vlm_config.resolve_model_profile(self._vlm))
-        conn = conn_map.get(cid)
+        conn = self._connection_for(cid)
         if conn is None:
             return
         api_key = vlm_secrets.get_secret(conn.auth.secret_ref) if conn.auth.type != "none" else None
         self._set_route_status(r, self._t("Vlm", "Settings_Route_FetchModels_Busy"))
         self._ml_pending_cid = cid
+        self._ml_pending_account = str(
+            getattr(self._vlm, "cloudflare_account_id", "") or "")
         self._ml_thread = QThread(self)
         self._ml_worker = VlmModelListWorker(conn, api_key)
         self._ml_worker.moveToThread(self._ml_thread)
@@ -683,49 +606,50 @@ class VlmSettingsDialog(QDialog):
             return
 
         provider_id = r["conn"].provider_id
+        if (provider_id == "cloudflare"
+                and str(getattr(self._vlm, "cloudflare_account_id", "") or "")
+                != getattr(self, "_ml_pending_account", "")):
+            # The account changed while the request was in flight. Do not apply the
+            # old account's list to memory, disk, or this route.
+            self._set_route_status(r, self._t(
+                "Vlm", "Settings_Route_FetchModels_AccountChanged"))
+            return
         entries = [entry if isinstance(entry, ModelCatalogEntry)
                    else catalog_entry_from_id(provider_id, str(entry))
                    for entry in result]
         vlm_entries = filter_vlm_catalog(entries)
         vlm_ids = [entry.model_id for entry in vlm_entries]
-        new_ids = vlm_models.new_vlm_model_ids(provider_id, vlm_ids)
-        vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
-        r["model_ids"] = vlm_ids
+        # A successful fetch is authoritative even when it contains no VLM rows.
+        # Save the empty list too, keep the selected id, and let the route/picker
+        # show it as unlisted.
+        cache_saved = vlm_models.set_live_models(provider_id, vlm_entries)
+        if vlm_ids:
+            vlm_models.register_discovered_vlm_ids(provider_id, vlm_ids)
+        if not vlm_ids:
+            status = self._t("Vlm", "Settings_Route_FetchModels_NoMatch")
+            if cache_saved is False:
+                status += " — " + self._t("Vlm", "Settings_Route_FetchModels_CacheFailed")
+            self._set_route_status(r, status)
+            return
+        # Keep the row's current choice (even if it is now unlisted). The picker
+        # owns the searchable list; do not flatten every id into this combo.
+        current = self._route_model(cid)
         combo = r["model_edit"]
         combo.blockSignals(True)
         combo.clear()
-        combo.addItems(vlm_ids)
+        combo.addItem(current)
+        combo.setCurrentText(current)
         combo.blockSignals(False)
-
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        # フォールバックは「同一モデルを多プロバイダーで回す」設計。一覧全体は
-        # VLMと確認できたものを表示し、その中から選択プロファイルに一番合うものを
-        # 自動で当てる。別モデルを使う場合はプロファイル編集で明示的に割り当てる。
-        best, score = vlm_models.match_model_id(profile, r["conn"].provider_id, vlm_ids) \
-            if profile is not None else (None, 0.0)
-        okmsg = self._t("Vlm", "Settings_Route_FetchModels_Ok", n=len(vlm_ids))
-        if best is not None:
-            combo.blockSignals(True)
-            combo.setCurrentText(best)
-            combo.blockSignals(False)
-            self._on_model_id_edited(cid)
-            key = "Settings_Route_FetchModels_Exact" if score >= 0.999 \
-                else "Settings_Route_FetchModels_Matched"
-            status = f"{okmsg} — " + self._t("Vlm", key, id=best)
-        else:
-            combo.blockSignals(True)
-            combo.setCurrentText("")
-            combo.blockSignals(False)
-            status = f"{okmsg} — " + self._t(
-                "Vlm", "Settings_Route_FetchModels_NoMatch",
-                profile=(profile.display_name if profile else self._vlm.model_profile_id))
-        if new_ids:
-            # 出荷カタログ(_ALL_PROFILES / _KNOWN_VISION_MODEL_IDS)に未登録の
-            # VLM対応モデルが見つかった場合、自動でプロファイルへ追加はせず、通知だけ行う
-            # (過去にGroqの偽バインディングを誤って登録した反省から、未検証IDの自動採用はしない)。
-            status += " — " + self._t(
-                "Vlm", "Settings_Route_NewModelsDetected",
-                n=len(new_ids), ids=", ".join(new_ids[:5]))
+        status = self._t("Vlm", "Settings_Route_FetchModels_Ok", n=len(vlm_ids))
+        if current:
+            if current in vlm_ids:
+                status += " — " + self._t("Vlm", "Settings_Route_FetchModels_Exact",
+                                          id=current)
+            else:
+                status += " — " + self._t("Vlm", "Settings_Model_Unlisted",
+                                          name=current)
+        if cache_saved is False:
+            status += " — " + self._t("Vlm", "Settings_Route_FetchModels_CacheFailed")
         self._set_route_status(r, status)
 
     def _ml_cleanup(self) -> None:
@@ -740,148 +664,86 @@ class VlmSettingsDialog(QDialog):
         self._finish_pending_done_if_ready()
 
     def _visible_route_cids(self) -> list[str]:
-        """現在のモードで表示すべき経路のcid一覧(260922_vlm_fallback_ui_candidate_c_plan.md 1節)。
-
-        「すべて表示」は常に全行。「おすすめ」は、現在チェックが入っている行だけ。
-        bindingが無い経路でも、利用者が「モデル一覧を取得」等で明示的にIDを選び
-        override登録済み(has_override)ならチェックを押せる(_on_model_id_edited参照)ので、
-        そのチェックも「おすすめ」に反映する。has_bindingだけを条件にすると、override
-        済みでチェックした経路が「おすすめ」タブに一生出てこず、チェックしたのに反映され
-        ないように見えるバグになる。
-        """
-        if self._routes_view_mode == "all":
-            return list(self._route_order)
-        return [cid for cid in self._route_order
-                if self._route_rows[cid]["enabled"].isChecked()
-                and (self._route_rows[cid].get("has_binding", True)
-                     or self._route_rows[cid].get("has_override", False))]
-
-    def _set_routes_view_mode(self, mode: str) -> None:
-        self._routes_view_mode = mode
-        self._relayout_routes()
-        # 経路欄自体は_relayout_routes()内で高さを約4行分に固定しているため、
-        # モード切替で行数が変わってもダイアログ本体を明示的にリサイズする必要は
-        # ない。ただし、_relayout_routes()が更新する最小幅(・付随して最小高さ)を
-        # 現在のダイアログの実サイズが下回っている場合、Qtがその最小サイズを
-        # 満たすよう自動でウィンドウを広げることがある(例: 狭い画面向けに縮めた
-        # 状態から「すべて表示」へ切り替え、経路欄が必要とする幅が今の幅を
-        # 超えた場合)。これは経路欄が必要とする分だけの意図した広がりであり、
-        # 10行分フルに広がるような不具合ではない。
+        """Rows shown in the routes area: every built-in route, in order."""
+        return list(self._route_order)
 
     def _relayout_routes(self) -> None:
-        # 最大10行分の setVisible/addWidget をまとめて行う間、ダイアログの再描画を止める。
-        # 行ごとに逐次再描画されると、Windows環境で「切替のたびに小さなウィンドウが
-        # 何度もちらつく」ように見える(取り外し→追加を1行ずつ繰り返すため、Qtが
-        # 都度ジオメトリ再計算・再描画を挟みうる)。setUpdatesEnabled(False)で
-        # 一括変更後にまとめて1回だけ描画させる。
+        """Re-add every route row in order.
+
+        All routes are always shown (the recommended/all toggle was removed).
+        The area grows to the full grid height when the screen has room; on a
+        short screen it falls back to an inner scrollbar so the dialog buttons
+        stay reachable.
+        """
+        self._refresh_primary_style()
         self.setUpdatesEnabled(False)
         try:
-            # グリッドから全セルを外す（ウィジェットは消さない）。表示対象だけを
-            # _route_order の順に詰めて並べ直す。
             while self._routes_grid.count():
                 self._routes_grid.takeAt(0)
-            recommended = self._routes_view_mode == "recommended"
-            self._routes_grid.setVerticalSpacing(_ROUTES_GRID_VSPACING[self._routes_view_mode])
-            # 「おすすめ」は1〜2行想定のため▲▼列を隠し、status列の固定幅も解いて
-            # モデルID・ステータスへ余白を回す(2.2節)。「すべて表示」は現行のまま。
-            self._routes_grid.setColumnStretch(_ROUTE_COL_STATUS, 1 if recommended else 0)
-            visible_cids = self._visible_route_cids()
-            visible_set = set(visible_cids)
-            # 重要: setVisible(True) は必ず addWidget() の後に呼ぶ。行ウィジェットは
-            # _make_route_row() 生成時点では親を持たず、レイアウトに addWidget() されて
-            # 初めて親(routes グループボックス)が付く。もし取り外し直後・再追加前の
-            # まだ親なしの状態で setVisible(True) を呼ぶと、その一瞬だけ「親なし=
-            # トップレベルウィンドウ」としてOSに実ウィンドウが生成されてしまう
-            # (実機のウィンドウ列挙で、"すべて表示"切替のたびにタイトル無しの"python"
-            # ウィンドウが多数生成・破棄されていることを確認して特定した)。
-            #
-            # 手順: 1) 非表示にする行は先に setVisible(False)(親の有無に関係なく安全)。
-            #       2) 表示する行は先に addWidget() で親を確定させてから setVisible(True)。
+            self._routes_grid.setVerticalSpacing(_ROUTES_GRID_VSPACING)
+            self._routes_grid.setColumnStretch(_ROUTE_COL_STATUS, 0)
+            visible_cids = list(self._route_order)
             for cid in self._route_order:
                 r = self._route_rows[cid]
-                if cid not in visible_set:
-                    for key, _col in self._ROUTE_CELLS:
-                        r[key].setVisible(False)
-                if recommended:
-                    r["status"].setMaximumWidth(16777215)
-                    r["status"].setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-                else:
-                    r["status"].setMaximumWidth(180)
-                    r["status"].setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-            pos = 0
-            for cid in self._route_order:
+                r["status"].setMaximumWidth(180)
+                r["status"].setSizePolicy(QSizePolicy.Policy.Fixed,
+                                          QSizePolicy.Policy.Preferred)
+            for pos, cid in enumerate(visible_cids):
                 r = self._route_rows[cid]
-                if cid not in visible_set:
-                    continue
                 for key, col in self._ROUTE_CELLS:
                     self._routes_grid.addWidget(r[key], pos, col)
-                    r[key].setVisible(False if (key == "updown" and recommended) else True)
-                pos += 1
+                    r[key].setVisible(True)
             for idx, cid in enumerate(visible_cids):
                 r = self._route_rows[cid]
                 r["up"].setEnabled(idx > 0)
                 r["down"].setEnabled(idx < len(visible_cids) - 1)
         finally:
             self.setUpdatesEnabled(True)
+
         self._routes_empty_label.setVisible(not visible_cids)
         if not visible_cids:
-            self._routes_empty_label.setText(self._t("Vlm", "Settings_Routes_Recommended_Empty"))
+            self._routes_empty_label.setText(
+                self._t("Vlm", "Settings_Routes_Recommended_Empty"))
         self._routes_scroll.setVisible(bool(visible_cids))
-        if visible_cids:
-            # QScrollArea自身のsizeHint()はウィジェット内容の自然なサイズを反映しない
-            # (widgetResizable(True)でも小さい既定値を返す)ため、幅・高さとも
-            # 中身のQGridLayoutのsizeHint()から明示的に決める。高さは約4行分に
-            # 固定し(1行あたりの高さ = 現在の行数から逆算)、それを超える行数分は
-            # スクロールで見せる。
-            grid_hint = self._routes_grid.sizeHint()
-            row_count = len(visible_cids)
-            per_row_height = grid_hint.height() / row_count
-            max_visible_rows = 4
-            capped_height = int(per_row_height * max_visible_rows) + 8
-            needs_scroll = grid_hint.height() > capped_height
-            self._routes_scroll.setFixedHeight(
-                max(min(grid_hint.height(), capped_height), 1))
-            # Windows既定の「触るまで見えない」自動非表示スクロールバーだと、隠れた
-            # 行があること自体に気付けない(実機フィードバック)。実際にスクロールが
-            # 必要な時だけ、常時表示のスクロールバーに切り替えて明示する。
-            self._routes_scroll.setVerticalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAlwaysOn if needs_scroll
-                else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            # 幅は原則として中身の自然な幅を確保する(横スクロールバーを出さない)。
-            # ただし経路欄の自然幅は実測で「すべて表示」時に1700px超まで伸びるため、
-            # そのまま最小幅に流すと狭い画面では画面幅を超えたまま縮小もできなく
-            # なり、右端の「診断」列に手が届かない。画面に収まる分で打ち切り、
-            # 切り詰めた時だけ横スクロールで残りへ到達できるようにする。
-            natural_width = max(grid_hint.width(), 1)
-            if needs_scroll:
-                # 縦スクロールバーを常時表示にした分だけビューポートが狭くなる。
-                # 足しておかないと最終列がその幅ぶん欠ける。
-                natural_width += self._routes_scroll.verticalScrollBar().sizeHint().width()
-            cap = self._width_cap()
-            if cap is not None:
-                # _width_cap() は「ダイアログ全体に許される幅」。経路欄はグループ
-                # ボックスとルートレイアウトの内側にあるので、その左右余白ぶんを
-                # 引かないと子だけがダイアログの外へはみ出し、右端の縦スクロール
-                # バーがクリップされる（実測: 800px画面でダイアログ幅720に対し
-                # 経路欄が x=23, width=720 で右端が23pxはみ出す。260922 レビュー指摘）。
-                cap = max(cap - self._routes_horizontal_inset(), _DIALOG_MIN_WIDTH // 2)
-            capped_width = natural_width if cap is None else min(natural_width, cap)
-            self._routes_scroll.setMinimumWidth(capped_width)
-            self._routes_scroll.setHorizontalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAlwaysOn if capped_width < natural_width
-                else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        # __init__ で setMinimumWidth(520) を1度だけ設定したきりだと、後から
-        # 「すべて表示」でroutes_scrollの必要幅が広がっても、その明示済みの
-        # 最小幅を上書きしてくれない(Qtは一度setMinimumWidthされると、レイアウト
-        # 側が計算した本来の最小幅(minimumSizeHint)へ自動では追従しない)。
-        # 実機で「幅方向だけウィンドウを縮められ、経路欄のスクロールバーが
-        # ダイアログの外に出て見えなくなる」不具合として確認された。
-        #
-        # minimumSizeHint()は子ウィジェットの幅変更(updateGeometry())を
-        # 即座には反映しない(実際の再計算はQtがLayoutRequestイベントを処理する
-        # 次のイベントループの巡目まで遅延する)。そのためここで同期的に問い合わせ
-        # ても古い値のままになる。QTimer.singleShot(0, ...)でイベントループが
-        # 一巡した直後まで遅延させ、その時点の正しい値で最小幅を追従させる。
+        if not visible_cids:
+            return
+
+        grid_hint = self._routes_grid.sizeHint()
+        natural_height = max(grid_hint.height(), 1)
+        row_count = len(visible_cids)
+        per_row_height = max(natural_height / row_count, 1)
+        max_height = natural_height
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            available = (screen.availableGeometry().height() - _SCREEN_MARGIN
+                         - _ROUTES_OTHER_CONTENT_RESERVE)
+            # 狭い画面でも最低4行は見えるようにする。
+            max_height = max(available, int(per_row_height * 4) + 8)
+        capped_height = min(natural_height, max_height)
+        needs_scroll = natural_height > capped_height
+        self._routes_scroll.setFixedHeight(max(capped_height, 1))
+        self._routes_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOn if needs_scroll
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        natural_width = max(grid_hint.width(), 1)
+        if needs_scroll:
+            # 縦スクロールバーを常時表示にした分だけビューポートが狭くなる。
+            natural_width += self._routes_scroll.verticalScrollBar().sizeHint().width()
+        cap = self._width_cap()
+        if cap is not None:
+            cap = max(cap - self._routes_horizontal_inset(),
+                      _DIALOG_MIN_WIDTH // 2)
+        capped_width = natural_width if cap is None else min(natural_width, cap)
+        self._routes_scroll.setMinimumWidth(capped_width)
+        self._routes_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOn if capped_width < natural_width
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if capped_width < natural_width:
+            # The horizontal bar consumes viewport height; reserve its height so
+            # the last row remains reachable on short screens.
+            extra = self._routes_scroll.horizontalScrollBar().sizeHint().height()
+            self._routes_scroll.setFixedHeight(max(capped_height, 1) + extra)
         QTimer.singleShot(0, self._sync_min_width_to_content)
 
     def _routes_horizontal_inset(self) -> int:
@@ -939,12 +801,17 @@ class VlmSettingsDialog(QDialog):
 
     # --- load / save ---
     def _load(self) -> None:
-        idx = self.profile_combo.findData(self._vlm.model_profile_id)
-        self.profile_combo.blockSignals(True)
-        self.profile_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self.profile_combo.blockSignals(False)
-        if idx < 0 and self.profile_combo.count():
-            self._vlm.model_profile_id = self.profile_combo.currentData()
+        old_profile = str(getattr(self._vlm, "model_profile_id", "") or "").strip()
+        self._legacy_profile_id = old_profile
+        if old_profile:
+            legacy = vlm_config._legacy_selection(self._vlm)
+            self._legacy_selection = legacy
+            if legacy is not None and not self._draft_primary_cid:
+                cid, model_id = legacy
+                self._draft_primary_cid = cid
+                self._draft_primary_model = model_id
+                self._draft_primary_provider = vlm_config._builtin_connection_provider(cid)
+                self._draft_models.setdefault(cid, model_id)
         self._rebuild_routes()
 
         self.mode_builtin.setChecked(self._vlm.execution_mode != "custom_single")
@@ -952,9 +819,9 @@ class VlmSettingsDialog(QDialog):
         self._refresh_custom_list()
         self.custom_select.setEnabled(self.mode_custom.isChecked())
 
-        self.strict_check.setChecked(bool(getattr(self._vlm, "strict_identity", False)))
-
-        _select(self.prompt_mode_combo, getattr(self._vlm, "prompt_mode", "standard"))
+        self.fallback_check.setChecked(bool(getattr(self._vlm, "provider_fallback", False)))
+        self._migrate_legacy_custom_prompt()
+        self._reload_prompt_modes()
         _select(self.detail_combo, self._vlm.detail_level)
         _select(self.sentence_combo, self._vlm.sentence_mode)
         _select(self.charname_combo, self._vlm.character_name_mode)
@@ -969,8 +836,205 @@ class VlmSettingsDialog(QDialog):
         self._on_prompt_mode_changed()
         # 経路行の有効状態は _rebuild_routes -> _apply_route_states で反映済み。
 
+    def _custom_prompt_list(self) -> list[dict]:
+        return vlm_profiles.parse_custom_prompts(
+            getattr(self._vlm, "custom_prompts", ""))
+
+    def _selected_custom_prompt(self) -> dict | None:
+        value = self.prompt_mode_combo.currentData()
+        if not isinstance(value, str) or not value.startswith("custom:"):
+            return None
+        preset_id = value.split(":", 1)[1]
+        return next((p for p in self._custom_prompt_list()
+                     if p["id"] == preset_id), None)
+
+    def _default_prompt_name(self, prompts: list[dict]) -> str:
+        base = self._t("Vlm", "CustomPrompt_DefaultName")
+        names = {str(p.get("name", "")) for p in prompts}
+        index = 1
+        while f"{base} {index}" in names:
+            index += 1
+        return f"{base} {index}"
+
+    @staticmethod
+    def _unique_prompt_name(prompts: list[dict], name: str,
+                            exclude_id: str = "") -> str:
+        names = {str(p.get("name", "")) for p in prompts if p["id"] != exclude_id}
+        if name not in names:
+            return name
+        index = 2
+        while f"{name} ({index})" in names:
+            index += 1
+        return f"{name} ({index})"
+
+    def _migrate_legacy_custom_prompt(self) -> None:
+        """Turn a legacy single custom prompt into a named preset (in memory)."""
+        if getattr(self._vlm, "prompt_mode", "standard") != "custom":
+            return
+        prompts = self._custom_prompt_list()
+        current_id = str(getattr(self._vlm, "custom_prompt_id", "") or "").strip()
+        current = next((p for p in prompts if p["id"] == current_id), None)
+        system_prompt = str(getattr(self._vlm, "custom_system_prompt", "") or "")
+        user_prompt = str(getattr(self._vlm, "custom_user_prompt", "") or "")
+        if current is not None:
+            # Keep the raw generation fields in sync with the selected preset, even
+            # when a hand-edited config left them stale.
+            self._vlm.custom_system_prompt = current["system_prompt"]
+            self._vlm.custom_user_prompt = current["user_prompt"]
+            return
+        if not system_prompt.strip() and not user_prompt.strip():
+            # A missing/stale id with no legacy text cannot select a preset; avoid
+            # showing a preset while generation still uses custom mode.
+            self._vlm.custom_prompt_id = ""
+            self._vlm.prompt_mode = "standard"
+            return
+        existing = next(
+            (p for p in prompts
+             if p["system_prompt"] == system_prompt
+             and p["user_prompt"] == user_prompt), None)
+        if existing is None:
+            existing = {
+                "id": vlm_profiles.new_custom_prompt_id(),
+                "name": self._default_prompt_name(prompts),
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+            }
+            prompts.append(existing)
+            self._vlm.custom_prompts = vlm_profiles.custom_prompts_to_json(prompts)
+        self._vlm.custom_prompt_id = existing["id"]
+        self._vlm.custom_system_prompt = existing["system_prompt"]
+        self._vlm.custom_user_prompt = existing["user_prompt"]
+
+    def _reload_prompt_modes(self, select_value: str | None = None) -> None:
+        """Rebuild the mode combo: built-ins followed by named custom presets."""
+        current = (select_value if select_value is not None
+                   else self.prompt_mode_combo.currentData())
+        self.prompt_mode_combo.blockSignals(True)
+        self.prompt_mode_combo.clear()
+        for value, label in self._opts("Opt_PromptMode", _PROMPT_MODE_KEYS):
+            self.prompt_mode_combo.addItem(label, value)
+        presets = self._custom_prompt_list()
+        for preset in presets:
+            self.prompt_mode_combo.addItem(preset["name"], f"custom:{preset['id']}")
+        wanted = current or ""
+        saved_mode = str(getattr(self._vlm, "prompt_mode", "standard") or "standard")
+        if not wanted and saved_mode in _PROMPT_MODE_KEYS:
+            wanted = saved_mode
+        if not wanted and saved_mode == "custom":
+            selected_id = str(getattr(self._vlm, "custom_prompt_id", "") or "")
+            wanted = f"custom:{selected_id}" if selected_id else ""
+        if wanted.startswith("custom:"):
+            index = self.prompt_mode_combo.findData(wanted)
+            if index < 0:
+                # Never silently select a different preset for a stale id.
+                wanted = "standard"
+                index = self.prompt_mode_combo.findData(wanted)
+        else:
+            index = self.prompt_mode_combo.findData(wanted or "standard")
+        self.prompt_mode_combo.setCurrentIndex(max(index, 0))
+        self.prompt_mode_combo.blockSignals(False)
+
+    def _save_custom_prompt_preset(self, preset_id: str | None, name: str,
+                                   system_prompt: str, user_prompt: str
+                                   ) -> str | None:
+        """Create or update a named custom prompt and persist it immediately."""
+        prompts = self._custom_prompt_list()
+        name = name.strip() or self._default_prompt_name(prompts)
+        pid = (preset_id or "").strip()
+        entry = next((p for p in prompts if p["id"] == pid), None)
+        if entry is None:
+            pid = vlm_profiles.new_custom_prompt_id()
+            entry = {"id": pid, "name": name}
+            prompts.append(entry)
+        name = self._unique_prompt_name(prompts, name, exclude_id=pid)
+        entry.update({"name": name, "system_prompt": system_prompt,
+                      "user_prompt": user_prompt})
+        previous = (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
+                    self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+                    self._vlm.custom_user_prompt)
+        self._vlm.custom_prompts = vlm_profiles.custom_prompts_to_json(prompts)
+        self._vlm.custom_prompt_id = pid
+        self._vlm.prompt_mode = "custom"
+        self._vlm.custom_system_prompt = system_prompt
+        self._vlm.custom_user_prompt = user_prompt
+        if not self._persist_prompt_settings():
+            (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
+             self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+             self._vlm.custom_user_prompt) = previous
+            QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
+                                 self._t("Vlm", "Settings_Save_Failed"))
+            return None
+        self._vlm_before_dialog.custom_prompts = self._vlm.custom_prompts
+        self._vlm_before_dialog.custom_prompt_id = pid
+        self._vlm_before_dialog.prompt_mode = "custom"
+        self._vlm_before_dialog.custom_system_prompt = system_prompt
+        self._vlm_before_dialog.custom_user_prompt = user_prompt
+        self._reload_prompt_modes(f"custom:{pid}")
+        self._on_prompt_mode_changed()
+        return pid
+
+    def _delete_custom_prompt(self, preset_id: str) -> bool:
+        """Delete a named custom prompt and persist immediately."""
+        prompts = [p for p in self._custom_prompt_list() if p["id"] != preset_id]
+        was_selected = self._vlm.custom_prompt_id == preset_id
+        previous = (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
+                    self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+                    self._vlm.custom_user_prompt)
+        self._vlm.custom_prompts = vlm_profiles.custom_prompts_to_json(prompts)
+        selected = ""
+        if prompts:
+            if was_selected:
+                entry = prompts[0]
+                selected = entry["id"]
+                self._vlm.custom_prompt_id = entry["id"]
+                self._vlm.custom_system_prompt = entry["system_prompt"]
+                self._vlm.custom_user_prompt = entry["user_prompt"]
+            else:
+                # Deleting a non-selected preset must not rewrite the selected
+                # preset or the prompt mode.
+                selected = self._vlm.custom_prompt_id
+        elif was_selected:
+            self._vlm.custom_prompt_id = ""
+            self._vlm.custom_system_prompt = ""
+            self._vlm.custom_user_prompt = ""
+            if self._vlm.prompt_mode == "custom":
+                self._vlm.prompt_mode = "standard"
+        if not self._persist_prompt_settings():
+            (self._vlm.custom_prompts, self._vlm.custom_prompt_id,
+             self._vlm.prompt_mode, self._vlm.custom_system_prompt,
+             self._vlm.custom_user_prompt) = previous
+            QMessageBox.critical(self, self._t("Vlm", "Settings_Title"),
+                                 self._t("Vlm", "Settings_Save_Failed"))
+            return False
+        self._vlm_before_dialog.custom_prompts = self._vlm.custom_prompts
+        self._vlm_before_dialog.custom_prompt_id = self._vlm.custom_prompt_id
+        self._vlm_before_dialog.prompt_mode = self._vlm.prompt_mode
+        self._vlm_before_dialog.custom_system_prompt = self._vlm.custom_system_prompt
+        self._vlm_before_dialog.custom_user_prompt = self._vlm.custom_user_prompt
+        if was_selected and selected:
+            self._reload_prompt_modes(f"custom:{selected}")
+        else:
+            self._reload_prompt_modes()
+        self._on_prompt_mode_changed()
+        return True
+
     def _current_generation_profile(self) -> vlm_profiles.GenerationProfile:
         """Build a preview profile from current widgets, including unsaved values."""
+        value = self.prompt_mode_combo.currentData() or "standard"
+        preset = self._selected_custom_prompt()
+        if preset is not None:
+            prompt_mode = "custom"
+            custom_system = preset["system_prompt"]
+            custom_user = preset["user_prompt"]
+        else:
+            prompt_mode = "custom" if value == "custom" else value
+            # A named preset's mirrored text must not override built-in modes.
+            if getattr(self._vlm, "custom_prompt_id", ""):
+                custom_system = ""
+                custom_user = ""
+            else:
+                custom_system = getattr(self._vlm, "custom_system_prompt", "")
+                custom_user = getattr(self._vlm, "custom_user_prompt", "")
         return vlm_profiles.GenerationProfile.from_mapping({
             "profile_id": self._vlm.generation_profile_id,
             "language": self.language_combo.currentData() or "en",
@@ -978,9 +1042,10 @@ class VlmSettingsDialog(QDialog):
             "sentence_mode": self.sentence_combo.currentData(),
             "character_name_mode": self.charname_combo.currentData(),
             "markdown": self.markdown_combo.currentData(),
-            "prompt_mode": self.prompt_mode_combo.currentData(),
+            "prompt_mode": prompt_mode,
             "max_output_tokens": self.max_tokens.value(),
-            "custom_system_prompt": getattr(self._vlm, "custom_system_prompt", ""),
+            "custom_system_prompt": custom_system,
+            "custom_user_prompt": custom_user,
             "temperature": getattr(self._vlm, "temperature", None),
             "top_p": getattr(self._vlm, "top_p", None),
             "image_max_long_edge": getattr(self._vlm, "image_max_long_edge", 1536),
@@ -1018,27 +1083,35 @@ class VlmSettingsDialog(QDialog):
     def _open_prompt_preview(self) -> None:
         preview = build_prompt_preview(
             self._current_generation_profile(), routes=self._prompt_preview_routes())
-        VlmPromptPreviewDialog(preview, self._t, self).exec()
+        value = self.prompt_mode_combo.currentData()
+        selected_id = ""
+        if isinstance(value, str) and value.startswith("custom:"):
+            selected_id = value.split(":", 1)[1]
+        VlmPromptPreviewDialog(
+            preview, self._t, self,
+            on_save=self._save_custom_prompt_preset,
+            on_delete=self._delete_custom_prompt,
+            custom_prompts=self._custom_prompt_list(),
+            selected_prompt_id=selected_id).exec()
 
     def _on_prompt_mode_changed(self) -> None:
         """Only standard mode consumes the fine-grained prompt clauses."""
-        standard = self.prompt_mode_combo.currentData() == "standard"
+        value = self.prompt_mode_combo.currentData()
+        standard = value == "standard"
         for widget in (self.detail_combo, self.sentence_combo,
                        self.charname_combo, self.markdown_combo):
             widget.setEnabled(standard)
+        if hasattr(self, "detail_mode_hint"):
+            self.detail_mode_hint.setVisible(not standard)
 
     def _refresh_route_status(self, cid: str) -> None:
         r = self._route_rows[cid]
         st = vlm_secrets.secret_status(r["secret_ref"]) if r["secret_ref"] else "missing"
         text = self._t("Vlm", f"Settings_Key_Status_{st}")
-        token = f"{self._vlm.model_profile_id}:{r['conn'].provider_id}"
-        if token in self._vlm.verified_set():
-            text += "  " + self._t("Vlm", "Settings_Route_Verified")
-        profile = vlm_config.resolve_model_profile(self._vlm)
-        override = self._vlm.model_id_override_map().get(token)
-        if override and not vlm_models.is_vlm_model_id(profile, r["conn"].provider_id, override):
-            text += "  " + self._t("Vlm", "Settings_Route_ModelId_NotVlm",
-                                     profile=(profile.display_name if profile else self._vlm.model_profile_id))
+        model_id = self._route_model(cid)
+        if model_id and not vlm_models.is_vlm_model_id(
+                None, r["conn"].provider_id, model_id):
+            text += "  " + self._t("Vlm", "Settings_Route_ModelId_NotVlm")
         self._set_route_status(r, text)
 
     @staticmethod
@@ -1187,9 +1260,7 @@ class VlmSettingsDialog(QDialog):
         # 通信は UI スレッドで行わない（NFR-002）。ボタンを無効化してワーカーへ。
         if getattr(self, "_diag_thread", None) is not None:
             return
-        conn_map = vlm_config.build_connection_map(
-            self._vlm, vlm_config.resolve_model_profile(self._vlm))
-        conn = conn_map.get(cid)
+        conn = self._connection_for(cid)
         if conn is None:
             return
         api_key = vlm_secrets.get_secret(conn.auth.secret_ref) if conn.auth.type != "none" else None
@@ -1215,25 +1286,13 @@ class VlmSettingsDialog(QDialog):
         conn = getattr(self, "_diag_pending_conn", None)
         if conn is None:
             return
-        # 通常は本文抽出まで通ったら VERIFIED。429 は認証済みで到達したことだけを
-        # 確認済みとして記録し、診断レポート自体は WARN のまま本文成功と区別する。
-        if (getattr(report, "can_mark_binding_verified", False)
-                and not getattr(conn, "is_custom", True)
-                and getattr(conn, "provider_id", "")):
-            if vlm_config.mark_binding_verified(
-                    self._vlm, conn.provider_id, profile_id=self._diag_pending_profile_id):
-                self._persist_immediate_settings()
-                cid = next((c for c, r in self._route_rows.items()
-                            if r["conn"].provider_id == conn.provider_id), None)
-                if cid:
-                    self._refresh_route_status(cid)
+        # REQ-24: 診断結果から「確認済み（VERIFIED）」を永続化する導線は撤去した。
+        # 診断は現状の疎通確認を表示するだけ（同一性の昇格は行わない）。
         self._show_diag_report(conn, report)
 
     def _open_api_key_dialog(self, cid: str) -> None:
         from api_key_dialog import ApiKeyDialog
-        conn_map = vlm_config.build_connection_map(
-            self._vlm, vlm_config.resolve_model_profile(self._vlm))
-        conn = conn_map.get(cid)
+        conn = self._connection_for(cid)
         r = self._route_rows.get(cid)
         if conn is None or r is None:
             return
@@ -1267,14 +1326,25 @@ class VlmSettingsDialog(QDialog):
         認証を通る）。そのためここでは binding の「検証済み」を立てない。検証済みへ
         昇格させるのは、実際にそのモデルへリクエストを送って確認する「接続診断」
         （フル診断、_on_diag_report）か、実際のキャプション生成成功
-        （main_window._on_vlm_binding_verified）のときだけにする。
+        （利用者の明示操作で保存したとき）だけにする。
         """
+        account_changed = str(getattr(self._vlm, "cloudflare_account_id", "") or "") != account_id
         self._vlm.cloudflare_account_id = account_id
+        self._vlm_before_dialog.cloudflare_account_id = account_id
+        if account_changed:
+            # The previous account's model list is not evidence for the new account.
+            vlm_models.clear_live_models("cloudflare")
+            vlm_models.remove_saved_live_models("cloudflare")
+            # Keep the user's in-progress route order/checks; only the Cloudflare
+            # status depends on the account change.
+            if "builtin-cloudflare" in self._route_rows:
+                self._refresh_route_status("builtin-cloudflare")
         self._persist_immediate_settings()
 
     def _on_anthropic_workspace_saved(self, workspace_id: str) -> None:
         """検証に使えた任意のWorkspace IDを保存する。空は単一Workspaceキーを表す。"""
         self._vlm.anthropic_workspace_id = workspace_id
+        self._vlm_before_dialog.anthropic_workspace_id = workspace_id
         self._persist_immediate_settings()
 
     def _set_diag_buttons_enabled(self, enabled: bool) -> None:
@@ -1366,15 +1436,37 @@ class VlmSettingsDialog(QDialog):
                            else "Settings_Diagnose_Reachability_Verified")
             lines.append(f"[{status_label(DiagStatus.PASS, self._t)}] "
                          + self._t("Vlm", summary_key))
-        icon = {DiagStatus.PASS: QMessageBox.Icon.Information,
-                DiagStatus.WARN: QMessageBox.Icon.Warning,
-                DiagStatus.FAIL: QMessageBox.Icon.Critical}.get(report.overall, QMessageBox.Icon.Information)
-        box = QMessageBox(self)
-        box.setIcon(icon)
-        box.setWindowTitle(self._t("Vlm", "Settings_Diagnose"))
-        box.setText(f"{conn.display_name}: {status_label(report.overall, self._t)}")
-        box.setDetailedText("\n".join(lines))
-        box.exec()
+        from vlm_diagnostics_dialog import VlmDiagnosticsReportDialog
+        dlg = VlmDiagnosticsReportDialog(
+            self._t("Vlm", "Settings_Diagnose"),
+            f"{conn.display_name}: {status_label(report.overall, self._t)}",
+            "\n".join(lines), self._t, self)
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _prompt_mode_for_save(self) -> str:
+        value = self.prompt_mode_combo.currentData() or "standard"
+        return "custom" if value == "custom" or value.startswith("custom:") else value
+
+    def _custom_prompt_id_for_save(self) -> str:
+        preset = self._selected_custom_prompt()
+        return preset["id"] if preset is not None else ""
+
+    def _custom_system_for_save(self) -> str:
+        preset = self._selected_custom_prompt()
+        if preset is not None:
+            return preset["system_prompt"]
+        if getattr(self._vlm, "custom_prompt_id", ""):
+            return ""
+        return getattr(self._vlm, "custom_system_prompt", "")
+
+    def _custom_user_for_save(self) -> str:
+        preset = self._selected_custom_prompt()
+        if preset is not None:
+            return preset["user_prompt"]
+        if getattr(self._vlm, "custom_prompt_id", ""):
+            return ""
+        return getattr(self._vlm, "custom_user_prompt", "")
 
     def _on_save(self) -> None:
         v = self._vlm
@@ -1390,20 +1482,39 @@ class VlmSettingsDialog(QDialog):
         enabled_providers = [self._route_rows[cid]["conn"].provider_id
                              for cid in self._route_order
                              if self._route_rows[cid]["enabled"].isChecked()]
-        if not custom_mode and not enabled_providers:
-            QMessageBox.warning(self, self._t("Vlm", "Settings_Routes"),
-                                self._t("Vlm", "Settings_Route_Select_Required"))
-            return
+        # An empty enabled set is a valid saved state: the dialog shows the
+        # recommended-tab empty message, and no route may remain primary.
 
         # REQ-5.3 / R7-10・R11-9: 検証が全て通るまで共有オブジェクトを変更しない。
         # 変更はすべてローカルの pending に溜め、保存成功時にだけ適用する。
+        row_models = {
+            cid: self._route_rows[cid]["model_edit"].currentText().strip()
+            for cid in self._route_order
+            if self._route_rows[cid]["model_edit"].currentText().strip()
+        }
+        enabled_cids = [
+            cid for cid in self._route_order
+            if self._route_rows[cid]["enabled"].isChecked()]
+        primary_cid = self._effective_primary_cid()
+        primary_model = row_models.get(primary_cid, "")
+        keep_legacy = not primary_cid and bool(self._legacy_profile_id)
         pending = {
-            "model_profile_id": self.profile_combo.currentData() or v.model_profile_id,
+            # Preserve the old profile id until a new primary is actually saved.
+            "model_profile_id": (self._legacy_profile_id if keep_legacy else ""),
+            "selected_provider_id": (
+                self._route_rows[primary_cid]["conn"].provider_id if primary_cid else ""),
+            "selected_model_id": primary_model,
+            "model_connection_id": primary_cid,
+            "route_models": json.dumps(row_models, ensure_ascii=False, sort_keys=True),
             "execution_mode": "custom_single" if custom_mode else "builtin_fallback",
             "selected_connection_id": (
                 (selected_custom_id or "") if custom_mode else v.selected_connection_id),
-            "strict_identity": self.strict_check.isChecked(),
-            "prompt_mode": self.prompt_mode_combo.currentData() or "standard",
+            "provider_fallback": self.fallback_check.isChecked(),
+            "prompt_mode": self._prompt_mode_for_save(),
+            "custom_prompt_id": self._custom_prompt_id_for_save(),
+            "custom_prompts": v.custom_prompts,
+            "custom_system_prompt": self._custom_system_for_save(),
+            "custom_user_prompt": self._custom_user_for_save(),
             "detail_level": self.detail_combo.currentData(),
             "sentence_mode": self.sentence_combo.currentData(),
             "character_name_mode": self.charname_combo.currentData(),
@@ -1411,8 +1522,20 @@ class VlmSettingsDialog(QDialog):
             "language": self.language_combo.currentData() or "en",
             "max_output_tokens": int(self.max_tokens.value()),
         }
-        if enabled_providers:
-            pending["connection_order"] = ",".join(enabled_providers)
+        if (keep_legacy and self._legacy_selection is not None):
+            legacy_cid, legacy_model = self._legacy_selection
+            # Restore the legacy route only if it is still enabled and still has
+            # a model in this dialog. Otherwise keep only the old profile id so a
+            # route the user just disabled/cleared cannot become primary again.
+            if legacy_cid in enabled_cids and legacy_cid in row_models:
+                pending["model_connection_id"] = legacy_cid
+                pending["selected_provider_id"] = (
+                    vlm_config._builtin_connection_provider(legacy_cid))
+                pending["selected_model_id"] = legacy_model
+        pending["connection_order"] = ",".join(enabled_providers)
+        # ▲▼ の並びは無効行も含めて保存する（connection_order は有効集合専用）。
+        pending["route_display_order"] = ",".join(
+            self._route_rows[cid]["conn"].provider_id for cid in self._route_order)
         # API キーは「APIキー登録」ボタン経由で即時保存されるので、ここでは扱わない。
 
         before = {name: getattr(v, name) for name in pending}
@@ -1421,7 +1544,8 @@ class VlmSettingsDialog(QDialog):
         saved = vlm_config.save_settings_transaction(
             self._custom_connections,
             config_path=app_settings.CONFIG_PATH,
-            save_config_callback=lambda: app_settings.save_config(self._settings),
+            save_config_callback=lambda: app_settings.save_config(
+                self._settings, allow_broken=True),
         )
         if not saved:
             # ファイル側はトランザクションが巻き戻す。メモリ側も同じ状態へ戻す。
@@ -1431,6 +1555,12 @@ class VlmSettingsDialog(QDialog):
                                  self._t("Vlm", "Settings_Save_Failed"))
             return
         self._dialog_saved = True
+        # The explicit save repaired the file; resume normal automatic saves.
+        app_settings._CONFIG_LOAD_BROKEN = False
+        self._config_load_broken = False
+        parent = self.parentWidget()
+        if parent is not None and hasattr(parent, "_config_load_broken"):
+            parent._config_load_broken = False
         self.accept()
 
     def _restore_unsaved_vlm(self) -> None:
@@ -1440,24 +1570,36 @@ class VlmSettingsDialog(QDialog):
         REQ-5.3 / R4-3: 子ダイアログが keyring へ書いた分は、ここで元へ戻す。
         """
         self._restore_touched_secrets()
-        immediate = {"verified_bindings", "cloudflare_account_id", "anthropic_workspace_id"}
-        ordered_profiles = vlm_config.all_profiles()
-        valid_profile_ids = {p.profile_id for p in ordered_profiles}
-        fallback_profile_id = self._vlm_before_dialog.model_profile_id
-        if fallback_profile_id not in valid_profile_ids:
-            fallback_profile_id = next(
-                (p.profile_id for p in ordered_profiles), self._vlm.model_profile_id)
+        immediate = {"cloudflare_account_id", "anthropic_workspace_id"}
         for field in dataclasses.fields(self._vlm):
             if field.name not in immediate:
-                value = getattr(self._vlm_before_dialog, field.name)
-                if field.name == "model_profile_id":
-                    value = fallback_profile_id
-                setattr(self._vlm, field.name, value)
-        # A diagnostic/API-key callback may have saved the whole in-memory
-        # dataclass while regular dialog edits were still pending. Re-save the
-        # restored snapshot plus the intentionally retained immediate fields.
-        if self._immediate_settings_saved and app_settings.save_config(self._settings):
+                # Restore the exact pre-dialog snapshot, including a legacy
+                # model_profile_id. Migration happens on resolve/save, not here.
+                setattr(self._vlm, field.name,
+                        getattr(self._vlm_before_dialog, field.name))
+        # A diagnostic/API-key callback or the main window's autosave may have
+        # written the in-memory dataclass while this modal dialog was open. Put the
+        # restored snapshot back on disk, unless config.ini itself was unreadable:
+        # in that case keep the broken file (and its backup) untouched.
+        if (not self._config_load_broken
+                and app_settings.save_config(self._settings)):
             self._immediate_settings_saved = False
+
+    def _persist_prompt_settings(self) -> bool:
+        """Persist prompt edits without flushing unsaved model/route drafts."""
+        prompt_vlm = dataclasses.replace(
+            self._vlm_before_dialog,
+            custom_prompts=self._vlm.custom_prompts,
+            custom_prompt_id=self._vlm.custom_prompt_id,
+            prompt_mode=self._vlm.prompt_mode,
+            custom_system_prompt=self._vlm.custom_system_prompt,
+            custom_user_prompt=self._vlm.custom_user_prompt,
+        )
+        prompt_settings = dataclasses.replace(self._settings, vlm=prompt_vlm)
+        saved = app_settings.save_config(prompt_settings)
+        if saved:
+            self._immediate_settings_saved = True
+        return saved
 
     def _persist_immediate_settings(self) -> bool:
         saved = app_settings.save_config(self._settings)
@@ -1475,4 +1617,4 @@ def _combo(pairs) -> QComboBox:
 
 def _select(combo: QComboBox, value) -> None:
     idx = combo.findData(str(value))
-    combo.setCurrentIndex(idx if idx >= 0 else 0)
+    combo.setCurrentIndex(max(idx, 0))

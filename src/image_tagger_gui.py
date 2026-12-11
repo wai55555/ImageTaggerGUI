@@ -132,7 +132,31 @@ def main():
     if os_prefers_dark(app, platform_palette):
         apply_dark_palette(app)
 
-    window = MainWindow()
+    # Restore the last successfully fetched provider lists before constructing the
+    # window, so the model picker starts from the previous lists (REQ-S2).
+    try:
+        import vlm_models
+        vlm_models.load_saved_live_models()
+    except Exception:
+        pass
+
+    # Add the example custom connection once. The marker is saved so deleting it
+    # later does not recreate it (REQ-C1/C2).
+    startup_settings = None
+    try:
+        import app_settings
+        import vlm_config
+        startup_settings = app_settings.load_settings(app_settings.load_config())
+        config_was_broken = app_settings.config_load_was_broken()
+        if vlm_config.ensure_seed_custom_connection(startup_settings.vlm):
+            # If config.ini was unreadable, keep the seed marker in memory only;
+            # do not overwrite the saved backup/defaults with a startup save.
+            if not config_was_broken:
+                app_settings.save_config(startup_settings)
+    except Exception:
+        pass
+
+    window = MainWindow(startup_settings=startup_settings)
     window.show()
 
     sys.exit(app.exec())

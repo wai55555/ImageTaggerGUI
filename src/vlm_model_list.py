@@ -62,6 +62,7 @@ class ModelCatalogEntry:
     """モデル一覧の1行と、キャプション用途に必要な能力判定。"""
 
     model_id: str
+    display_name: str = ""
     supports_image_input: bool | None = None
     supports_text_output: bool | None = None
     capability_source: str = ""
@@ -82,9 +83,14 @@ def fetch_model_catalog(conn: VlmConnection, api_key: str | None,
         return raw
     entries = _extract_catalog(raw, conn.provider_id)
     if not entries:
-        return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
-                               "no model ids in response",
-                               message_key="ModelList_No_Model_Ids")
+        if _has_catalog_rows(raw) and not _has_any_model_ids(raw):
+            return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
+                                   "model rows contained no model ids",
+                                   message_key="ModelList_No_Model_Ids")
+        if not _has_known_catalog_envelope(raw):
+            return VlmAttemptError(VlmErrorReason.BAD_RESPONSE, 200,
+                                   "no model ids in response",
+                                   message_key="ModelList_No_Model_Ids")
     seen: set[str] = set()
     out: list[ModelCatalogEntry] = []
     for entry in entries:
@@ -139,15 +145,95 @@ def _entry_from_row(provider_id: str, model_id: str, row: dict) -> ModelCatalogE
     # metadata に画像入力があっても、description/task が画像生成・安全性モデルと
     # 明示する場合は caption VLM として扱わない（is_vlm=False を優先）。
     image_input = (("image" in inputs) and is_vlm is not False) if inputs is not None else is_vlm
-    return ModelCatalogEntry(model_id=model_id, supports_image_input=image_input,
+    display = ""
+    for key in ("display_name", "displayName", "name"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            display = value.strip()
+            break
+    if display.startswith("models/"):
+        display = display[len("models/"):]
+    if display == model_id:
+        display = ""
+    return ModelCatalogEntry(model_id=model_id, display_name=display,
+                             supports_image_input=image_input,
                              supports_text_output=text_output,
                              capability_source=source)
+
+
+def _first_nonempty_string(row: dict, *keys: str) -> str:
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _catalog_row_lists(body):
+    if isinstance(body, list):
+        return [body]
+    if not isinstance(body, dict):
+        return []
+    return [rows for rows in (body.get("data"), body.get("models"), body.get("result"))
+            if isinstance(rows, list)]
+
+
+def _has_catalog_rows(body) -> bool:
+    """True when a response envelope contains at least one row (dict or not)."""
+    return any(rows for rows in _catalog_row_lists(body))
+
+
+def _has_any_model_ids(body) -> bool:
+    """Match the id sources that _extract_catalog() actually consumes."""
+    if isinstance(body, list):
+        return any(isinstance(row, dict)
+                   and isinstance(row.get("id"), str) and row["id"].strip()
+                   for row in body)
+    if not isinstance(body, dict):
+        return False
+    data = body.get("data")
+    if isinstance(data, list) and any(
+            isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row["id"].strip() for row in data):
+        return True
+    models = body.get("models")
+    if isinstance(models, list) and any(
+            isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row["id"].strip() for row in models):
+        return True
+    # Extraction stops at result (Cloudflare) before Gemini models[].name.
+    result = body.get("result")
+    if isinstance(result, list):
+        return any(isinstance(row, dict)
+                   and isinstance(row.get("name"), str) and row["name"].strip()
+                   for row in result)
+    def _gemini_name(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        name = value.strip()
+        return name[len("models/"):] if name.startswith("models/") else name
+
+    return bool(isinstance(models, list) and any(
+        isinstance(row, dict) and _gemini_name(row.get("name")).strip()
+        for row in models))
+
+
+def _has_known_catalog_envelope(body) -> bool:
+    """Distinguish a valid empty list from an unrecognised response shape."""
+    if isinstance(body, list):
+        return True
+    if not isinstance(body, dict):
+        return False
+    return any(isinstance(body.get(key), list)
+               for key in ("data", "models", "result"))
 
 
 def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
     """プロバイダー別レスポンスを能力付きの共通行へ変換する。"""
     rows = body.get("data") if isinstance(body, dict) else body
-    if isinstance(rows, list) and any(isinstance(row, dict) and "id" in row for row in rows):
+    if isinstance(rows, list) and any(
+            isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row["id"].strip() for row in rows):
         # llama.cpp は OpenAI 形式の data[].id と、能力情報を含む互換形式の
         # models[].model/capabilities を併せて返す。IDをキーに能力情報を補う。
         extras = {}
@@ -156,14 +242,14 @@ def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
             for extra in model_rows:
                 if not isinstance(extra, dict):
                     continue
-                extra_id = str(extra.get("id") or extra.get("model") or extra.get("name") or "").strip()
+                extra_id = _first_nonempty_string(extra, "id", "model", "name")
                 if extra_id:
                     extras[extra_id] = extra
         out = []
         for row in rows:
-            if not isinstance(row, dict) or not row.get("id"):
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
-            mid = str(row["id"]).strip()
+            mid = row["id"].strip()
             if mid:
                 metadata = dict(row)
                 for key, value in extras.get(mid, {}).items():
@@ -176,12 +262,13 @@ def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
     # （Gemini の models[].name とは別形式。id を持つ行だけをここで拾う。）
     id_rows = body.get("models") if isinstance(body, dict) else None
     if isinstance(id_rows, list) and any(
-            isinstance(row, dict) and str(row.get("id", "")).strip() for row in id_rows):
+            isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row["id"].strip() for row in id_rows):
         out = []
         for row in id_rows:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
-            mid = str(row.get("id", "")).strip()
+            mid = row["id"].strip()
             if mid:
                 out.append(_entry_from_row(provider_id, mid, row))
         return out
@@ -191,9 +278,9 @@ def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
     if isinstance(cf, list):
         out = []
         for row in cf:
-            if not isinstance(row, dict) or not row.get("name"):
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str):
                 continue
-            mid = str(row["name"]).strip()
+            mid = row["name"].strip()
             if mid:
                 out.append(_entry_from_row(provider_id, mid, row))
         return out
@@ -208,7 +295,9 @@ def _extract_catalog(body, provider_id: str) -> list[ModelCatalogEntry]:
             methods = row.get("supportedGenerationMethods") or row.get("supported_generation_methods") or []
             if methods and "generateContent" not in methods:
                 continue
-            name = str(row.get("name", "")).strip()
+            if not isinstance(row.get("name"), str):
+                continue
+            name = row["name"].strip()
             mid = name[len("models/"):] if name.startswith("models/") else name
             if mid:
                 out.append(_entry_from_row(provider_id, mid, row))

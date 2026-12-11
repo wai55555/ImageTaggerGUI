@@ -3,17 +3,16 @@
 Offline only. Run:  rtk pytest tests/test_vlm_phase2.py -q
 """
 import sys
-import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import vlm_transport as T
-from vlm_transport import RawHttpResponse, VlmExecutor
+from vlm_connections import AuthSpec, ConnectionKind, RetryPolicy, VlmConnection
 from vlm_errors import VlmAttemptError, VlmErrorReason
-from vlm_connections import VlmConnection, ConnectionKind, AuthSpec, RetryPolicy
 from vlm_image import PreparedImage
 from vlm_profiles import GenerationProfile
+from vlm_transport import RawHttpResponse, VlmExecutor
 
 
 def _conn(cid, protocol="openai_chat_completions"):
@@ -180,8 +179,6 @@ def test_429_failover():
 
 def test_timeout_retry_then_failover():
     conns = {"a": _conn("a"), "b": _conn("b")}
-    seq = {"a": [VlmAttemptError(VlmErrorReason.TIMEOUT, None, "t1"),
-                 VlmAttemptError(VlmErrorReason.TIMEOUT, None, "t2")]}
 
     def responder(req, *, connect_timeout, read_timeout, verify_tls=True, **_kwargs):
         # first two calls (connection a) time out, then b succeeds
@@ -522,6 +519,25 @@ def test_diagnostics_cloudflare_token_verify(monkeypatch):
     import vlm_diagnostics as D
     from vlm_transport import RawHttpResponse
 
+    class _Sock:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def settimeout(self, *args):
+            pass
+
+    class _Ctx:
+        check_hostname = True
+        verify_mode = None
+        def wrap_socket(self, sock, server_hostname=None):
+            return _Sock()
+
+    monkeypatch.setattr(D.socket, "getaddrinfo",
+                        lambda *a, **k: [(2, 1, 6, "", ("127.0.0.1", 443))])
+    monkeypatch.setattr(D.socket, "create_connection", lambda *a, **k: _Sock())
+    monkeypatch.setattr(D.ssl, "create_default_context", lambda: _Ctx())
+
     cf = VlmConnection("builtin-cloudflare", "Cloudflare", ConnectionKind.BUILTIN,
                        "openai_chat_completions",
                        "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
@@ -548,6 +564,21 @@ def test_diagnostics_cloudflare_token_verify(monkeypatch):
     assert n2["Auth"].status is D.DiagStatus.FAIL
     assert n2["HTTP response"].status is D.DiagStatus.FAIL
     assert rep2.http_status == 401
+
+    # 403 でも「プラン外モデル」は認証失敗ではない（Auth は通ったまま）。
+    # Account ID を埋めて、token/verify ではなく実際の生成リクエスト経路を通す。
+    cf.base_url = "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1"
+    plan_msg = ("AiError: Model @cf/thinkingmachines/inkling-2-small is not "
+                "available on the Workers Free plan. Upgrade to access this model")
+    monkeypatch.setattr(D, "execute_http", lambda *a, **k: RawHttpResponse(
+        403, {}, {"success": False, "errors": [{"code": 10000, "message": plan_msg}]}, ""))
+    rep_plan = D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+    n_plan = {i.name: i for i in rep_plan.items}
+    assert n_plan["Auth"].status is D.DiagStatus.PASS
+    assert n_plan["HTTP response"].status is D.DiagStatus.FAIL
+    assert "auth was accepted" in n_plan["HTTP response"].detail
+    assert "Workers Free plan" in n_plan["HTTP response"].detail
+    assert rep_plan.http_status == 403
 
     # Account ID が埋まっていれば token/verify で終わらず、実際の画像生成・抽出まで進む。
     cf.base_url = "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1"
@@ -758,7 +789,7 @@ def test_diagnostics_billing_block_is_not_auth_failure():
 
 def test_model_list_fetch():
     import vlm_model_list as ML
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec, RetryPolicy
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
     oai = VlmConnection("c", "c", ConnectionKind.BUILTIN, "openai_chat_completions",
                         "https://x/v1", "m", auth=AuthSpec(type="bearer", secret_ref="r"))
     gem = VlmConnection("g", "g", ConnectionKind.BUILTIN, "gemini_generate_content",
@@ -858,9 +889,9 @@ def test_model_list_fetch():
 def test_worker_batch_with_mock(tmp_path, monkeypatch):
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QCoreApplication
     from PIL import Image
-    app = QCoreApplication.instance() or QCoreApplication([])
+    from PySide6.QtCore import QCoreApplication
+    QCoreApplication.instance() or QCoreApplication([])
 
     d = tmp_path
     for i in range(3):
@@ -874,18 +905,24 @@ def test_worker_batch_with_mock(tmp_path, monkeypatch):
     s.behavior.existing_file_mode = "APPEND"
     s.caption.placement = "APPEND"
 
-    # make all three builtin bindings verified + provide fake auth + mock http.
-    # This test relies on gemini failing to parse the OpenAI-shaped mock body
-    # (gemini's real protocol expects a different JSON shape) and falling over to
-    # openrouter, which does parse it - so it needs multiple candidates regardless
-    # of the shipped DEFAULT_VLM_CONNECTION_ORDER (now just "gemini").
+    # provide fake auth + mock http. This test relies on gemini failing to parse
+    # the OpenAI-shaped mock body (gemini's real protocol expects a different JSON
+    # shape) and falling over to openrouter, which does parse it - so it needs
+    # multiple candidates and the cross-provider fallback enabled (default off).
     s.vlm.connection_order = "gemini,openrouter,cloudflare"
-    import vlm_models as M, dataclasses, vlm_secrets, vlm_config
-    verified = {pid: dataclasses.replace(b, identity_status=M.ModelIdentityStatus.VERIFIED, provider_constraint=None)
-               for pid, b in M.GEMMA_4_26B_A4B_IT.bindings.items()}
+    s.vlm.provider_fallback = True
+    import vlm_config
+    import vlm_models as M
+    import vlm_secrets
+    test_profile = M.VlmModelProfile(
+        "test-gemma", "Gemma test", "gemma-4-26b-a4b-it",
+        bindings={
+            "gemini": M.ModelBinding("gemini", "gemma-4-26b-a4b-it", True),
+            "openrouter": M.ModelBinding("openrouter", "google/gemma-4-26b-a4b-it:free", True),
+            "cloudflare": M.ModelBinding("cloudflare", "@cf/google/gemma-4-26b-a4b-it", True),
+        })
     monkeypatch.setattr(
-        vlm_config, "resolve_model_profile",
-        lambda v: dataclasses.replace(M.GEMMA_4_26B_A4B_IT, bindings=verified))
+        vlm_config, "selected_route_profile", lambda v: test_profile)
     monkeypatch.setattr(vlm_secrets, "get_secret", lambda ref: "FAKEKEY")
 
     http_calls = []
@@ -926,3 +963,410 @@ def test_worker_batch_with_mock(tmp_path, monkeypatch):
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_diagnostics_retries_truncated_reasoning_model_once(monkeypatch):
+    """128 で打ち切られた推論型モデルだけ、1024 でもう一度確認する。"""
+    import vlm_diagnostics as D
+    from vlm_transport import RawHttpResponse
+
+    cf = VlmConnection(
+        "builtin-cloudflare", "Cloudflare", ConnectionKind.BUILTIN,
+        "openai_chat_completions",
+        "http://127.0.0.1:9/v1",
+        "@cf/thinkingmachines/inkling-2-small",
+        auth=AuthSpec(type="bearer", secret_ref="x"),
+        provider_id="cloudflare")
+
+    truncated = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    answered = {"choices": [{"message": {"content": "a caption"}, "finish_reason": "stop"}]}
+    calls: list[int] = []
+
+    def _fake(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, truncated if len(calls) == 1 else answered, "")
+
+    monkeypatch.setattr(D, "execute_http", _fake)
+    rep = D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+    names = {i.name: i for i in rep.items}
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+    assert names["Caption extraction"].status is D.DiagStatus.PASS
+    assert rep.can_mark_binding_verified is True
+
+    # 再試行でも打ち切られた場合は、推論モデル向けの案内を出す。
+    calls.clear()
+
+    def _always_truncated(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, truncated, "")
+
+    monkeypatch.setattr(D, "execute_http", _always_truncated)
+    rep2 = D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+    item = {i.name: i for i in rep2.items}["Caption extraction"]
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+    assert item.status is D.DiagStatus.WARN
+    assert item.detail_key == "Diag_D_Extract_Truncated_Retry"
+    assert item.detail_args["limit"] == D._DIAG_RETRY_MAX_OUTPUT_TOKENS
+    assert rep2.can_mark_binding_verified is True
+
+    # 通常モデル（本文あり）は再試行しない。
+    calls.clear()
+
+    def _answered(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, answered, "")
+
+    monkeypatch.setattr(D, "execute_http", _answered)
+    D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS]
+
+
+def test_diagnostics_does_not_retry_an_exhausted_model_again(monkeypatch):
+    import vlm_diagnostics as D
+    from vlm_transport import RawHttpResponse
+
+    cf = VlmConnection(
+        "retry-exhausted-test", "Cloudflare", ConnectionKind.BUILTIN,
+        "openai_chat_completions", "http://127.0.0.1:9/v1",
+        "@cf/thinkingmachines/inkling-2-small",
+        auth=AuthSpec(type="bearer", secret_ref="x"),
+        provider_id="cloudflare")
+    truncated = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    calls: list[int] = []
+
+    def _always(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, truncated, "")
+
+    D._RETRY_EXHAUSTED.discard((cf.connection_id, cf.model_id))
+    monkeypatch.setattr(D, "execute_http", _always)
+    try:
+        D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+        assert calls == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+        calls.clear()
+        D.diagnose(cf, api_key="cfut_ok", do_live_request=True)
+        assert calls == [D._DIAG_MAX_OUTPUT_TOKENS]
+    finally:
+        D._RETRY_EXHAUSTED.discard((cf.connection_id, cf.model_id))
+
+
+def test_diagnostics_does_not_retry_non_200_or_extraction_failure(monkeypatch):
+    import vlm_diagnostics as D
+    from vlm_transport import RawHttpResponse
+
+    conn = VlmConnection(
+        "retry-no-test", "Test", ConnectionKind.BUILTIN,
+        "openai_chat_completions", "http://127.0.0.1:9/v1", "model",
+        auth=AuthSpec(type="bearer", secret_ref="x"), provider_id="openai")
+    calls: list[int] = []
+
+    def _500(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(500, {}, {"error": "server"}, "server")
+
+    monkeypatch.setattr(D, "execute_http", _500)
+    D.diagnose(conn, api_key="key", do_live_request=True)
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS]
+
+    calls.clear()
+    empty_stop = {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}
+
+    def _empty(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, empty_stop, "")
+
+    monkeypatch.setattr(D, "execute_http", _empty)
+    D.diagnose(conn, api_key="key", do_live_request=True)
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS]
+
+
+def test_diagnostics_retry_failure_keeps_the_first_result(monkeypatch):
+    import vlm_diagnostics as D
+    from vlm_transport import RawHttpResponse
+
+    conn = VlmConnection(
+        "retry-fail-test", "Test", ConnectionKind.BUILTIN,
+        "openai_chat_completions", "http://127.0.0.1:9/v1", "model",
+        auth=AuthSpec(type="bearer", secret_ref="x"), provider_id="openai")
+    truncated = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    calls: list[int] = []
+
+    def _fake(req, **kwargs):
+        calls.append(req.json_body.get("max_tokens"))
+        if len(calls) == 1:
+            return RawHttpResponse(200, {}, truncated, "")
+        raise RuntimeError("retry failed")
+
+    monkeypatch.setattr(D, "execute_http", _fake)
+    rep = D.diagnose(conn, api_key="key", do_live_request=True)
+    item = {i.name: i for i in rep.items}["Caption extraction"]
+    assert calls == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+    assert item.status is D.DiagStatus.WARN
+
+
+def test_model_list_invalid_rows_are_an_error_but_empty_list_is_valid(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {"models": [{}]})
+    result = L.fetch_model_catalog(conn, None)
+    assert isinstance(result, L.VlmAttemptError)
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {"models": []})
+    assert L.fetch_model_catalog(conn, None) == []
+
+
+def test_diagnostic_retry_keeps_1024_despite_connection_request_body(monkeypatch):
+    import vlm_diagnostics as D
+    from vlm_transport import RawHttpResponse
+
+    conn = VlmConnection(
+        "body-limit-test", "Test", ConnectionKind.BUILTIN,
+        "openai_chat_completions", "http://127.0.0.1:9/v1", "model",
+        auth=AuthSpec(type="bearer", secret_ref="x"), provider_id="openai",
+        request_body={"max_tokens": 128})
+    truncated = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    answered = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+    seen: list[int] = []
+
+    def _fake(req, **kwargs):
+        seen.append(req.json_body.get("max_tokens"))
+        return RawHttpResponse(200, {}, truncated if len(seen) == 1 else answered, "")
+
+    monkeypatch.setattr(D, "execute_http", _fake)
+    D.diagnose(conn, api_key="key", do_live_request=True)
+    assert seen == [D._DIAG_MAX_OUTPUT_TOKENS, D._DIAG_RETRY_MAX_OUTPUT_TOKENS]
+
+
+def test_invalid_model_rows_and_non_string_ids_fail_fetch(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+    for body in ({"data": ["model-a", None]}, {"data": [{"id": 123}]}):
+        monkeypatch.setattr(L, "_fetch_model_body",
+                            lambda *a, _body=body, **k: _body)
+        assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
+
+
+def test_all_filtered_rows_are_a_successful_empty_list(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+    body = {"models": [{"name": "models/text-only",
+                        "supportedGenerationMethods": ["countTokens"]}]}
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+    assert L.fetch_model_catalog(conn, None) == []
+
+
+def test_non_string_name_with_valid_id_does_not_fail_the_list(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+    body = {"data": [{"id": "model-a", "name": 123}]}
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+    assert L.fetch_model_catalog(conn, None)[0].model_id == "model-a"
+
+
+def test_mixed_non_string_model_names_are_dropped_per_row(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+
+    def code(provider):
+        return VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                             "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                             provider_id=provider, auth=AuthSpec(type="none"))
+
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "result": [{"name": 123}, {"name": "@cf/ok"}]})
+    assert [e.model_id for e in L.fetch_model_catalog(code("cloudflare"), None)] == ["@cf/ok"]
+
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "models": [{"name": 123},
+                   {"name": "models/gemma-4-31b-it",
+                    "supportedGenerationMethods": ["generateContent"]}]})
+    assert [e.model_id for e in L.fetch_model_catalog(code("gemini"), None)] == [
+        "gemma-4-31b-it"]
+
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"id": 123}, {"id": "ok-model"}]})
+    assert [e.model_id for e in L.fetch_model_catalog(code("openai"), None)] == [
+        "ok-model"]
+
+
+def test_unrelated_non_string_envelope_id_does_not_fail(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="openai", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"id": "ok-model"}], "meta": {"id": 123}})
+    assert [e.model_id for e in L.fetch_model_catalog(conn, None)] == ["ok-model"]
+
+
+def test_name_only_data_row_is_not_a_successful_empty_list(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="openai", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"name": "vision-x"}]})
+    assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
+
+
+def test_llama_cpp_extra_capability_falls_back_to_model_then_name(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="openai", auth=AuthSpec(type="none"))
+    body = {
+        "data": [{"id": "vision-x"}],
+        "models": [{"id": None, "model": "vision-x",
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"]}],
+    }
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+    entry = L.fetch_model_catalog(conn, None)[0]
+    assert entry.supports_image_input is True
+    assert entry.capability_source == "model list input/output modalities"
+
+    body["models"][0] = {"id": " ", "model": None, "name": "vision-x",
+                         "input_modalities": ["text", "image"],
+                         "output_modalities": ["text"]}
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: body)
+    entry = L.fetch_model_catalog(conn, None)[0]
+    assert entry.supports_image_input is True
+
+
+def test_non_string_display_name_is_not_stringified(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="openai", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"id": "model-a", "name": 123}]})
+    assert L.fetch_model_catalog(conn, None)[0].display_name == ""
+
+
+def test_unconsumed_envelope_non_string_id_is_ignored(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="openai", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"id": "model-a"}],
+        "models": [{"id": 123, "name": "unused"}],
+    })
+    assert [e.model_id for e in L.fetch_model_catalog(conn, None)] == ["model-a"]
+
+
+def test_all_non_string_names_are_errors_for_cloudflare_and_gemini(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+
+    def conn(provider):
+        return VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                             "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                             provider_id=provider, auth=AuthSpec(type="none"))
+
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "result": [{"name": 123}]})
+    assert isinstance(L.fetch_model_catalog(conn("cloudflare"), None), L.VlmAttemptError)
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "models": [{"name": 123,
+                    "supportedGenerationMethods": ["generateContent"]}]})
+    assert isinstance(L.fetch_model_catalog(conn("gemini"), None), L.VlmAttemptError)
+
+
+def test_model_list_judgement_matches_extraction_priority(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+
+    # data has only an empty id, so extraction falls through to Gemini name.
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "data": [{"id": ""}], "models": [{"name": "models/gem"}]})
+    assert [e.model_id for e in L.fetch_model_catalog(conn, None)] == ["gem"]
+
+    # result is the selected Cloudflare envelope and is empty; a stray Gemini
+    # models[].name must not make this look like a non-empty successful list.
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "result": [], "models": [{"name": "models/gem"}]})
+    assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
+
+
+def test_prefix_only_gemini_name_is_not_a_successful_empty_list(monkeypatch):
+    import vlm_model_list as L
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    conn = VlmConnection("x", "X", ConnectionKind.BUILTIN,
+                         "openai_chat_completions", "http://127.0.0.1/v1", "m",
+                         provider_id="gemini", auth=AuthSpec(type="none"))
+    monkeypatch.setattr(L, "_fetch_model_body", lambda *a, **k: {
+        "models": [{"name": "models/"}]})
+    assert isinstance(L.fetch_model_catalog(conn, None), L.VlmAttemptError)
+
+
+def test_diagnostics_report_dialog_has_a_readable_size(monkeypatch):
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QApplication
+
+    from vlm_diagnostics_dialog import VlmDiagnosticsReportDialog
+
+    class _Screen:
+        def availableGeometry(self):
+            return QRect(0, 0, 1920, 1080)
+
+    monkeypatch.setattr(QApplication, "primaryScreen", staticmethod(lambda: _Screen()))
+    app = QApplication.instance() or QApplication([])
+    dlg = VlmDiagnosticsReportDialog(
+        "Diagnose", "Gemini: PASS", "line 1\nline 2",
+        lambda *a, **k: "x")
+    try:
+        assert dlg.minimumWidth() >= 720
+        assert dlg.minimumHeight() >= 520
+        assert dlg.report_edit.toPlainText() == "line 1\nline 2"
+        assert dlg.report_edit.isReadOnly()
+        from PySide6.QtWidgets import QPlainTextEdit
+        assert (dlg.report_edit.lineWrapMode()
+                == QPlainTextEdit.LineWrapMode.WidgetWidth)
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
+def test_diagnostics_report_dialog_fits_a_small_screen(monkeypatch):
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QApplication
+
+    from vlm_diagnostics_dialog import VlmDiagnosticsReportDialog
+
+    app = QApplication.instance() or QApplication([])
+
+    class _Screen:
+        def availableGeometry(self):
+            return QRect(0, 0, 500, 400)
+
+    monkeypatch.setattr(QApplication, "primaryScreen", staticmethod(lambda: _Screen()))
+    dlg = VlmDiagnosticsReportDialog(
+        "Diagnose", "Gemini: PASS", "line", lambda *a, **k: "Close")
+    try:
+        assert dlg.width() <= 420
+        assert dlg.height() <= 320
+        assert dlg.minimumWidth() <= 420
+        assert dlg.minimumHeight() <= 320
+    finally:
+        dlg.close()
+        app.processEvents()

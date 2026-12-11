@@ -202,7 +202,6 @@ class WorkerHost:
                 snapshot, self.mw._make_decision_requester(), self.mw.locale_manager.get_string,
                 selected_file_path=selected_path, failed_paths=failed_paths)
             self.mw._tagger_worker.single_test_result.connect(self.mw._on_vlm_single_test_result)
-            self.mw._tagger_worker.binding_verified.connect(self.mw._on_vlm_binding_verified)
             self.mw._tagger_thread.started.connect(self.mw._tagger_worker.run_captioning)
         elif is_captioner:
             self.mw._tagger_worker = _ui("CaptionerThreadWorker")(snapshot, self.mw._make_decision_requester(), self.mw.locale_manager.get_string, selected_file_path=selected_path, failed_paths=failed_paths)

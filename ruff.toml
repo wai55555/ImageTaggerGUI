@@ -1,3 +1,5 @@
+target-version = "py310"
+
 # このプロジェクトのコメント・docstring は日本語で書かれており、全角の「（）」「、」等は
 # 正しい句読点。Ruff の ambiguous-unicode 系ルール（RUF001/RUF002/RUF003）はそれらを
 # ASCII に置き換えるよう促すが、日本語の文章に半角括弧を混ぜる方が不整合なので無効化する。

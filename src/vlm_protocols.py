@@ -8,6 +8,8 @@ OpenAI Responses API、Anthropic Messages API。
 """
 from __future__ import annotations
 
+from copy import deepcopy
+
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -100,7 +102,7 @@ def apply_request_body(req: "VlmHttpRequest", body: dict[str, Any] | None) -> No
     """接続固有のJSONオプションを適用する（値はプロトコルが生成した本文へ上書き）。"""
     for name, value in (body or {}).items():
         if name:
-            req.json_body[name] = value
+            req.json_body[name] = deepcopy(value)
 
 
 @dataclass(frozen=True)

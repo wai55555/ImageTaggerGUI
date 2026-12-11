@@ -112,25 +112,35 @@ def build_prompt_preview(
     else:
         placement_names = dict.fromkeys(protocol_names)
     placements = tuple(_preview_placement(protocol) for protocol in placement_names)
+    custom_mode = profile.prompt_mode is PromptMode.CUSTOM
+    # 旧来の「custom_system_prompt が非空ならモードを問わず上書き」も残す。
+    legacy_override = bool(profile.custom_system_prompt.strip()) and not custom_mode
+    # Custom mode alone is not an override; only a non-empty system prompt replaces
+    # the built-in prompt. A user-prompt-only preset keeps the generated system text.
     custom_system_prompt_active = bool(profile.custom_system_prompt.strip())
+    uses_standard_controls = (
+        profile.prompt_mode is PromptMode.STANDARD
+        or (custom_mode and not profile.custom_system_prompt.strip()))
     settings = (
-        # REQ-8C.7 / P: custom_system_prompt が有効なら prompt_mode も上書きされる
-        # （プレビューで「既定のまま」に見えないようにする）。
+        # CUSTOM は選択されたモードそのもの。旧来の system 上書きだけを
+        # 「prompt_mode が上書きされた」と表示する。
         PromptPreviewSetting("prompt_mode", profile.prompt_mode.value, "prompt",
+                             legacy_override),
+        PromptPreviewSetting("language", profile.language, "prompt",
                              custom_system_prompt_active),
-        PromptPreviewSetting("language", profile.language, "prompt", custom_system_prompt_active),
+
         PromptPreviewSetting("detail_level", profile.detail_level.value, "prompt",
-                             custom_system_prompt_active,
-                             profile.prompt_mode is not PromptMode.STANDARD),
+                             legacy_override,
+                             not uses_standard_controls),
         PromptPreviewSetting("sentence_mode", profile.sentence_mode.value, "prompt",
-                             custom_system_prompt_active,
-                             profile.prompt_mode is not PromptMode.STANDARD),
+                             legacy_override,
+                             not uses_standard_controls),
         PromptPreviewSetting("character_name_mode", profile.character_name_mode.value, "prompt",
-                             custom_system_prompt_active,
-                             profile.prompt_mode is not PromptMode.STANDARD),
+                             legacy_override,
+                             not uses_standard_controls),
         PromptPreviewSetting("markdown", profile.markdown.value, "prompt",
-                             custom_system_prompt_active,
-                             profile.prompt_mode is not PromptMode.STANDARD),
+                             legacy_override,
+                             not uses_standard_controls),
         PromptPreviewSetting("max_output_tokens", str(profile.max_output_tokens), "api_parameter"),
         PromptPreviewSetting("temperature", _display_optional(profile.temperature), "api_parameter"),
         PromptPreviewSetting("top_p", _display_optional(profile.top_p), "api_parameter"),

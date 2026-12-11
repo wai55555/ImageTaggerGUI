@@ -68,6 +68,11 @@ class CustomConnectionDialog(QDialog):
         super().__init__(parent)
         self._t = get_string
         self._existing = dict(existing or {})
+        if existing is None:
+            # The built-in example is a local llama.cpp-style server; prefill the
+            # same URL for a newly added connection so 127.0.0.1:8080 is one click
+            # away even when the one-time example was deleted.
+            self._existing.setdefault("base_url", "http://127.0.0.1:8080/v1")
         self._result: dict | None = None
         self._model_thread: QThread | None = None
         self._model_worker: VlmModelListWorker | None = None
@@ -94,7 +99,7 @@ class CustomConnectionDialog(QDialog):
         self.locality_combo = _combo(_LOCALITY, self._t)
         self.protocol_combo = _combo(_PROTOCOLS)
         self.base_url_edit = QLineEdit()
-        self.base_url_edit.setPlaceholderText("http://127.0.0.1:1234/v1")
+        self.base_url_edit.setPlaceholderText("http://127.0.0.1:8080/v1")
         model_row = QWidget()
         model_layout = QHBoxLayout(model_row)
         model_layout.setContentsMargins(0, 0, 0, 0)
