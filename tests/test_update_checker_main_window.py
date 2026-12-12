@@ -583,3 +583,79 @@ def test_gpu_prompt_runs_before_update_check_in_initial_load(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_tag_display_language_order_matches_combo():
+    from tag_panel import TagPanel
+
+    w = _mw_ready()
+    try:
+        combo = tuple(w.language_combo.itemText(i)
+                      for i in range(w.language_combo.count()))
+        assert combo == TagPanel.TAG_DISPLAY_LANGUAGES
+    finally:
+        w.close()
+        _APP.processEvents()
+
+
+def test_bulk_page_restore_clamps_and_changes_within_bounds():
+    from types import SimpleNamespace
+    from tag_panel import TagPanel
+    import constants
+
+    panel = object.__new__(TagPanel)
+    mw = SimpleNamespace(_current_page=0, _all_tags=[], displayed=0,
+                         display_current_tag_page=lambda: setattr(mw, "displayed", mw.displayed + 1))
+    panel.mw = mw
+    assert panel._clamped_bulk_page(0, None) == 0
+    assert panel._clamped_bulk_page(constants.TAGS_PER_PAGE * 3, 5) == 2
+    mw._all_tags = [("tag", 1)] * (constants.TAGS_PER_PAGE * 3)
+    mw._current_page = 0
+    panel.change_bulk_page(1)
+    assert mw._current_page == 1
+    panel.change_bulk_page(-1)
+    assert mw._current_page == 0
+    panel.change_bulk_page(-1)
+    assert mw._current_page == 0
+
+
+def test_startup_stop_all_detaches_when_wait_fails():
+    from types import SimpleNamespace
+    import startup_prompts
+
+    calls = []
+
+    class _Thread:
+        def isRunning(self):
+            return True
+        def quit(self):
+            calls.append("quit")
+
+    class _Worker:
+        def stop(self):
+            calls.append("stop")
+
+    fake_mw = SimpleNamespace(
+        _wait_for_tagger_thread_stop=lambda thread, timeout=5.0: False,
+        _detach_running_thread=lambda thread, worker: calls.append("detach"),
+    )
+    sp = startup_prompts.StartupPrompts(fake_mw)
+    sp._gpu_dl_thread, sp._gpu_dl_worker = _Thread(), _Worker()
+    sp.stop_all()
+    assert calls == ["stop", "quit", "detach"]
+
+
+def test_tags_loaded_slot_passes_the_saved_page():
+    w = _mw_ready()
+    seen = []
+    original = w._update_bulk_tag_buttons
+    w._update_bulk_tag_buttons = lambda tags, saved_page=None: seen.append((tags, saved_page))
+    try:
+        w._tag_loader_saved_page = 2
+        w._on_tags_loaded([("tag", 1)])
+        assert seen == [([("tag", 1)], 2)]
+        assert w._tag_loader_saved_page is None
+    finally:
+        w._update_bulk_tag_buttons = original
+        w.close()
+        _APP.processEvents()
