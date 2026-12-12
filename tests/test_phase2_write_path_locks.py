@@ -3,7 +3,7 @@
 対象: R2-7（中核）、R7-4、R12-6、R12-7、R12-9、R19-6、R21-1、R25-1、R35-1。
 
 方針:
-- 「処理中か」の判定は `MainWindow._is_processing()` が唯一の正本であること（REQ-2.2）。
+- 「処理中か」の判定は `WorkerHost._is_processing()` が唯一の正本であること（REQ-2.2）。MainWindow 側は委譲に留める。
 - 全ての書き込み経路が、錠（コントロールの無効化）とハンドラ側ガードの**両方**で
   止まること（REQ-2.3）。
 - 表示更新・ローダ完了が錠を解かないこと（REQ-2.4）。
@@ -130,27 +130,28 @@ def _add_image_item(window, image_path: Path, tmp_path: Path) -> None:
 def test_is_processing_reads_the_existing_state_owners(monkeypatch, tmp_path):
     app, window = _make_window(monkeypatch, tmp_path)
     try:
-        assert window._is_processing() is False
+        assert window._workers._is_processing() is False
+        assert window._is_processing() == window._workers._is_processing()  # 委譲側も同じ判定
 
         window._is_downloading = True
-        assert window._is_processing() is True
+        assert window._workers._is_processing() is True
         window._is_downloading = False
 
         window._is_bulk_deleting = True
-        assert window._is_processing() is True
+        assert window._workers._is_processing() is True
         window._is_bulk_deleting = False
 
         window._tagger_thread = _FakeThread(running=True)
-        assert window._is_processing() is True
+        assert window._workers._is_processing() is True
         window._tagger_thread = None
 
         window._bulk_tag_thread = _FakeThread(running=True)
-        assert window._is_processing() is True
+        assert window._workers._is_processing() is True
         window._bulk_tag_thread = None
 
         # 停止済みのスレッドは「処理中」ではない。
         window._tagger_thread = _FakeThread(running=False)
-        assert window._is_processing() is False
+        assert window._workers._is_processing() is False
         window._tagger_thread = None
     finally:
         window._tagger_thread = None

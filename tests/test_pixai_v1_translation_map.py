@@ -542,7 +542,7 @@ def _stamp_window(monkeypatch, tmp_path):
         _tag_map_abandoned_stamp=None,
         _tag_map_abandoned_at=None,
         tag_translation_map={},
-        _tag_display_language="English",
+        _tag_panel=SimpleNamespace(_tag_display_language="English"),
         display_current_tag_page=lambda: None,
         _display_image_tag_page=lambda: None,
         grid_view_widget=SimpleNamespace(set_tag_display_language=lambda *a: None),

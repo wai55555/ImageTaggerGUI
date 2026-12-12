@@ -74,7 +74,7 @@ def _fake_progress_dialog(mw):
     progress.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     progress.canceled.connect(mw._cancel_gpu_runtime_download)
     progress.destroyed.connect(mw._on_gpu_dl_progress_destroyed)
-    mw._gpu_dl_progress = progress
+    mw._startup._gpu_dl_progress = progress
     return progress
 
 
@@ -85,7 +85,7 @@ class _DeadProgressStub:
     ... has been deleted"). Used to actually exercise the
     `except (RuntimeError, TypeError)` guard in `_on_gpu_runtime_finished` (cubic
     review, PR #22) - a plain `_gpu_dl_progress = None` never reaches that branch
-    at all, since `if self._gpu_dl_progress:` is already False in that case."""
+    at all, since `if self._gpu_dl_progress:` (on StartupPrompts) is already False in that case."""
 
     class _DeadSignal:
         def disconnect(self, *a, **k):
@@ -99,17 +99,17 @@ class _DeadProgressStub:
 
 def test_progress_dialog_destroyed_clears_reference():
     """WA_DeleteOnClose can free the dialog from a user close; the destroyed
-    signal must be what keeps mw._gpu_dl_progress in sync (cubic review, PR #21)."""
+    signal must be what keeps mw._startup._gpu_dl_progress in sync (cubic review, PR #21)."""
     w = _mw_ready()
     progress = _fake_progress_dialog(w)
-    assert w._gpu_dl_progress is progress
+    assert w._startup._gpu_dl_progress is progress
 
     progress.show()  # WA_DeleteOnClose only schedules deletion for a shown widget
     _APP.processEvents()
     progress.close()  # schedules WA_DeleteOnClose's deferred deletion
     _APP.processEvents()  # let the DeferredDelete event (and `destroyed`) run
 
-    assert w._gpu_dl_progress is None
+    assert w._startup._gpu_dl_progress is None
     w.close()
 
 
@@ -117,11 +117,11 @@ def test_finished_handler_survives_dialog_already_destroyed(monkeypatch):
     """_on_gpu_runtime_finished must not raise when the dialog died earlier
     (e.g. the user closed it) and _gpu_dl_progress is already None."""
     w = _mw_ready()
-    w._gpu_dl_progress = None
-    w._gpu_dl_thread = QThread()
+    w._startup._gpu_dl_progress = None
+    w._startup._gpu_dl_thread = QThread()
     from workers import GpuRuntimeDownloadWorker
     worker = GpuRuntimeDownloadWorker(w.locale_manager.get_string)
-    w._gpu_dl_worker = worker
+    w._startup._gpu_dl_worker = worker
 
     warned = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a))
@@ -137,17 +137,17 @@ def test_finished_handler_survives_dead_dialog_wrapper(monkeypatch):
     `close()` into raising RuntimeError, exercising the `except (RuntimeError,
     TypeError)` guard the None-case test doesn't reach (cubic review, PR #22)."""
     w = _mw_ready()
-    w._gpu_dl_progress = _DeadProgressStub()
-    w._gpu_dl_thread = QThread()
+    w._startup._gpu_dl_progress = _DeadProgressStub()
+    w._startup._gpu_dl_thread = QThread()
     from workers import GpuRuntimeDownloadWorker
     worker = GpuRuntimeDownloadWorker(w.locale_manager.get_string)
-    w._gpu_dl_worker = worker
+    w._startup._gpu_dl_worker = worker
 
     warned = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a))
     w._on_gpu_runtime_finished(False)  # must not raise despite the dead wrapper
     assert warned, "a genuine failure should still warn even if progress cleanup raised"
-    assert w._gpu_dl_progress is None  # cleared regardless of the RuntimeError
+    assert w._startup._gpu_dl_progress is None  # cleared regardless of the RuntimeError
     w.close()
 
 
@@ -156,12 +156,12 @@ def test_finished_handler_suppresses_popup_on_cancellation(monkeypatch):
     (CodeRabbit review, PR #21): install() collapses cancel and failure into the
     same `False`, so the handler must check the worker's own stop flag."""
     w = _mw_ready()
-    w._gpu_dl_progress = None
-    w._gpu_dl_thread = QThread()
+    w._startup._gpu_dl_progress = None
+    w._startup._gpu_dl_thread = QThread()
     from workers import GpuRuntimeDownloadWorker
     worker = GpuRuntimeDownloadWorker(w.locale_manager.get_string)
     worker.stop()  # simulate: user cancelled
-    w._gpu_dl_worker = worker
+    w._startup._gpu_dl_worker = worker
 
     shown = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(("warning", a)))

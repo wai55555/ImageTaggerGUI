@@ -1,6 +1,6 @@
 """タグ表示・編集パネル（ページング表示、単体タグ追加/削除、翻訳マップの反映、
 ホバーハイライト用キャッシュ）。REQ-6.4 / Phase 6 で main_window.py から切り出した。
-ロック判定の正本は MainWindow._is_processing() のまま（このクラスは状態を持たない）。"""
+ロック判定の正本は WorkerHost._is_processing() にあり、MainWindow 経由で委譲される。"""
 from __future__ import annotations
 
 import functools
@@ -26,6 +26,14 @@ class TagPanel:
 
     def __init__(self, mw) -> None:
         self.mw = mw
+        # タグ表示言語の正本はこちらの文字列。言語コンボは表示専用とし、切替時は
+        # index からこの一覧で決める（ウィジェットの表示テキストを正本にしない）。
+        # 一覧の順序は ui_main_window の言語コンボの並びに合わせること。
+        self._tag_display_language: str = "English"
+        # ホバー・ハイライトの自前状態。旧来は初回ハイライト時に遅延生成され、
+        # 読み取り側が getattr で防御していたが、所有する初期値はここで明示する。
+        self._highlighted_items: list = []
+        self._highlighted_tag = None
 
     def display_current_tag_page(self):
         """Displays the current page of bulk tags."""
@@ -45,7 +53,7 @@ class TagPanel:
             current_page_tags = self.mw._all_tags[start_index:end_index]
             
             # 翻訳リストのインデックスを取得
-            lang_index = self.mw._get_translation_index(self.mw._tag_display_language)
+            lang_index = self.mw._get_translation_index(self._tag_display_language)
 
             for i, (tag_name, count) in enumerate(current_page_tags):
                 display_text = tag_name
@@ -93,7 +101,7 @@ class TagPanel:
         start = self.mw._current_image_tag_page * tags_per_page
         end = min(start + tags_per_page, total_tags)
         
-        lang_index = self.mw._get_translation_index(self.mw._tag_display_language)
+        lang_index = self.mw._get_translation_index(self._tag_display_language)
 
         for i, tag_name in enumerate(self.mw._current_image_tags[start:end]):
             display_text = tag_name
@@ -124,13 +132,20 @@ class TagPanel:
         self.mw.image_tag_next_page_btn.setEnabled(end < total_tags)
         _ui("QTimer").singleShot(0, self.mw.update_all_button_alignments)
 
+    # 言語コンボの表示順（ui_main_window）に対応する表示言語の一覧。
+    TAG_DISPLAY_LANGUAGES = (
+        "English", "日本語", "Français", "Deutsch", "Español",
+        "Русский", "简体中文", "繁體中文", "한국어",
+    )
+
     @Slot(int)
     def toggle_tag_language(self, index: int):
         """Toggles the display language of tags between English and Japanese."""
-        self.mw._tag_display_language = self.mw.language_combo.currentText()
+        if 0 <= index < len(self.TAG_DISPLAY_LANGUAGES):
+            self._tag_display_language = self.TAG_DISPLAY_LANGUAGES[index]
         self.mw.display_current_tag_page()
         self.mw._display_image_tag_page()
-        self.mw.grid_view_widget.set_tag_display_language(self.mw._tag_display_language, self.mw.tag_translation_map)
+        self.mw.grid_view_widget.set_tag_display_language(self._tag_display_language, self.mw.tag_translation_map)
 
     def _get_image_tags_per_page(self) -> int:
         """Returns the number of tags to display per page for the current image."""
@@ -162,21 +177,34 @@ class TagPanel:
             window.tag_display_rows = 6
         return max(1, window.tag_display_cols), max(1, window.tag_display_rows)
 
-    def _update_bulk_tag_buttons(self, all_tags: list[tuple[str, int]]):
-        """Updates the bulk tag deletion buttons with new tag data."""
+    def _clamped_bulk_page(self, total_tags: int, saved_page: int | None) -> int:
+        """再読込前のページを新しいタグ総数に収める（保存ページなしは先頭へ）。"""
+        if saved_page is None:
+            return 0
+        total_pages = max(1, (total_tags + constants.TAGS_PER_PAGE - 1) // constants.TAGS_PER_PAGE)
+        return min(saved_page, total_pages - 1)
+
+    def change_bulk_page(self, delta: int) -> None:
+        """一括タグ表示のページ送り（範囲内だけ現在ページを更新する）。"""
+        new_page = self.mw._current_page + delta
+        total_pages = (len(self.mw._all_tags) + constants.TAGS_PER_PAGE - 1) // constants.TAGS_PER_PAGE
+        if 0 <= new_page < total_pages:
+            self.mw._current_page = new_page
+            self.mw.display_current_tag_page()
+
+    def _update_bulk_tag_buttons(self, all_tags: list[tuple[str, int]], saved_page: int | None = None):
+        """Updates the bulk tag deletion buttons with new tag data.
+
+        saved_page は再読込前のページ。呼出し側（MainWindow.reload_tags_only）が
+        読み込み開始時点で捕捉して引数で渡す。旧来は MainWindow 属性への退避と
+        getattr 経由の受け渡しだったが、完了時点の現在値と混線しないよう引数化した。
+        """
         if self.mw.loading_timer:
             self.mw.loading_timer.stop()
         # REQ-2.4: ローダ完了は「読む側」の完了であって、書く側の錠を解く理由ではない。
         # ここで _is_bulk_deleting を落とすと、一括処理中でもガードが外れる（R12-6）。
         self.mw._all_tags = all_tags
-
-        saved_page = getattr(self.mw, '_saved_bulk_page', None)
-        if saved_page is not None:
-            total_pages = max(1, (len(all_tags) + constants.TAGS_PER_PAGE - 1) // constants.TAGS_PER_PAGE)
-            self.mw._current_page = min(saved_page, total_pages - 1)
-        else:
-            self.mw._current_page = 0
-        self.mw._saved_bulk_page = None
+        self.mw._current_page = self._clamped_bulk_page(len(all_tags), saved_page)
 
         self.mw.display_current_tag_page()
         self.mw._build_tag_cache()
@@ -318,7 +346,7 @@ class TagPanel:
         """
         from PySide6.QtGui import QBrush, QColor
 
-        if getattr(self, "_highlighted_tag", None) == tag_name and getattr(self, "_highlighted_items", None):
+        if self._highlighted_tag == tag_name and self._highlighted_items:
             # 同じタグを塗り直さない（REQ-8A.4 / R12-2: 再入時の無駄な全件走査を避ける）。
             return
         self._clear_highlight()
@@ -343,7 +371,7 @@ class TagPanel:
         from PySide6.QtGui import QBrush
 
         default_brush = QBrush()
-        for item in getattr(self, "_highlighted_items", []):
+        for item in self._highlighted_items:
             try:
                 item.setBackground(default_brush)
             except RuntimeError:
