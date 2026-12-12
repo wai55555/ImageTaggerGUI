@@ -50,7 +50,15 @@ diff.patch
 docs/*
 # 状態所有権の棚卸し文書だけは追跡対象にする（docs/ 配下の除外に対する例外）
 !docs/state-ownership-inventory/
-!docs/state-ownership-inventory/**
+docs/state-ownership-inventory/*
+!docs/state-ownership-inventory/*.md
+!docs/state-ownership-inventory/scripts/
+docs/state-ownership-inventory/scripts/*
+!docs/state-ownership-inventory/scripts/*.py
+!docs/state-ownership-inventory/raw/
+docs/state-ownership-inventory/raw/*
+!docs/state-ownership-inventory/raw/*.json
+!docs/state-ownership-inventory/raw/*.md
 onnx_model/
 debug_log.*.txt
 error_log.txt

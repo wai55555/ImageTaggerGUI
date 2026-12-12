@@ -388,7 +388,7 @@ class MainWindow(QMainWindow):
         self._model_mode = ModelModeController(self)
         # 起動時プロンプト（GPU 導入提案・更新チェック）の判定と状態（REQ-6.2）。
         self._startup = StartupPrompts(self)
-        # タグ表示・編集パネル（REQ-6.4）。ロック判定の正本は MainWindow のまま。
+        # タグ表示・編集パネル（REQ-6.4）。処理中判定の正本は WorkerHost にある。
         self._tag_panel = TagPanel(self)
         # スライダー同期・touched・設定保存（REQ-6.3）。
         self._settings_binding = SettingsBinding(self)
@@ -666,6 +666,7 @@ class MainWindow(QMainWindow):
     def _maybe_prompt_update_check(self):
         return self._startup._maybe_prompt_update_check()
 
+    @Slot(object)
     def _on_update_check_finished(self, info):
         return self._startup._on_update_check_finished(info)
 
@@ -681,9 +682,11 @@ class MainWindow(QMainWindow):
     def _on_gpu_dl_progress_destroyed(self):
         return self._startup._on_gpu_dl_progress_destroyed()
 
+    @Slot(int, float, float)
     def _on_gpu_runtime_progress(self, percent: int, done_mb: float, total_mb: float):
         return self._startup._on_gpu_runtime_progress(percent, done_mb, total_mb)
 
+    @Slot(bool)
     def _on_gpu_runtime_finished(self, ok: bool):
         return self._startup._on_gpu_runtime_finished(ok)
 
@@ -896,8 +899,8 @@ class MainWindow(QMainWindow):
         self.tag_worker.moveToThread(self.tag_thread)
         
         self.tag_thread.started.connect(self.tag_worker.run)
-        self.tag_worker.tags_loaded.connect(
-            lambda tags, _saved=saved_page: self._update_bulk_tag_buttons(tags, _saved))
+        self._tag_loader_saved_page = saved_page
+        self.tag_worker.tags_loaded.connect(self._on_tags_loaded)
         self.tag_worker.finished.connect(self._on_tag_loader_finished)
         
         if self.loading_timer is None:
@@ -907,6 +910,13 @@ class MainWindow(QMainWindow):
         self.tag_thread.start()
         self.loading_timer.start(100)
     
+    @Slot(object)
+    def _on_tags_loaded(self, tags) -> None:
+        """Handle the loader result on the GUI thread with its saved page."""
+        saved_page = getattr(self, "_tag_loader_saved_page", None)
+        self._update_bulk_tag_buttons(tags, saved_page)
+        self._tag_loader_saved_page = None
+
     def _load_and_fit_image(self, item: QListWidgetItem | None):
         """Loads the image and its tags for the selected list item."""
         if item is None:

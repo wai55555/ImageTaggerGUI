@@ -171,7 +171,8 @@ class StartupPrompts:
         self._update_check_thread = _ui("QThread")()
         self._update_check_worker = UpdateCheckWorker(constants.APP_VERSION)
         self._update_check_worker.moveToThread(self._update_check_thread)
-        self._update_check_worker.check_finished.connect(self._on_update_check_finished)
+        self._update_check_worker.check_finished.connect(
+            self.mw._on_update_check_finished)
         self._update_check_thread.started.connect(self._update_check_worker.run_check)
         self._update_check_thread.start()
 
@@ -263,8 +264,10 @@ class StartupPrompts:
         self._gpu_dl_worker = GpuRuntimeDownloadWorker(self.mw.locale_manager.get_string)
         self._gpu_dl_worker.moveToThread(self._gpu_dl_thread)
         self._gpu_dl_worker.log_message.connect(self.mw.update_log)
-        self._gpu_dl_worker.progress_update.connect(self._on_gpu_runtime_progress)
-        self._gpu_dl_worker.download_finished.connect(self._on_gpu_runtime_finished)
+        self._gpu_dl_worker.progress_update.connect(
+            self.mw._on_gpu_runtime_progress)
+        self._gpu_dl_worker.download_finished.connect(
+            self.mw._on_gpu_runtime_finished)
         self._gpu_dl_thread.started.connect(self._gpu_dl_worker.run_download)
         self._gpu_dl_thread.start()
         progress.show()
