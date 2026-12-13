@@ -419,3 +419,18 @@ def test_has_nvidia_gpu_no_creationflags_off_windows(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_old_manifest_is_not_ready_for_directml(tmp_path):
+    _make_gpu_runtime(tmp_path)
+    assert OP.gpu_runtime_ready(tmp_path, provider_name="CUDAExecutionProvider") is True
+    assert OP.gpu_runtime_ready(tmp_path, provider_name="DmlExecutionProvider") is False
+
+
+def test_auto_without_gpu_candidate_skips_vendor_enumeration(tmp_path, monkeypatch):
+    def _boom():
+        raise AssertionError("enumeration must not run without a GPU candidate")
+
+    monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", _boom)
+    ort = _FakeOrt(available=("CPUExecutionProvider",))
+    assert OP.resolve_providers("auto", ort_module=ort, base_dir=tmp_path) == OP.CPU_ONLY

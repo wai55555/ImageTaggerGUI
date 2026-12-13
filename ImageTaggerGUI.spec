@@ -90,7 +90,7 @@ _gpu_datas = [(_gpu_components, '.')] if os.path.isfile(_gpu_components) else []
 
 a = Analysis(
     [os.path.join(_source_dir, 'image_tagger_gui.py')],
-    pathex=[_source_dir],
+    pathex=[_source_dir, _project_root],  # tagger_engine パッケージ（リポジトリ直下）を含む
     binaries=[],
     datas=[(os.path.join(_project_root, 'icons'), 'icons'),
            (os.path.join(_project_root, 'lang'), 'lang'),

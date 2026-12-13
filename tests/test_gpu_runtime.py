@@ -486,8 +486,8 @@ def test_preload_mirror_noop_when_capi_dir_unresolvable(tmp_path, monkeypatch):
     assert _installer(tmp_path).install(_spec()) is True
     unresolvable = types.SimpleNamespace(preload_dlls=lambda **kw: None)  # no __file__
     monkeypatch.setattr(OP, "log_dbg", lambda *a, **k: None)
-    # preload_gpu_dlls still proceeds (PATH/preload_dlls), just can't mirror into capi.
-    assert OP.preload_gpu_dlls(base_dir=tmp_path, ort_module=unresolvable) is True
+    # Required capi files cannot be mirrored, so preload reports failure.
+    assert OP.preload_gpu_dlls(base_dir=tmp_path, ort_module=unresolvable) is False
 
 
 def test_install_download_404_aborts(tmp_path):
@@ -628,7 +628,7 @@ def test_ready_files_form_all_present(tmp_path):
     (root / "cudnn64_9.dll").write_bytes(b"x")
     (root / "onnxruntime_providers_cuda.dll").write_bytes(b"x")
     (root / "manifest.json").write_text(json.dumps({
-        "schema": 1, "files": [
+        "schema": 1, "ort_version": "1.23.0", "files": [
             {"name": "cudnn64_9.dll", "location": "gpu_runtime"},
             {"name": "onnxruntime_providers_cuda.dll", "location": "capi"}],
     }), encoding="utf-8")

@@ -1,4 +1,12 @@
 import sys
+from pathlib import Path as _Path
+
+# ソース起動（python src/image_tagger_gui.py）でもリポジトリ直下の
+# tagger_engine を解決できるよう、ルートをパスへ足す（cwd 非依存）。
+_ROOT = str(_Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
