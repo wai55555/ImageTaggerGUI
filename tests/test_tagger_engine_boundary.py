@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np
+import pytest
 
 import tagger_engine
 from tagger_engine import PipelineHooks, run_tagging
@@ -581,3 +582,49 @@ def test_ready_files_rejects_manifest_without_ort_version(tmp_path):
         "files": [{"name": "x.dll", "location": "gpu_runtime"}]}), encoding="utf-8")
     from tagger_engine import providers as _prov
     assert _prov._read_ready_files(tmp_path, kind="directml") is None
+
+
+def test_on_accounted_exception_does_not_double_count(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png"])
+
+    def write_fn(ctx, tag_result, account):
+        return "written", SimpleNamespace(was_append=False)
+
+    def on_accounted(change):
+        raise RuntimeError("callback boom")
+
+    hooks = PipelineHooks(
+        output_path_for=lambda p: Path(str(p)[:-3] + "txt"),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=lambda p: False,
+        write_fn=write_fn,
+        mode="overwrite",
+        on_accounted=on_accounted,
+    )
+    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+    assert result.written + result.errors <= len(paths)
+    assert result.written == 1
+
+
+def test_on_accounted_memory_error_propagates(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png"])
+
+    def write_fn(ctx, tag_result, account):
+        account(SimpleNamespace(was_append=False))
+        return "written", SimpleNamespace(was_append=False)
+
+    def on_accounted(change):
+        raise MemoryError("out of memory")
+
+    hooks = PipelineHooks(
+        output_path_for=lambda p: Path(str(p)[:-3] + "txt"),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=lambda p: False,
+        write_fn=write_fn,
+        mode="overwrite",
+        on_accounted=on_accounted,
+    )
+    with pytest.raises(MemoryError):
+        run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                    batch_setting=1, workers_setting=1, hooks=hooks, stats={})

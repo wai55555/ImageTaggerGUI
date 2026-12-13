@@ -430,11 +430,7 @@ class _TaggingPipeline:
         if idx in self._accounted_written:
             self._record_status(idx, "written")
         elif outcome.kind == "written":
-            self.result.written += 1
-            self.result.changes.append(outcome.change)
-            if self.hooks.on_accounted is not None:
-                self.hooks.on_accounted(outcome.change)
-            self._accounted_written.add(idx)
+            self._on_written_account(idx, outcome.change)
             self._record_status(idx, "written")
         elif outcome.kind == "unchanged":
             self.result.unchanged += 1
@@ -460,6 +456,8 @@ class _TaggingPipeline:
         if self.hooks.on_accounted is not None:
             try:
                 self.hooks.on_accounted(change)
+            except MemoryError:
+                raise
             except Exception as cb_error:
                 log_dbg(f"onnx pipeline: on_accounted callback failed for index {idx}: {cb_error!r}")
 
@@ -1221,6 +1219,8 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                     if hooks.on_accounted is not None:
                         try:
                             hooks.on_accounted(change)
+                        except MemoryError:
+                            raise
                         except Exception as _cb_error:
                             log_dbg(f"onnx serial: on_accounted callback failed for index {_idx}: {_cb_error!r}")
 
