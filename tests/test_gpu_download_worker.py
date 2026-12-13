@@ -40,7 +40,7 @@ def test_run_does_not_uninstall_when_only_staging_exists(monkeypatch, tmp_path):
 
     uninstall_calls = []
     monkeypatch.setattr(GR.GpuRuntimeInstaller, "uninstall",
-                        lambda self: uninstall_calls.append(True))
+                        lambda self, *a, **k: uninstall_calls.append(True))
     # install() itself is irrelevant to this test; stub it out so _run() doesn't
     # need a real network layer.
     monkeypatch.setattr(GR.GpuRuntimeInstaller, "install", lambda self, *a, **k: False)
@@ -69,7 +69,7 @@ def test_run_uninstalls_stale_completed_install(monkeypatch, tmp_path):
 
     uninstall_calls = []
     monkeypatch.setattr(GR.GpuRuntimeInstaller, "uninstall",
-                        lambda self: uninstall_calls.append(True))
+                        lambda self, *a, **k: uninstall_calls.append(True))
     monkeypatch.setattr(GR.GpuRuntimeInstaller, "install", lambda self, *a, **k: False)
 
     w = _worker()

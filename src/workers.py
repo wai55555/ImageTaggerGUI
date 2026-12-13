@@ -693,9 +693,10 @@ class GpuRuntimeDownloadWorker(QObject):
 
     _LEVEL_COLOR = {"info": "blue", "warn": "orange", "error": "red"}
 
-    def __init__(self, get_string: GetString | None = None):
+    def __init__(self, get_string: GetString | None = None, kind: str = "cuda"):
         super().__init__()
         self.get_string: GetString = get_string if get_string else default_get_string_fallback
+        self._kind = kind
         self._stop_event = threading.Event()
         # REQ-5.19: 進捗シグナルの間引き用（直前に発行したパーセント）。
         self._last_progress_percent = -1
@@ -770,11 +771,11 @@ class GpuRuntimeDownloadWorker(QObject):
         # here used to wipe on every single retry, silently defeating resume entirely.
         try:
             if (onnx_providers.gpu_runtime_dir() / gpu_runtime._MANIFEST_NAME).is_file():
-                installer.uninstall()
+                installer.uninstall(kind=self._kind)
         except Exception as exc:  # noqa: BLE001
             write_debug_log(f"GpuRuntimeDownloadWorker: uninstall-before-reinstall skipped ({exc!r})")
         try:
-            ok = installer.install(spec, progress_cb=self._on_progress,
+            ok = installer.install(spec, kind=self._kind, progress_cb=self._on_progress,
                                    log_cb=self._on_log, stop_cb=self.is_stopped)
         except Exception as exc:  # noqa: BLE001 - defensive; installer already guards
             write_debug_log(f"GpuRuntimeDownloadWorker: unexpected {exc!r}")
@@ -921,10 +922,23 @@ class TaggerThreadWorker(QObject):
             # （解決側のデバッグログだけでは理由が届かない）。
             _pref = str(getattr(self._settings.behavior, "onnx_device", "auto") or "auto").lower()
             _expected_ep = {"cuda": "CUDAExecutionProvider", "directml": "DmlExecutionProvider"}.get(_pref)
-            if _expected_ep and (_actual_providers[:1] != [_expected_ep]):
+            _fb_reason = None
+            if not on_gpu:
+                # CPUに落ちた理由（セッション生成失敗・EP不一致など）をGUIログに出す。
+                try:
+                    import onnx_providers as _op_fb
+
+                    _fb_reason = _op_fb.last_runtime_fallback_reason()
+                except ImportError:
+                    _fb_reason = None
+            if _expected_ep and (_actual_providers[:1] != [_expected_ep]) and not _fb_reason:
                 _actual = _actual_providers[0] if _actual_providers else "none"
                 self.log_message.emit(
                     f"requested { _pref} unavailable; using {_actual}", "orange")
+            if _fb_reason:
+                self.log_message.emit(
+                    self.get_string("Gpu", "Runtime_Fallback_Log", reason=_fb_reason),
+                    "orange")
 
             # 非対応モデルの理由表示・未検証化は、画像0件でもここで行う（列挙前）。
             # 非対応時は共有タグCSVの取得も行わない。

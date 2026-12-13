@@ -34,18 +34,22 @@ else:
     except (ImportError, OSError):
         Image = None  # type: ignore
         ImageOps = None  # type: ignore
-    try:
-        import onnxruntime as ort  # type: ignore
-    except (ImportError, OSError):
-        ort = None  # type: ignore
 
-from .providers import make_session
+from .providers import _load_ort, _ort_loaded, make_session, prepare_runtime
 from .registry import (
     DEFAULT_CHARACTER_THRESHOLD,
     config_mapping,
     normalize_hidden_onnx_value,
 )
 from .text_io import long_path_str
+
+
+def __getattr__(name: str):
+    # 旧来のモジュール属性互換（アプリ側シムが _engine_core.ort を参照する）。
+    # 属性アクセス時に初めてロードするので、import 自体では ORT を引かない。
+    if name == "ort":
+        return _load_ort()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class GetString(Protocol):
@@ -543,7 +547,7 @@ def flatten_alpha_to_rgb(image: Image.Image, background_rgb: tuple[int, int, int
     background.alpha_composite(rgba)
     return background.convert("RGB")
 
-def make_cpu_session_options(intra_op_num_threads: int):
+def make_cpu_session_options(intra_op_num_threads: int, *, base_dir=None, device=None):
     """Return an ort.SessionOptions that caps intra-op parallelism, or None.
 
     Driven by config.ini [Behavior] onnx_threads: 0 (the default) returns None, i.e.
@@ -556,9 +560,14 @@ def make_cpu_session_options(intra_op_num_threads: int):
         n = int(intra_op_num_threads)
     except (TypeError, ValueError):
         return None
-    if n <= 0 or ort is None:
+    if n <= 0:
+        return None  # ORT をロードせずに済む（prepare前の公開APIでも安全）
+    if not _ort_loaded():
+        prepare_runtime(base_dir, device=device)
+    ort_mod = _load_ort()
+    if ort_mod is None:
         return None
-    so = ort.SessionOptions()
+    so = ort_mod.SessionOptions()
     so.intra_op_num_threads = n
     return so
 
@@ -729,7 +738,10 @@ class OnnxTagger:
         if not model_path.is_file():
             log_dbg(self.get_string("TaggerCore", "Model_File_Not_Found", model_path=str(model_path)))
             raise FileNotFoundError(self.get_string("TaggerCore", "Model_File_Not_Found", model_path=str(model_path)))
-        if ort is None:
+        # ORT をロードする前に、DirectML コア差し替えを含むランタイム準備を済ませる
+        # （ロード後はコア差し替えが効かない。失敗しても構築は続ける＝CPUへ落ちる）。
+        prepare_runtime(base_dir, device=onnx_device)
+        if _load_ort() is None:
             log_dbg(self.get_string("TaggerCore", "Onnxruntime_Not_Installed"))
             raise ImportError(self.get_string("TaggerCore", "Onnxruntime_Not_Installed"))
         log_dbg(self.get_string("TaggerCore", "Info_ONNX_Session_Creation_Start", model_path=model_path.name))

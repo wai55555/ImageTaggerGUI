@@ -93,11 +93,13 @@ from tagger_engine.text_io import long_path_str
 # Attribute compatibility goes through module __getattr__/__setattr__ below:
 # a patch on this shim's ``ort``/``np``/``Image``/``log_dbg`` must reach the engine.
 _COMPAT_ATTRS = ("ort", "np", "Image", "ImageOps", "log_dbg")
-ort = _engine_core.ort
-np = _engine_core.np
-Image = _engine_core.Image
-ImageOps = _engine_core.ImageOps
-log_dbg = _engine_core.log_dbg
+# Keep the names for __all__, but resolve their values lazily through
+# __getattribute__ so importing this shim does not load onnxruntime.
+ort = None
+np = None
+Image = None
+ImageOps = None
+log_dbg = None
 
 
 def __getattr__(self_or_name, name=None):
@@ -200,7 +202,6 @@ __all__ = [
     "model_default_threshold",
     "normalize_hidden_onnx_value",
     "np",
-    "ort",
     "parse_existing_file_mode",
     "parse_target_mode",
     "process_image_loop",
@@ -213,6 +214,8 @@ __all__ = [
 
 
 from utils import GetString
+
+
 from utils import log_dbg as _app_log_dbg
 
 tagger_engine.set_log_fn(_app_log_dbg)

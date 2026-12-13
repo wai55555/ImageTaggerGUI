@@ -1,30 +1,36 @@
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import (
-    Qt
-)
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout,
-    QGridLayout, QGroupBox, QLabel, QLineEdit, QPushButton,
-    QTextEdit, QSizePolicy, QSplitter, QStackedWidget, QComboBox, QButtonGroup,
-    QCheckBox
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
-from PySide6.QtGui import (
-    QIcon
-)
-
 
 import constants
 import model_registry
-
-from custom_widgets import PathLineEdit, TagListWidget
 from custom_dialogs import ClickableLabel
+from custom_widgets import PathLineEdit, TagListWidget
 from grid_view_widget import GridViewWidget
+from utils import write_debug_log
 
 if TYPE_CHECKING:
     from main_window import MainWindow
 
-class Ui_MainWindow(object):
+class Ui_MainWindow:
     def setup_ui(self, main_window: 'MainWindow'):
         main_window.setWindowTitle(constants.MSG_WINDOW_TITLE)
         main_window.setWindowIcon(QIcon(str(constants.RESOURCE_DIR / "icons/app_icon.ico")))
@@ -218,22 +224,60 @@ class Ui_MainWindow(object):
         # まとめて設定する(このため _vlm_on を main_window へ一時保存しておく)。
         main_window._initial_vlm_visible = _vlm_on  # type: ignore
 
-        # GPU/CPU トグル（同じ行の右端）。NVIDIA GPUが実際に使える場合、つまり
-        # onnxruntime-gpuビルド（静的な対応可否）かつGPUコンポーネント導入済みの
+        # GPU/CPU トグル（同じ行の右端）。その種別の実行系が実際に使える場合、
+        # つまり対応EP入りのビルドかつその種別のGPUコンポーネント導入済みの
         # 場合だけ表示する — 使えない選択肢は見せない。判定は起動時1回のみ（GPU
         # コンポーネントの導入自体がアプリ再起動を要求する既存仕様と揃える）。
+        # 種別はチェックボックスのプロパティに保持し、ON時の保存値に使う
+        # （CUDA前提で書くと DirectML 利用者の設定が cuda に化ける）。
         main_window.use_gpu_check = QCheckBox(
             main_window.locale_manager.get_string("Gpu", "Use_Gpu_Checkbox"))
         main_window.use_gpu_check.setToolTip(
             main_window.locale_manager.get_string("Gpu", "Use_Gpu_Tooltip"))
+        gpu_kind = "cuda"
         gpu_usable = False
         try:
             import onnxruntime
-            import onnx_providers
-            gpu_usable = bool("CUDAExecutionProvider" in onnxruntime.get_available_providers()
-                              and onnx_providers.gpu_runtime_ready())
-        except Exception:
-            gpu_usable = False
+
+            import onnx_providers as _op_for_route
+            _device_pref = main_window.settings.behavior.onnx_device
+            _available = set(onnxruntime.get_available_providers())
+            _cuda_usable = bool("CUDAExecutionProvider" in _available
+                                and _op_for_route.gpu_runtime_ready(
+                                    provider_name="CUDAExecutionProvider"))
+            # DirectMLは「コンポーネント導入済み」も表示条件にする: cpu設定で
+            # 起動すると原本コア復元によりEPが消え、EP条件だけではトグル自体が
+            # 消えてGUIから再有効化できなくなる。ONにすれば次回起動でコアが差し替わる。
+            _dml_usable = bool(_op_for_route.gpu_runtime_ready(
+                                   provider_name="DmlExecutionProvider"))
+            # 種別は route 基準（明示設定→列挙ベンダー→route判定）。usable は
+            # 表示可否の判定にだけ使い、両種別導入済みでも route と違う種別を
+            # 既定にしない（OFF→ONで auto が意図しない明示種別に化けるため）。
+            # 列挙証拠が無いときだけ usable な種別へフォールバックする。
+            # 表示条件も route 種別に結び付け、他種別だけusableな状態で
+            # 「チェック済み表示なのに実効CPU」の食い違いを作らない。
+            # 証拠階層はセッション・提案側と一本化する: resolve_runtime_route が
+            # 明示指定→nvidia-smi→列挙ベンダーの順で判定する（列挙がNVIDIAを
+            # 取りこぼす環境でも実効routeと種別が食い違わない）。cpu設定時は
+            # 再有効化先の種別としてauto判定を使う。
+            _route_pref = _device_pref if _device_pref in ("cuda", "directml") else "auto"
+            _vendor_ids = _op_for_route.enumerate_gpu_vendor_ids()
+            _evidence_kind = _op_for_route.prompt_kind_for_device(
+                _route_pref, _vendor_ids, has_nvidia=_op_for_route.has_nvidia_gpu())
+            if _evidence_kind in ("cuda", "directml"):
+                gpu_kind = _evidence_kind
+            elif _cuda_usable:
+                gpu_kind = "cuda"
+            elif _dml_usable:
+                gpu_kind = "directml"
+            else:
+                gpu_kind = "directml"
+            gpu_usable = _cuda_usable if gpu_kind == "cuda" else _dml_usable
+            main_window.use_gpu_check.setToolTip(
+                main_window.use_gpu_check.toolTip() + f" ({gpu_kind})")
+        except Exception as _route_error:
+            write_debug_log(f"ui_main_window: runtime route probe failed: {_route_error!r}")
+        main_window.use_gpu_check.setProperty("gpu_kind", gpu_kind)
         # setChecked() before connecting toggled: matches use_vlm_check above -
         # otherwise this fires _on_use_gpu_toggled during construction and can
         # collapse an "auto" onnx_device setting to "cuda"/"cpu" unasked.
@@ -557,7 +601,7 @@ class Ui_MainWindow(object):
                 main_window.locale_manager.get_string("MainWindow", label_key), key)
         current = str(main_window.settings.behavior.existing_file_mode).upper()
         idx = main_window.existing_mode_combo.findData(current)
-        main_window.existing_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        main_window.existing_mode_combo.setCurrentIndex(max(idx, 0))
         main_window.existing_mode_combo.currentIndexChanged.connect(main_window._on_existing_mode_changed)  # type: ignore
         mode_row.addWidget(main_window.existing_mode_combo)
 
@@ -570,7 +614,7 @@ class Ui_MainWindow(object):
                 main_window.locale_manager.get_string("MainWindow", label_key), key)
         _tm_current = str(main_window.settings.behavior.target_mode).upper()
         _tm_idx = main_window.target_mode_combo.findData(_tm_current)
-        main_window.target_mode_combo.setCurrentIndex(_tm_idx if _tm_idx >= 0 else 0)
+        main_window.target_mode_combo.setCurrentIndex(max(_tm_idx, 0))
         main_window.target_mode_combo.currentIndexChanged.connect(main_window._on_target_mode_changed)  # type: ignore
         mode_row.addWidget(main_window.target_mode_combo)
 

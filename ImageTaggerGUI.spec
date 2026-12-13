@@ -87,6 +87,33 @@ _model_datas += [
 # constants.RESOURCE_DIR points at. Absent in dev/source builds -> no GPU prompt.
 _gpu_components = os.path.join(_project_root, 'gpu_components.json')
 _gpu_datas = [(_gpu_components, '.')] if os.path.isfile(_gpu_components) else []
+if _gpu_datas:
+    # 存在のみでは種別欠落・版ずれ・空specが素通りする。生成器の検証を再利用し、
+    # 契約を満たさないspecはビルドを落とす（配布後にGPUが二度と有効化できない
+    # ビルドを成功扱いで出荷しないため）。
+    import importlib.util as _ilu
+    import json as _json
+    import re as _re
+    from pathlib import Path
+
+    _gen_path = os.path.join(SPECPATH, 'tools', 'gen_gpu_components.py')
+    _gen_spec = _ilu.spec_from_file_location('_gen_gpu_components_gate', _gen_path)
+    _gen_mod = _ilu.module_from_spec(_gen_spec)
+    _gen_spec.loader.exec_module(_gen_mod)
+    _req_txt = Path(_project_root, 'requirements.txt').read_text(encoding='utf-8')
+    _m = _re.search(r"^\s*onnxruntime-gpu==([0-9][0-9.]*)\s*$", _req_txt, _re.MULTILINE)
+    _pin = _m.group(1) if _m else None
+    try:
+        _spec_data = _json.loads(Path(_gpu_components).read_text(encoding='utf-8'))
+    except Exception as _exc:
+        raise SystemExit(f'ImageTaggerGUI.spec: gpu_components.json is not valid JSON ({_exc!r})')
+    _problems = _gen_mod.validate_spec(_spec_data, _pin)
+    _problems += _gen_mod.validate_installed_onnxruntime(_pin)
+    if _problems:
+        raise SystemExit(
+            'ImageTaggerGUI.spec: gpu_components.json failed validation: '
+            + '; '.join(_problems)
+            + '. Regenerate with tools/gen_gpu_components.py.')
 
 a = Analysis(
     [os.path.join(_source_dir, 'image_tagger_gui.py')],

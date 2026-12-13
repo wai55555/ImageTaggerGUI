@@ -847,3 +847,23 @@ def test_serial_path_allows_missing_exists_fn(tmp_path):
         _SerialTagger(), [path], thresholds={}, max_tags={},
         workers_setting=1, hooks=hooks, stats={})
     assert result.written == 1
+
+
+def test_tagging_core_import_does_not_load_onnxruntime(tmp_path):
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "onnxruntime.py").write_text(
+        "raise AssertionError('tagging_core imported onnxruntime at module load')\n",
+        encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(stub) + os.pathsep + str(ROOT) + os.pathsep + str(ROOT / "src")
+    code = (
+        "import sys\n"
+        "import tagging_core\n"
+        "print('onnxruntime' in sys.modules)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], cwd=str(tmp_path), env=env,
+                          capture_output=True, text=True, encoding="utf-8", timeout=120,
+                          check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().endswith("False")

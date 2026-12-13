@@ -5,7 +5,8 @@ Cross-platform: it does NOT need onnxruntime-gpu installed - it pulls the exact
 Windows wheels straight from PyPI, so it can run from WSL/Linux/macOS just as well
 as from the Windows build box.
 
-It writes a `wheels`-only manifest:
+It writes a `wheels`-only manifest (CUDA set at top level, DirectML set under
+the `directml` key, both pinned to the same ort_version):
 
   * onnxruntime-gpu  <pinned>  win_amd64 cp310 wheel
        -> extracts onnxruntime/capi/onnxruntime_providers_cuda.dll  (location: capi)
@@ -32,7 +33,6 @@ import hashlib
 import io
 import json
 import re
-import sys
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -66,6 +66,12 @@ NVIDIA_PACKAGES = [
     "nvidia-nvjitlink-cu12",
 ]
 _PROVIDER_ARCNAME = "onnxruntime/capi/onnxruntime_providers_cuda.dll"
+_DIRECTML_PROVIDER_ARCNAMES = (
+    "onnxruntime/capi/onnxruntime.dll",
+    "onnxruntime/capi/DirectML.dll",
+    "onnxruntime/capi/onnxruntime_providers_shared.dll",
+    "onnxruntime/capi/onnxruntime_pybind11_state.pyd",
+)
 # nvblas64_12.dll: NVBLAS is a standalone BLAS drop-in shim, not something
 # onnxruntime/cuDNN load internally (absent from the PyInstaller dependency scan
 # above). Excluded so it isn't downloaded/shipped for nothing.
@@ -82,7 +88,7 @@ def _ort_version_from_requirements() -> str | None:
 
 
 def _pypi_json(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310 - trusted host
+    with urllib.request.urlopen(url, timeout=30) as resp:
         return json.load(resp)
 
 
@@ -113,7 +119,7 @@ def _download_and_hash(url: str, cache_dir: Path | None, *,
             return data, sha, len(data)
         print(f"  (cache mismatch for {base}, re-downloading)")
 
-    with urllib.request.urlopen(url, timeout=180) as resp:  # noqa: S310
+    with urllib.request.urlopen(url, timeout=180) as resp:
         data = resp.read()
     sha = hashlib.sha256(data).hexdigest()
     if expected_sha256 is not None and sha.lower() != expected_sha256.lower():
@@ -132,60 +138,247 @@ def _bin_dll_members(whl_bytes: bytes) -> list[dict[str, str]]:
             parts = arc.split("/")
             if (len(parts) >= 2 and parts[-2] == "bin" and arc.lower().endswith(".dll")
                     and parts[-1] not in _EXCLUDED_DLL_NAMES):
-                out.append({"arcname": arc, "name": parts[-1]})
+                out.append({"arcname": arc, "name": parts[-1], "location": "gpu_runtime"})
     return out
+
+
+
+def _is_pinned_sha256(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+
+def validate_installed_onnxruntime(ort_version: str | None) -> list[str]:
+    """Require the GPU distribution itself to match the build pin."""
+    from importlib import metadata
+
+    if not ort_version:
+        return ["pinned ort_version is unavailable"]
+    try:
+        installed = metadata.version("onnxruntime-gpu")
+    except (ImportError, ValueError, TypeError):
+        return ["onnxruntime-gpu distribution was not found"]
+    if installed != ort_version:
+        return [f"installed onnxruntime-gpu {installed!r} does not match pinned {ort_version!r}"]
+    return []
+
+
+def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
+    """生成specの契約チェック。問題があれば文字列のリストを返す（空＝正常）。
+
+    ビルド時ゲート（ImageTaggerGUI.spec）からも再利用する。存在だけでは
+    種別欠落・版ずれ・未pinの空specが素通りしてしまうため、読み込み側
+    （gpu_runtime.load_component_spec）と同等の契約をここでも検証する。
+    """
+    problems: list[str] = []
+    if not isinstance(spec, dict):
+        return ["spec is not a JSON object"]
+    if spec.get("schema") != SCHEMA:
+        problems.append(f"schema must be {SCHEMA}")
+    version = spec.get("ort_version")
+    if not isinstance(version, str) or not version.strip():
+        problems.append("ort_version is missing")
+    elif ort_version and version != ort_version:
+        problems.append(f"ort_version {version!r} != pinned {ort_version!r}")
+
+    def _check_member(label: str, item: object, seen: set[str], *,
+                      require_arcname: bool) -> dict | None:
+        if not isinstance(item, dict):
+            problems.append(f"{label} member is not an object")
+            return None
+        name = item.get("name")
+        arc = item.get("arcname")
+        location = item.get("location")
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name:
+            problems.append(f"{label} member has an unsafe name")
+        # direct entries are standalone downloads identified by name/url; an
+        # archive member is the only place where arcname is meaningful.
+        if (require_arcname or arc is not None) and (
+                not isinstance(arc, str) or not arc or arc.startswith("/")
+                or ".." in Path(arc).parts):
+            problems.append(f"{label} member has an unsafe arcname")
+        if location not in ("capi", "gpu_runtime"):
+            problems.append(f"{label} member has invalid location")
+        if isinstance(name, str):
+            if name in seen:
+                problems.append(f"{label} member name {name!r} is duplicated")
+            seen.add(name)
+        return item if isinstance(item, dict) else None
+
+    def _check_section(label: str, section: object, *, version: str | None) -> tuple[bool, list[dict]]:
+        if section is None:
+            return False, []
+        if not isinstance(section, dict):
+            problems.append(f"{label} section is not an object")
+            return False, []
+        direct = section.get("direct", [])
+        wheels = section.get("wheels", [])
+        if not isinstance(direct, list) or not isinstance(wheels, list):
+            problems.append(f"{label} direct/wheels must be lists")
+            return False, []
+        if label == "directml" and not direct and not wheels:
+            problems.append("directml section is empty")
+        seen: set[str] = set()
+        members: list[dict] = []
+        for item in direct:
+            if not isinstance(item, dict) or not item.get("url"):
+                problems.append(f"{label} direct entry needs url")
+                continue
+            if not _is_pinned_sha256(item.get("sha256")):
+                problems.append(f"{label} direct entry has no pinned sha256")
+            member = _check_member(label, item, seen, require_arcname=False)
+            if member is not None:
+                members.append(member)
+        for item in wheels:
+            if not isinstance(item, dict) or not item.get("url"):
+                problems.append(f"{label} wheel entry needs url")
+                continue
+            if not _is_pinned_sha256(item.get("sha256")):
+                problems.append(f"{label} wheel entry has no pinned sha256")
+            url = str(item.get("url"))
+            base = url.rsplit("/", 1)[-1].lower()
+            if version and base.startswith(("onnxruntime_gpu-", "onnxruntime_directml-")) \
+                    and f"-{version}-" not in base:
+                problems.append(f"{label} wheel URL does not match ort_version {version!r}")
+            rows = item.get("members")
+            if not isinstance(rows, list) or not rows:
+                problems.append(f"{label} wheel entry needs members[]")
+                continue
+            for row in rows:
+                member = _check_member(label, row, seen, require_arcname=True)
+                if member is not None:
+                    members.append(member)
+        return bool(direct or wheels), members
+
+    if ort_version is None:
+        problems.append("pinned ort_version is unavailable")
+    cuda_ok, cuda_members = _check_section(
+        "cuda", {"direct": spec.get("direct", []), "wheels": spec.get("wheels", [])},
+        version=version)
+    dml_ok, dml_members = _check_section("directml", spec.get("directml"), version=version)
+    if cuda_ok:
+        provider = [m for m in cuda_members if m.get("name") == "onnxruntime_providers_cuda.dll"]
+        if not provider or provider[0].get("location") != "capi":
+            problems.append("cuda section needs onnxruntime_providers_cuda.dll at capi")
+    if dml_ok:
+        if not any(m.get("name") == "onnxruntime.dll" and m.get("location") == "capi"
+                   for m in dml_members):
+            problems.append("directml section needs onnxruntime.dll at capi")
+        if not any(m.get("name") == "DirectML.dll" for m in dml_members):
+            problems.append("directml section needs DirectML.dll")
+        if not any(m.get("name") == "onnxruntime_pybind11_state.pyd"
+                   and m.get("location") == "capi" for m in dml_members):
+            problems.append("directml section needs onnxruntime_pybind11_state.pyd at capi")
+        if not any(m.get("name") == "onnxruntime_providers_shared.dll"
+                   and m.get("location") == "capi" for m in dml_members):
+            problems.append("directml section needs onnxruntime_providers_shared.dll at capi")
+    if not cuda_ok and not dml_ok:
+        problems.append("no components for any kind (empty spec)")
+    return problems
+
+def generate(ort_version: str, python_tag: str, cache_dir: Path | None,
+             *, include_cuda: bool = True, include_directml: bool = True) -> dict:
+    """両種別のマニフェスト仕様を組み立てる（ネットワーク取得を含む）。
+
+    DirectML 版に指定バージョンが実在しない場合は、どちら側が欠けているか
+    を明示した SystemExit で止まる（ort_version 不一致の検出）。
+    """
+    wheels = []
+
+    if include_cuda:
+        # 1) onnxruntime-gpu -> onnxruntime_providers_cuda.dll into capi/
+        meta = _pypi_json(f"https://pypi.org/pypi/onnxruntime-gpu/{ort_version}/json")
+        f = _pick_wheel(meta["urls"], must_contain=(f"-{python_tag}-{python_tag}-",))
+        print(f"  onnxruntime-gpu {ort_version}: {f['filename']}")
+        data, sha, size = _download_and_hash(f["url"], cache_dir,
+                                             expected_sha256=f.get("digests", {}).get("sha256"))
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            if _PROVIDER_ARCNAME not in zf.namelist():
+                raise SystemExit(f"{f['filename']} has no {_PROVIDER_ARCNAME}")
+        wheels.append({
+            "url": f["url"], "sha256": sha, "bytes": size,
+            "members": [{"arcname": _PROVIDER_ARCNAME,
+                         "name": "onnxruntime_providers_cuda.dll", "location": "capi"}],
+        })
+
+        # 2) NVIDIA cu12 runtime -> every */bin/*.dll into gpu_runtime/
+        for pkg in NVIDIA_PACKAGES:
+            meta = _pypi_json(f"https://pypi.org/pypi/{pkg}/json")
+            version = meta["info"]["version"]
+            f = _pick_wheel(meta.get("urls", []))
+            print(f"  {pkg} {version}: {f['filename']}")
+            data, sha, size = _download_and_hash(f["url"], cache_dir,
+                                                 expected_sha256=f.get("digests", {}).get("sha256"))
+            members = _bin_dll_members(data)
+            if not members:
+                raise SystemExit(f"{pkg}: no */bin/*.dll members in wheel")
+            wheels.append({"url": f["url"], "sha256": sha, "bytes": size, "members": members})
+
+    spec: dict = {"schema": SCHEMA, "ort_version": ort_version, "direct": [], "wheels": wheels}
+
+    if include_directml:
+        # 3) onnxruntime-directml -> コアDLL（DML EP内蔵）と DirectML.dll。
+        #    コアDLLはGPU版と共通でないため、コンポーネント側で差し替える。
+        try:
+            dmeta = _pypi_json(f"https://pypi.org/pypi/onnxruntime-directml/{ort_version}/json")
+            dfiles = dmeta["urls"]
+        except Exception as exc:
+            raise SystemExit(
+                f"onnxruntime-directml {ort_version} is not available on PyPI ({exc!r}); "
+                f"align both packages to a version that exists for both") from exc
+        f = _pick_wheel(dfiles, must_contain=(f"-{python_tag}-{python_tag}-",))
+        print(f"  onnxruntime-directml {ort_version}: {f['filename']}")
+        data, sha, size = _download_and_hash(f["url"], cache_dir,
+                                             expected_sha256=f.get("digests", {}).get("sha256"))
+        members = []
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for arc in _DIRECTML_PROVIDER_ARCNAMES:
+                if arc not in zf.namelist():
+                    raise SystemExit(f"{f['filename']} has no {arc}")
+                members.append({
+                    "arcname": arc,
+                    "name": Path(arc).name,
+                    "location": ("capi" if arc.endswith(("onnxruntime.dll",
+                                                       "onnxruntime_providers_shared.dll",
+                                                       ".pyd"))
+                                 else "gpu_runtime"),
+                })
+        spec["directml"] = {"direct": [], "wheels": [
+            {"url": f["url"], "sha256": sha, "bytes": size, "members": members},
+        ]}
+
+    return spec
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ort-version", default=_ort_version_from_requirements(),
-                    help="onnxruntime-gpu version (default: parsed from requirements.txt)")
+                    help="onnxruntime version pinned for both variants (default: parsed from requirements.txt)")
     ap.add_argument("--python", default="cp310",
                     help="CPython tag of the frozen build (default cp310)")
     ap.add_argument("--out", default=str(_ROOT / "gpu_components.json"))
     ap.add_argument("--cache-dir", default=None,
                     help="keep downloaded wheels here (lets you validate install offline)")
+    ap.add_argument("--cuda-only", action="store_true", help="skip the DirectML component")
+    ap.add_argument("--directml-only", action="store_true", help="skip the CUDA component")
     args = ap.parse_args()
     if not args.ort_version:
         ap.error("--ort-version is required (requirements.txt had no onnxruntime-gpu== pin)")
     cache = Path(args.cache_dir) if args.cache_dir else None
 
-    wheels = []
-
-    # 1) onnxruntime-gpu -> onnxruntime_providers_cuda.dll into capi/
-    meta = _pypi_json(f"https://pypi.org/pypi/onnxruntime-gpu/{args.ort_version}/json")
-    f = _pick_wheel(meta["urls"], must_contain=(f"-{args.python}-{args.python}-",))
-    print(f"  onnxruntime-gpu {args.ort_version}: {f['filename']}")
-    data, sha, size = _download_and_hash(f["url"], cache,
-                                         expected_sha256=f.get("digests", {}).get("sha256"))
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        if _PROVIDER_ARCNAME not in zf.namelist():
-            raise SystemExit(f"{f['filename']} has no {_PROVIDER_ARCNAME}")
-    wheels.append({
-        "url": f["url"], "sha256": sha, "bytes": size,
-        "members": [{"arcname": _PROVIDER_ARCNAME,
-                     "name": "onnxruntime_providers_cuda.dll", "location": "capi"}],
-    })
-
-    # 2) NVIDIA cu12 runtime -> every */bin/*.dll into gpu_runtime/
-    for pkg in NVIDIA_PACKAGES:
-        meta = _pypi_json(f"https://pypi.org/pypi/{pkg}/json")
-        version = meta["info"]["version"]
-        f = _pick_wheel(meta.get("urls", []))
-        print(f"  {pkg} {version}: {f['filename']}")
-        data, sha, size = _download_and_hash(f["url"], cache,
-                                             expected_sha256=f.get("digests", {}).get("sha256"))
-        members = _bin_dll_members(data)
-        if not members:
-            raise SystemExit(f"{pkg}: no */bin/*.dll members in wheel")
-        wheels.append({"url": f["url"], "sha256": sha, "bytes": size, "members": members})
-
-    spec = {"schema": SCHEMA, "ort_version": args.ort_version, "direct": [], "wheels": wheels}
+    spec = generate(
+        args.ort_version, args.python, cache,
+        include_cuda=not args.directml_only,
+        include_directml=not args.cuda_only,
+    )
+    _problems = validate_spec(spec, args.ort_version)
+    if _problems:
+        ap.error("generated spec failed validation: " + "; ".join(_problems))
     Path(args.out).write_text(json.dumps(spec, indent=2), encoding="utf-8")
-    total = sum(w["bytes"] for w in wheels)
-    n_dll = sum(len(w["members"]) for w in wheels)
-    print(f"\nwrote {args.out}: {len(wheels)} wheels, {n_dll} DLLs, "
+    all_wheels = list(spec.get("wheels", [])) + list((spec.get("directml") or {}).get("wheels", []))
+    total = sum(w["bytes"] for w in all_wheels)
+    n_dll = sum(len(w["members"]) for w in all_wheels)
+    print(f"\nwrote {args.out}: {len(all_wheels)} wheels, {n_dll} DLLs, "
           f"~{total / 1024 / 1024:.0f} MB total download")
     print("Do NOT commit gpu_components.json.")
 

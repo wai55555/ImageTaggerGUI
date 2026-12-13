@@ -17,6 +17,8 @@ import sys as _sys
 
 from tagger_engine import providers as _impl
 from tagger_engine.providers import (
+    _ORT_DEFAULT,
+    _backup_usable,
     CPU_ONLY,
     CUDA_THEN_CPU,
     GPU_PROVIDER_NAMES,
@@ -26,6 +28,16 @@ from tagger_engine.providers import (
     _prepend_dll_search,
     capi_dir,
     classify_provider,
+    gpu_runtime_partial,
+    last_runtime_fallback_reason,
+    prepare_failure_reason,
+    prepare_runtime,
+    prepared_kind,
+    record_prepare_failure,
+    route_from_vendor_ids,
+    resolve_runtime_route,
+    prompt_kind_for_device,
+    enumerate_gpu_vendor_ids,
     gpu_runtime_dir,
     gpu_runtime_ready,
     has_nvidia_gpu,
@@ -35,6 +47,8 @@ from tagger_engine.providers import (
 )
 
 __all__ = [
+    "_ORT_DEFAULT",
+    "_backup_usable",
     "CPU_ONLY",
     "CUDA_THEN_CPU",
     "GPU_PROVIDER_NAMES",
@@ -45,11 +59,17 @@ __all__ = [
     "capi_dir",
     "classify_provider",
     "gpu_runtime_dir",
+    "gpu_runtime_partial",
     "gpu_runtime_ready",
     "has_nvidia_gpu",
+    "last_runtime_fallback_reason",
     "make_session",
     "os",
     "preload_gpu_dlls",
+    "prepare_failure_reason",
+    "prepare_runtime",
+    "prepared_kind",
+    "record_prepare_failure",
     "resolve_providers",
     "sys",
 ]
