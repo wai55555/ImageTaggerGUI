@@ -149,7 +149,7 @@ def _is_pinned_sha256(value: object) -> bool:
 
 def validate_installed_onnxruntime(ort_version: str | None) -> list[str]:
     """Require the GPU distribution itself to match the build pin."""
-    import importlib.metadata as metadata
+    from importlib import metadata
 
     if not ort_version:
         return ["pinned ort_version is unavailable"]
