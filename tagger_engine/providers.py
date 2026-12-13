@@ -888,27 +888,31 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
         dst = capi / name
         backup = dst.with_name(dst.name + ".bak")
         try:
-            if backup.is_file():
-                if _backup_usable(backup):
-                    os.replace(backup, dst)
-                    _drop_backup(backup)  # stampだけ残るので消す（backup本体は移動済み）
+            if backup.is_file() and _backup_usable(backup):
+                os.replace(backup, dst)
+                _drop_backup(backup)  # stampだけ残るので消す（backup本体は移動済み）
+                continue
+            ours = _same_file(dst, root / name) or _is_known_component_copy(root, dst, name)
+            if name == "onnxruntime.dll" and (backup.is_file() or ours):
+                # コアDLL: 使える .bak が無い状態で消すと復元先が無く import 不能になる。
+                # 我々の差し替えコアなら残置して後始末だけ完了させ（degraded）、
+                # 他者のファイルなら古い .bak 残骸だけ捨てる。
+                _drop_backup(backup)
+                if ours:
+                    degraded_reason = (
+                        f"pending uninstall finished but the swapped {name} was left in "
+                        "place because no usable backup exists; reinstall "
+                        "onnxruntime to repair")
+                    log_dbg(f"prepare_runtime: {degraded_reason}")
                 else:
-                    ours = _same_file(dst, root / name) or _is_known_component_copy(root, dst, name)
+                    log_dbg(f"prepare_runtime: pending uninstall: discarding stale "
+                            f"backup for {name} (current file is not our copy)")
+            else:
+                # provider DLL等: 古い .bak は捨て、我々のファイルなら消す。
+                if backup.is_file():
                     _drop_backup(backup)
-                    if ours:
-                        # 差し替え済みコアを安全には戻せない。後始末は完了させるが
-                        # コアは残るため、この起動は失敗として理由を記録する
-                        # （次回起動では marker が無いので通常どおり進む）。
-                        degraded_reason = (
-                            f"pending uninstall finished but the swapped {name} was left in "
-                            "place because its backup is stale or unstamped; reinstall "
-                            "onnxruntime to repair")
-                        log_dbg(f"prepare_runtime: {degraded_reason}")
-                    else:
-                        log_dbg(f"prepare_runtime: pending uninstall: discarding stale "
-                                f"backup for {name} (current file is not our copy)")
-            elif dst.is_file() and _same_file(dst, root / name):
-                dst.unlink()
+                if dst.is_file() and ours:
+                    dst.unlink()
         except OSError as exc:
             log_dbg(f"prepare_runtime: pending uninstall restore of {name} failed ({exc!r})")
             ok = False
@@ -1012,11 +1016,20 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
         # ready でなくても、差し替え済みコアが残っていれば原本復元を試みる
         # （旧版コアが残ったまま import されて CPU ごと壊れるのを防ぐ）。
         restore_reason = _restore_original_core(base_dir)
-        reason = (f"{kind} GPU components are not ready (missing, incomplete, or built for a "
-                  "different onnxruntime version); GPU unavailable")
         if restore_reason:
-            reason += f"; core restore also failed: {restore_reason}"
-        _set_prepare_failure(reason)
+            _set_prepare_failure(
+                f"{kind} GPU components are not ready; core restore also failed: "
+                f"{restore_reason}")
+            return False
+        if not gpu_runtime_partial(base_dir, kind=kind):
+            # 未導入（または他種別のみ）は壊れていない正常状態として扱い、
+            # 毎起動の警告にしない。Neverで掃除した後も同様に静かにする。
+            _set_prepare_failure(None)
+            log_dbg(f"prepare_runtime: {kind} components not installed; staying silent")
+            return False
+        _set_prepare_failure(
+            f"{kind} GPU components are not ready (missing, incomplete, or built for a "
+            "different onnxruntime version); GPU unavailable")
         return False
     if kind == "cuda":
         # 前回DirectMLで差し替えたコアが残っていれば原本へ戻してからCUDA側をミラーする。

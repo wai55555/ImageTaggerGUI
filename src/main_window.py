@@ -1183,7 +1183,9 @@ class MainWindow(QMainWindow):
                 _prepared_kind = _op_prepared.prepared_kind()
             except ImportError:
                 _prepared_kind = None
-            if _prepared_kind and _prepared_kind != kind:
+            # cpu起動時は _prepared_kind が None（差し替え未実施）なので、
+            # そのままONにしてもコア差し替えが走らない＝再起動が必要、と案内する。
+            if _prepared_kind != kind:
                 self.update_log(self.locale_manager.get_string(
                     "Gpu", "Runtime_Kind_Restart_Log", kind=kind), "orange")
 

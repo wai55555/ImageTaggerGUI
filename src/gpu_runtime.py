@@ -327,7 +327,23 @@ class GpuRuntimeInstaller:
         _kinds = data.get("kinds")
         kinds_data: dict = _kinds if isinstance(_kinds, dict) else {}
         target_files: list[dict] = []
-        if kind is None:
+        _synthesized = False
+        if not data:
+            # manifest不在/破損でも掃除できるようにする: root直下の実ファイルを
+            # 種別を問わず対象にする（manifestが無いので帰属は特定できない）。
+            try:
+                _root_names = [p_.name for p_ in self._root.iterdir()
+                               if p_.is_file() and p_.name not in (_MANIFEST_NAME, _PENDING_UNINSTALL_NAME)
+                               and _is_safe_filename(p_.name)]
+            except OSError:
+                _root_names = []
+            if _root_names:
+                _synthesized = True
+                data = {"files": [{"name": n,
+                                   "location": "capi" if (n == "onnxruntime.dll"
+                                                          or n.startswith("onnxruntime_providers_"))
+                                   else "gpu_runtime"} for n in _root_names]}
+        if kind is None or _synthesized:
             seen_names: set[str] = set()
             pool = list(data.get("files", []))
             for entry in kinds_data.values():
@@ -375,6 +391,13 @@ class GpuRuntimeInstaller:
                         if backup.is_file() and not _backup_usable(
                                 backup, self.ort_module if self.ort_module is not None else _ORT_SENTINEL):
                             log_dbg(f"gpu_runtime: backup for {name} is stale/unstamped; "
+                                    "deferring uninstall to next launch")
+                            failed.append(name)
+                            continue
+                        if name == "onnxruntime.dll" and not backup.is_file():
+                            # コアDLLは .bak 無しで消すと復元先が無く import 不能になる。
+                            # provider DLL と違い、消さず保留に回す（後始末でも同じ扱い）。
+                            log_dbg("gpu_runtime: no backup for onnxruntime.dll; "
                                     "deferring uninstall to next launch")
                             failed.append(name)
                             continue

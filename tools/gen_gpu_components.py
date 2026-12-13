@@ -140,6 +140,70 @@ def _bin_dll_members(whl_bytes: bytes) -> list[dict[str, str]]:
     return out
 
 
+
+def _is_pinned_sha256(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != 64:
+        return False
+    try:
+        int(value, 16)
+    except ValueError:
+        return False
+    return True
+
+
+def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
+    """生成specの契約チェック。問題があれば文字列のリストを返す（空＝正常）。
+
+    ビルド時ゲート（ImageTaggerGUI.spec）からも再利用する。存在だけでは
+    種別欠落・版ずれ・未pinの空specが素通りしてしまうため、読み込み側
+    （gpu_runtime.load_component_spec）と同等の契約をここでも検証する。
+    """
+    problems: list[str] = []
+    if not isinstance(spec, dict):
+        return ["spec is not a JSON object"]
+    if spec.get("schema") != SCHEMA:
+        problems.append(f"schema must be {SCHEMA}")
+    version = spec.get("ort_version")
+    if not isinstance(version, str) or not version.strip():
+        problems.append("ort_version is missing")
+    elif ort_version and version != ort_version:
+        problems.append(f"ort_version {version!r} != pinned {ort_version!r}")
+
+    def _check_section(label: str, section: object) -> bool:
+        """種別セクションを検証し、中身があれば True。"""
+        if section is None:
+            return False
+        if not isinstance(section, dict):
+            problems.append(f"{label} section is not an object")
+            return False
+        direct = section.get("direct", [])
+        wheels = section.get("wheels", [])
+        if not isinstance(direct, list) or not isinstance(wheels, list):
+            problems.append(f"{label} direct/wheels must be lists")
+            return False
+        for item in direct:
+            if not isinstance(item, dict) or not item.get("name") or not item.get("url"):
+                problems.append(f"{label} direct entry needs name and url")
+            elif not _is_pinned_sha256(item.get("sha256")):
+                problems.append(f"{label} direct entry {item.get('name')!r} has no pinned sha256")
+        for item in wheels:
+            if not isinstance(item, dict) or not item.get("url"):
+                problems.append(f"{label} wheel entry needs url")
+                continue
+            if not _is_pinned_sha256(item.get("sha256")):
+                problems.append(f"{label} wheel entry has no pinned sha256")
+            members = item.get("members")
+            if not isinstance(members, list) or not members:
+                problems.append(f"{label} wheel entry needs members[]")
+        return bool(direct or wheels)
+
+    has_cuda = _check_section("cuda", {"direct": spec.get("direct", []),
+                                       "wheels": spec.get("wheels", [])})
+    has_dml = _check_section("directml", spec.get("directml"))
+    if not has_cuda and not has_dml:
+        problems.append("no components for any kind (empty spec)")
+    return problems
+
 def generate(ort_version: str, python_tag: str, cache_dir: Path | None,
              *, include_cuda: bool = True, include_directml: bool = True) -> dict:
     """両種別のマニフェスト仕様を組み立てる（ネットワーク取得を含む）。
@@ -233,6 +297,9 @@ def main() -> None:
         include_cuda=not args.directml_only,
         include_directml=not args.cuda_only,
     )
+    _problems = validate_spec(spec, args.ort_version)
+    if _problems:
+        ap.error("generated spec failed validation: " + "; ".join(_problems))
     Path(args.out).write_text(json.dumps(spec, indent=2), encoding="utf-8")
     all_wheels = list(spec.get("wheels", [])) + list((spec.get("directml") or {}).get("wheels", []))
     total = sum(w["bytes"] for w in all_wheels)

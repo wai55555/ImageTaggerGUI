@@ -528,3 +528,42 @@ def test_no_cuda_prompt_for_directml_only_spec(monkeypatch, tmp_path):
     w = _mw_ready()
     assert shown == [], "CUDA提案ダイアログが出てはいけない"
     w.close()
+
+
+def test_gpu_checkbox_hidden_when_only_other_kind_usable(monkeypatch, tmp_path):
+    """route種別が使えなければ、他種別だけusableでもトグルを出さない（#6）。"""
+    import onnxruntime
+
+    import onnx_providers as OP
+
+    monkeypatch.setattr(onnxruntime, "get_available_providers",
+                        lambda: ["CUDAExecutionProvider", "DmlExecutionProvider",
+                                 "CPUExecutionProvider"])
+    # CUDAだけ導入済み。routeはAMD列挙でdirectml。
+    monkeypatch.setattr(OP, "gpu_runtime_ready",
+                        lambda *a, **k: k.get("provider_name") == "CUDAExecutionProvider")
+    monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: [0x1002])
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = auto\n", encoding="utf-8")
+    w = _mw_ready()
+    assert w.use_gpu_check.property("gpu_kind") == "directml"
+    assert w.use_gpu_check.isHidden() is True  # 実効CPUなのにON表示にしない
+    w.close()
+
+
+def test_gpu_toggle_on_after_cpu_launch_shows_restart_notice(monkeypatch, tmp_path):
+    """cpu起動からのONでは再起動要否を表示する（#4）。"""
+    import onnxruntime
+
+    import onnx_providers as OP
+
+    monkeypatch.setattr(onnxruntime, "get_available_providers",
+                        lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: True)
+    monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: [0x1002])
+    monkeypatch.setattr(OP, "prepared_kind", lambda: None)  # cpu起動＝差し替え未実施
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = cpu\n", encoding="utf-8")
+    w = _mw_ready()
+    w.use_gpu_check.setChecked(True)
+    assert w.settings.behavior.onnx_device == "directml"
+    assert "directml" in w.log_output.toPlainText()
+    w.close()

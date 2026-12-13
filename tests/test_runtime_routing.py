@@ -772,3 +772,80 @@ def test_session_active_provider_mismatch_is_recorded():
     prov.make_session(Path("x.onnx"), prefer="directml", ort_module=_FakeOrtMismatch())
     reason = prov.last_runtime_fallback_reason()
     assert reason and "active provider" in reason
+
+
+def test_validate_spec_gate():
+    """生成spec検証：種別欠落・版ずれ・未pin・空specを弾く（#3）。"""
+    mod = _load_gen_module(None)
+    good_dml = {
+        "schema": 1, "ort_version": "1.23.0", "direct": [], "wheels": [],
+        "directml": {"direct": [], "wheels": [
+            {"url": "https://example.invalid/d.whl", "sha256": "b" * 64,
+             "members": [{"arcname": "x", "name": "onnxruntime.dll"}]}]},
+    }
+    assert mod.validate_spec(good_dml, "1.23.0") == []
+    assert mod.validate_spec(good_dml, "9.9.9")  # 版ずれ
+    assert mod.validate_spec({"schema": 1, "ort_version": "1.23.0",
+                              "direct": [], "wheels": []}, "1.23.0")  # 空spec
+    bad_pin = json.loads(json.dumps(good_dml))
+    bad_pin["directml"]["wheels"][0]["sha256"] = "TODO"
+    assert mod.validate_spec(bad_pin, "1.23.0")  # 未pin
+
+
+def test_uninstall_without_manifest_cleans_root_files(tmp_path):
+    """manifest不在でも種別ファイル（root直下）を掃除できる（#2）。"""
+    import gpu_runtime
+
+    root = tmp_path / "gpu_runtime"
+    root.mkdir(parents=True)
+    (root / "onnxruntime_providers_cuda.dll").write_bytes(b"cuda")
+    (root / "cudnn64_9.dll").write_bytes(b"cudnn")
+    gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path).uninstall(kind="cuda")
+    assert not (root / "onnxruntime_providers_cuda.dll").exists()
+    assert not (root / "cudnn64_9.dll").exists()
+    assert prov.gpu_runtime_partial(tmp_path, kind="cuda") is False
+
+
+def test_prepare_silent_when_kind_cleanly_absent(tmp_path, monkeypatch):
+    """未導入 (auto含む) は失敗として記録・表示しない（#5）。"""
+    monkeypatch.setattr(prov, "_ort_loaded", lambda: False)
+    assert prov.prepare_runtime(tmp_path, device="cuda") is False
+    assert prov.prepare_failure_reason() is None
+
+
+def test_uninstall_core_without_backup_defers_and_keeps_core(tmp_path, monkeypatch):
+    """.bak 無しの差し替え済みコアは消さず保留に回す（#1）。"""
+    import gpu_runtime
+
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+
+    class _FakeOrt:
+        __version__ = "1.23.0"
+
+        def __init__(self, capi_dir_path):
+            self.__file__ = str(capi_dir_path.parent / "__init__.py")
+
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")  # rootコピーと一致＝差し替え済み
+    installer = gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path, ort_module=_FakeOrt(capi))
+    installer.uninstall(kind="directml")
+    assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"
+    marker = tmp_path / "gpu_runtime" / "uninstall_pending.json"
+    assert marker.is_file()
+    assert (tmp_path / "gpu_runtime" / "manifest.json").is_file()
+
+
+def test_pending_finish_core_without_backup_keeps_core_and_recovers(tmp_path, monkeypatch):
+    """保留後始末でも .bak 無しの差し替え済みコアを消さない（#1）。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")
+    root = tmp_path / "gpu_runtime"
+    (root / "uninstall_pending.json").write_text(json.dumps(
+        {"kinds": ["directml"], "files": ["onnxruntime.dll", "DirectML.dll"],
+         "capi": ["onnxruntime.dll"]}), encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False  # degraded（1回だけ）
+    assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"  # コアは残置
+    assert not (root / "uninstall_pending.json").exists()
+    assert prov.prepare_runtime(tmp_path, device="cpu") is True  # 次回は詰まらない

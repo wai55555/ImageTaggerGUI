@@ -250,11 +250,12 @@ class Ui_MainWindow:
             # 消えてGUIから再有効化できなくなる。ONにすれば次回起動でコアが差し替わる。
             _dml_usable = bool(_op_for_route.gpu_runtime_ready(
                                    provider_name="DmlExecutionProvider"))
-            gpu_usable = _cuda_usable or _dml_usable
             # 種別は route 基準（明示設定→列挙ベンダー→route判定）。usable は
             # 表示可否の判定にだけ使い、両種別導入済みでも route と違う種別を
             # 既定にしない（OFF→ONで auto が意図しない明示種別に化けるため）。
             # 列挙証拠が無いときだけ usable な種別へフォールバックする。
+            # 表示条件も route 種別に結び付け、他種別だけusableな状態で
+            # 「チェック済み表示なのに実効CPU」の食い違いを作らない。
             if _device_pref in ("cuda", "directml"):
                 gpu_kind = _device_pref
             else:
@@ -267,6 +268,7 @@ class Ui_MainWindow:
                     gpu_kind = "directml"
                 else:
                     gpu_kind = _op_for_route.resolve_runtime_route(_device_pref, _vendor_ids)
+            gpu_usable = _cuda_usable if gpu_kind == "cuda" else _dml_usable
             main_window.use_gpu_check.setToolTip(
                 main_window.use_gpu_check.toolTip() + f" ({gpu_kind})")
         except Exception as _route_error:
