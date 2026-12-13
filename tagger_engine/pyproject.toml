@@ -8,10 +8,17 @@ version = "0.1.0"
 description = "ONNX tagger engine: model registry, preprocessing, batched inference pipeline"
 requires-python = ">=3.10"
 dependencies = [
-    "numpy",
-    "Pillow",
-    "onnxruntime",
+    "numpy>=1.26,<3",
+    "Pillow>=10,<14",
 ]
+
+# Provider packages are selectable extras (all pinned to the same ORT version;
+# onnxruntime-directml has no 1.23.2 / no cp310 win wheel in 1.24.x on PyPI,
+# measured 2026-12-13, so both variants are aligned at 1.23.0).
+[project.optional-dependencies]
+cpu = ["onnxruntime==1.23.0"]
+gpu = ["onnxruntime-gpu==1.23.0"]
+directml = ["onnxruntime-directml==1.23.0"]
 
 [tool.setuptools]
 packages = ["tagger_engine"]

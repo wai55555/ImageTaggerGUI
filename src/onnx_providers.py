@@ -3,6 +3,14 @@
 実行時はモジュール自体をエンジン側へ差し替えるため、シム側への
 モンキーパッチがエンジン内部の参照にも効く。明示importは型検査用。
 """
+
+import sys as _sys
+from pathlib import Path as _Path
+
+_ROOT = str(_Path(__file__).resolve().parent.parent)
+if _ROOT not in _sys.path:
+    _sys.path.insert(0, _ROOT)
+
 import os
 import sys
 import sys as _sys

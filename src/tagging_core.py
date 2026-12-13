@@ -300,20 +300,26 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
         # category would silently reach the output file with no user-visible control.
         ui_cfg = config_mapping(entry.config, "ui") if entry is not None else {}
         model_categories: list[str] = list(ui_cfg.get("categories", ["general", "character"]))
-        tag_thresholds: dict[TagCategory, float] = {cat: 1.1 for cat in TagCategory}
-        max_tags_per_category: dict[TagCategory, int] = {cat: 0 for cat in TagCategory}
         declared: set[TagCategory] = set()
+        _user_thresholds: dict[str, float] = {}
+        _user_limits: dict[str, int] = {}
         for name in model_categories:
             cat = CATEGORY_NAME_TO_ENUM.get(name)
             if cat is None:
                 log_dbg(f"setup_tagger_from_settings: model '{model_id}' declares unknown category {name!r}; ignoring.")
                 continue
             declared.add(cat)
-            tag_thresholds[cat] = float(getattr(app_settings.thresholds, name, app_settings.thresholds.general))
-            max_tags_per_category[cat] = int(getattr(app_settings.limits, name, 0))
+            _user_thresholds[name] = float(getattr(app_settings.thresholds, name, app_settings.thresholds.general))
+            _user_limits[name] = int(getattr(app_settings.limits, name, 0))
+        # 遮断シードの正本はエンジン側（未宣言カテゴリはここで落とす）。
+        from tagger_engine.core import thresholds_limits_for_tagger
+        tag_thresholds, max_tags_per_category = thresholds_limits_for_tagger(
+            ui_cfg, _user_thresholds, _user_limits)
 
         if entry is not None and entry.model_id == "pixai-tagger-v0.9":
-            fallback_path = None
+            # 旧配置（pixai-tagger-v0.9-onnx/）の既存ユーザーの後退先として
+            # constants.MODEL_PATH（移行判定込み）を渡す。
+            fallback_path = constants.MODEL_PATH
         else:
             fallback_path = BASE_DIR / app_settings.paths.model_dir / app_settings.paths.model_filename
         built = tagger_engine.build_tagger(
@@ -324,6 +330,7 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
             resource_root=constants.MODELS_RESOURCE_DIR,
             fallback_model_path=fallback_path,
             get_string=_get_string_internal,
+            base_dir=constants.WRITABLE_BASE_DIR,
         )
         if built.tagger is None:
             log_dbg(f"Error during Tagger initialization: {built.reason}")

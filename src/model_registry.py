@@ -3,6 +3,16 @@
 from __future__ import annotations
 
 
+import sys as _sys
+from pathlib import Path as _Path
+
+_ROOT = str(_Path(__file__).resolve().parent.parent)
+if _ROOT not in _sys.path:
+    _sys.path.insert(0, _ROOT)
+
+
+
+
 __all__ = [
     "DEFAULT_CHARACTER_THRESHOLD",
     "_MODEL_DISPLAY_ORDER",

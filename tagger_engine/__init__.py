@@ -46,9 +46,12 @@ from .core import (
     resampling_filter,
     resolve_batch_workers,
     seed_thresholds_limits,
+    thresholds_limits_for_tagger,
 )
 from .pipeline import (
     EngineItemContext,
+    TaggingResults,
+    collect_tag_results,
     ItemStatus,
     PipelineHooks,
     PipelineResult,
@@ -120,6 +123,9 @@ __all__ = [
     "auto_workers_value",
     "build_inference_config",
     "build_tagger",
+    "thresholds_limits_for_tagger",
+    "set_log_fn",
+    "set_default_base_dir",
     "classify_provider",
     "discover_labels_csv",
     "discover_models",
@@ -142,6 +148,8 @@ __all__ = [
     "resolve_batch_workers",
     "resolve_providers",
     "run_tagging",
+    "collect_tag_results",
+    "TaggingResults",
     "seed_thresholds_limits",
     "tagger_identity",
 ]
@@ -149,16 +157,29 @@ __all__ = [
 
 @dataclass
 class BuildResult:
-    """ビルダーの戻り値。構築失敗は例外ではなく理由として返す。"""
+    """ビルダーの戻り値。構築失敗は例外ではなく理由として返す。
+
+    kind は機械可読な種別: "ok"（構築成功・対応）/ "missing"（モデル
+    ファイル欠落）/ "unknown_model"（未知IDで後退先なし）/
+    "unsupported"（構築できたが非対応、tagger は非None）/ "error"（その他）。
+    reason は表示用の詳細文字列。
+    """
     tagger: OnnxTagger | None
     entry: ModelEntry | None
     reason: str | None = None
     model_path: Path | None = None
+    kind: str = "error"
 
 
 def tagger_identity(tagger) -> dict[str, Any]:
     """分離キーとして使える材料を返す（等価類の定義は利用側の責務）。"""
+    import hashlib as _hashlib
+    tags = list(getattr(tagger, "tags", []) or [])
+    tags_fingerprint = _hashlib.sha256(
+        "\n".join(f"{getattr(t, 'name', '')}\t{int(getattr(t, 'category', 0) or 0)}" for t in tags)
+        .encode("utf-8")).hexdigest()[:16] if tags else ""
     return {
+        "model_id": str(getattr(tagger, "model_id", "") or ""),
         "engine_version": engine_version(),
         "ort_version": ort_version(),
         "preprocess_version": preprocess_version(),
@@ -166,7 +187,8 @@ def tagger_identity(tagger) -> dict[str, Any]:
         "providers": list(getattr(tagger, "session_providers", []) or []),
         "input_batch_dim": getattr(tagger, "input_batch_dim", None),
         "unsupported_reason": getattr(tagger, "unsupported_reason", None),
-        "tag_count": len(getattr(tagger, "tags", []) or []),
+        "tag_count": len(tags),
+        "tags_fingerprint": tags_fingerprint,
         "input_size": int(getattr(getattr(tagger, "inference_config", None), "input_size", 0) or 0),
     }
 
@@ -188,13 +210,17 @@ def build_tagger(
     resource_root=None,
     fallback_model_path=None,
     get_string=None,
+    base_dir=None,
 ) -> BuildResult:
     """モデルIDと置き場からタガーを構築する。
 
     解決規則はアプリ本体の従来どおり: PixAI v0.9 疑似エントリ、
     未知IDは fallback_model_path（あれば）への後退、それ以外は
-    レジストリのマニフェストに従う。構築失敗は例外にせず理由で返す
-    （モデルファイル欠落・タグCSV欠落も理由として返し、呼び出し側を止めない）。
+    レジストリのマニフェストに従う。entry の model_dir を正とし、
+    タグCSV探索も同じ基準（モデルファイルの親）で行う。旧配置の
+    PixAI（models_root 配下に無い）は fallback_model_path があればそちらを使う。
+    captioner エントリはタガーとして構築せず unsupported で返す。
+    構築失敗は例外にせず kind/reason で返す（呼び出し側を止めない）。
     """
     models_root = Path(models_root)
     roots = [models_root]
@@ -202,14 +228,23 @@ def build_tagger(
         roots.append(Path(resource_root))
     pixai_model_dir = models_root / "pixai-tagger-v0.9"
     try:
-        entry = get_model_entry(model_id, roots, pixai_model_dir)
+        entry = get_model_entry(model_id, roots, pixai_model_dir, include_missing_pixai=False)
         tags_csv_path = None
+        if entry is not None and entry.model_type != "tagger":
+            return BuildResult(tagger=None, entry=entry,
+                               reason=f"model_type={entry.model_type} is not a tagger",
+                               kind="unsupported")
         if entry is not None and entry.model_id == "pixai-tagger-v0.9":
             model_path = pixai_model_dir / "model.onnx"
+            if not model_path.is_file() and fallback_model_path is not None \
+                    and Path(fallback_model_path).is_file():
+                model_path = Path(fallback_model_path)
             inference_config = InferenceConfig()
         elif entry is None:
             if fallback_model_path is None:
-                return BuildResult(tagger=None, entry=None, reason=f"unknown model_id: {model_id}")
+                return BuildResult(tagger=None, entry=None,
+                                   reason=f"unknown model_id: {model_id}",
+                                   kind="unknown_model")
             model_path = Path(fallback_model_path)
             inference_config = InferenceConfig()
         else:
@@ -219,6 +254,10 @@ def build_tagger(
             tags_file_name = _cm(entry.config, "tags_csv").get("file_name")
             if tags_file_name:
                 tags_csv_path = entry.model_dir / tags_file_name
+        if not model_path.is_file():
+            return BuildResult(tagger=None, entry=entry,
+                               reason=f"model file not found: {model_path}",
+                               model_path=model_path, kind="missing")
         tagger = OnnxTagger(
             model_path=model_path,
             tags_csv=tags_csv_path,
@@ -226,7 +265,17 @@ def build_tagger(
             inference_config=inference_config,
             intra_op_num_threads=_normalize_onnx_threads(onnx_threads),
             onnx_device=device,
+            base_dir=Path(base_dir) if base_dir is not None else None,
         )
-        return BuildResult(tagger=tagger, entry=entry, reason=getattr(tagger, "unsupported_reason", None), model_path=model_path)
+        try:
+            tagger.model_id = model_id
+        except Exception:
+            pass
+        reason = getattr(tagger, "unsupported_reason", None)
+        return BuildResult(tagger=tagger, entry=entry, reason=reason,
+                           model_path=model_path,
+                           kind="unsupported" if reason else "ok")
+    except FileNotFoundError as e:
+        return BuildResult(tagger=None, entry=None, reason=f"{type(e).__name__}: {e}", kind="missing")
     except Exception as e:
-        return BuildResult(tagger=None, entry=None, reason=f"{type(e).__name__}: {e}")
+        return BuildResult(tagger=None, entry=None, reason=f"{type(e).__name__}: {e}", kind="error")

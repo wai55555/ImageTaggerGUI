@@ -145,13 +145,16 @@ def _iter_model_config_dirs(models_roots: Sequence[Path]) -> list[Path]:
     return dirs
 
 
-def discover_models(models_roots: Sequence[Path], pixai_model_dir: Path) -> list[ModelEntry]:
+def discover_models(models_roots: Sequence[Path], pixai_model_dir: Path,
+                    *, include_missing_pixai: bool = True) -> list[ModelEntry]:
     """
     Returns the PixAI pseudo-entry plus every model_config.json-bearing model directory
     (see _iter_model_config_dirs), ordered by _MODEL_DISPLAY_ORDER (unlisted model_ids
     sort last, by model_id).
     """
-    entries: list[ModelEntry] = [_pixai_entry(pixai_model_dir)]
+    entries: list[ModelEntry] = []
+    if include_missing_pixai or (pixai_model_dir / "model.onnx").is_file():
+        entries.append(_pixai_entry(pixai_model_dir))
     seen_model_ids: set[str] = {_PIXAI_MODEL_ID}
 
     for config_dir in _iter_model_config_dirs(models_roots):
@@ -221,9 +224,11 @@ def _sort_by_display_order(entries: list[ModelEntry]) -> list[ModelEntry]:
     return sorted(entries, key=lambda e: (order.get(e.model_id, len(order)), e.model_id))
 
 
-def get_model_entry(model_id: str, models_roots: Sequence[Path], pixai_model_dir: Path) -> ModelEntry | None:
+def get_model_entry(model_id: str, models_roots: Sequence[Path], pixai_model_dir: Path,
+                    *, include_missing_pixai: bool = True) -> ModelEntry | None:
     """Convenience lookup: returns the ModelEntry with the given model_id, or None."""
-    for entry in discover_models(models_roots, pixai_model_dir):
+    for entry in discover_models(models_roots, pixai_model_dir,
+                                  include_missing_pixai=include_missing_pixai):
         if entry.model_id == model_id:
             return entry
     return None

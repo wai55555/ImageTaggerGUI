@@ -22,16 +22,21 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from PIL import Image, ImageOps
 else:
+    # ライブラリごとに分けて拾う（ORTのDLL破損でNumPyまで巻き込まない）。
     try:
         import numpy as np
-        import onnxruntime as ort  # type: ignore
         from numpy.typing import NDArray
-        from PIL import Image, ImageOps
-    except ImportError:
+    except (ImportError, OSError):
         np = None  # type: ignore
         NDArray = None  # type: ignore
+    try:
+        from PIL import Image, ImageOps
+    except (ImportError, OSError):
         Image = None  # type: ignore
         ImageOps = None  # type: ignore
+    try:
+        import onnxruntime as ort  # type: ignore
+    except (ImportError, OSError):
         ort = None  # type: ignore
 
 from .providers import make_session
@@ -510,10 +515,10 @@ def discover_labels_csv(model_dir: Path, tags_csv: str | Path | None) -> Path | 
             return candidate
     return None
 
-def _sigmoid(x: NDArray[np.float_]) -> NDArray[np.float_]:
+def _sigmoid(x: NDArray[np.float64]) -> NDArray[np.float64]:
     return 1 / (1 + np.exp(-x))
 
-def _normalize_np_chw(x: NDArray[np.float32], mean: NDArray[np.float_], std: NDArray[np.float_]) -> NDArray[np.float32]:
+def _normalize_np_chw(x: NDArray[np.float32], mean, std) -> NDArray[np.float32]:
     x = x.astype(np.float32, copy=False)
     for c in range(3):
         x[c] = (x[c] - mean[c]) / std[c]
@@ -695,8 +700,8 @@ class OnnxTagger:
     # Kept as class constants (matching InferenceConfig's own defaults) purely so any
     # external code that still references OnnxTagger.INPUT_SIZE etc. keeps working.
     INPUT_SIZE = 448
-    MODEL_MEAN: NDArray[np.float_] = np.array([0.485, 0.456, 0.406])
-    MODEL_STD: NDArray[np.float_] = np.array([0.229, 0.224, 0.225])
+    MODEL_MEAN: NDArray[np.float64] = np.array([0.485, 0.456, 0.406])
+    MODEL_STD: NDArray[np.float64] = np.array([0.229, 0.224, 0.225])
     input_name: str
     output_name: str
     tags: list[TagMeta]
@@ -717,6 +722,8 @@ class OnnxTagger:
     get_string: GetString
     inference_config: InferenceConfig
 
+    model_id: str = ""
+
     def __init__(
         self,
         model_path: Path,
@@ -725,6 +732,7 @@ class OnnxTagger:
         inference_config: InferenceConfig | None = None,
         intra_op_num_threads: int = 0,
         onnx_device: str = "cpu",
+        base_dir: Path | None = None,
     ):
         self.get_string = get_string if get_string else _get_string
         self.inference_config = inference_config if inference_config is not None else InferenceConfig()
@@ -745,7 +753,7 @@ class OnnxTagger:
         if sess_options is not None:
             log_dbg(f"OnnxTagger: intra_op_num_threads capped at {sess_options.intra_op_num_threads} ([Behavior] onnx_threads)")
         self.session = make_session(model_path, sess_options=sess_options,
-                                    prefer=onnx_device, label="OnnxTagger")
+                                    prefer=onnx_device, base_dir=base_dir, label="OnnxTagger")
         log_dbg(self.get_string("TaggerCore", "Info_ONNX_Session_Created"))
         try:
             self.session_providers = list(self.session.get_providers() or [])
@@ -883,7 +891,7 @@ class OnnxTagger:
         if extra_inputs:
             input_feed.update(extra_inputs)
         outputs = self.session.run([self.output_name], input_feed) # type: ignore
-        output_array = np.asarray(outputs[0], dtype=np.float_)
+        output_array = np.asarray(outputs[0], dtype=np.float64)
         if self.inference_config.output_activation == "none":
             scores_batch = output_array
         else:
@@ -969,7 +977,7 @@ class OnnxTagger:
 
     def _predictions_for_row(
         self,
-        scores: NDArray[np.float_],
+        scores: NDArray[np.float64],
         threshold_by_category: NDArray[np.float64],
         limit_by_category: NDArray[np.float64],
         hard_cap: int,
@@ -1041,8 +1049,8 @@ class OnnxTagger:
     def _sort_candidates(
         self,
         candidate_index: NDArray[np.intp],
-        candidate_scores: NDArray[np.float_],
-    ) -> tuple[NDArray[np.intp], NDArray[np.float_]]:
+        candidate_scores: NDArray[np.float64],
+    ) -> tuple[NDArray[np.intp], NDArray[np.float64]]:
         """候補を「スコア降順 → タグ名昇順 → 元のタグ順」に並べる（REQ-1.4）。"""
         # スコア降順。同点は kind="stable" で元のタグ順が保たれる。
         order = np.argsort(-candidate_scores, kind="stable")
@@ -1060,7 +1068,7 @@ class OnnxTagger:
     def _take_within_caps(
         self,
         candidate_index: NDArray[np.intp],
-        candidate_scores: NDArray[np.float_],
+        candidate_scores: NDArray[np.float64],
         category_ids: NDArray[np.intp],
         limit_by_category: NDArray[np.float64],
         hard_cap: int,
@@ -1087,7 +1095,7 @@ class OnnxTagger:
 
     def _predictions_for_row_reference(
         self,
-        scores: NDArray[np.float_],
+        scores: NDArray[np.float64],
         threshold_by_category: NDArray[np.float64],
         limit_by_category: NDArray[np.float64],
         hard_cap: int,
@@ -1196,7 +1204,7 @@ class OnnxTagger:
             fixed_dim = _fixed(dim)
             if fixed_dim is not None and fixed_dim != cfg.input_size:
                 return "主入力の空間次元が固定値で input_size と一致しません"
-        dtype = getattr(main, "dtype", None)
+        dtype = getattr(main, "dtype", None) or getattr(main, "type", None)
         if dtype is not None and dtype != "tensor(float)":
             return "主入力の型が tensor(float) ではありません"
 
@@ -1218,7 +1226,7 @@ class OnnxTagger:
             if extra_fixed is not None and extra_fixed != fixed_batch:
                 return "追加入力のバッチ次元が固定バッチと一致しません"
             if name == "padding_mask":
-                edtype = getattr(extra, "dtype", None)
+                edtype = getattr(extra, "dtype", None) or getattr(extra, "type", None)
                 if edtype is not None and edtype != "tensor(bool)":
                     return "padding_mask の型が tensor(bool) ではありません"
                 if len(eshape) != 3:
@@ -1294,7 +1302,7 @@ class OnnxTagger:
         if extra_inputs:
             input_feed.update(extra_inputs)
         outputs = self.session.run([self.output_name], input_feed)  # type: ignore
-        return np.asarray(outputs[0], dtype=np.float_)
+        return np.asarray(outputs[0], dtype=np.float64)
 
     def _activate_scores(self, output_array):
         if self.inference_config.output_activation == "none":
@@ -1352,6 +1360,27 @@ class OnnxTagger:
 
 
 
+
+    def tag_image_file(self, image_path, thresholds=None, max_tags=None) -> TagResult:
+        """ファイル1枚をタグ付けする単体推論の公開形。
+
+        一括経路（prepare_one + infer_prepared）と同一の前処理を通す:
+        EXIF補正あり、alpha合成・resize・正規化はモデル設定どおり。
+        ファイルは前処理内で閉じ、遅延デコードを持ち出さない。
+        非対応モデルでは RuntimeError（理由文字列つき）を上げる。
+        読込失敗は元の例外をそのまま上げ、推論失敗も例外のまま伝播する
+        （一括経路のページ単位error化は呼び出し側の責務）。
+        低レベルな infer_batch は EXIF補正をしない点で意味論が異なるため、
+        ファイル単位の利用ではこちらを使うこと。
+        """
+        if getattr(self, "unsupported_reason", None):
+            raise RuntimeError(self.unsupported_reason)
+        item = self.prepare_one(image_path)
+        if item.error_kind is not None:
+            raise item.error if item.error is not None else RuntimeError(
+                f"failed to prepare image: {image_path}")
+        return self.infer_prepared(
+            [item], thresholds=thresholds, max_tags=max_tags)[0]
 
 _INFERENCE_ACTIVATIONS = ("sigmoid", "none")
 _INFERENCE_LAYOUTS = ("nchw", "nhwc")
@@ -1526,25 +1555,55 @@ def model_default_limit(ui_cfg: dict, category: str) -> int:
     return int(_FALLBACK_LIMITS.get(category, 0))
 
 
-def seed_thresholds_limits(ui_cfg: dict, categories=None) -> tuple[dict[str, float], dict[str, int]]:
+def seed_thresholds_limits(ui_cfg: dict, categories=None, *, as_enum: bool = False):
     """モデルの宣言カテゴリについて、カテゴリ別 thresholds/limits のシード値を返す。
 
-    未宣言カテゴリは返さない。categories を省略した場合は ui_cfg の
-    "categories"（欠落時は general/character）を使う。値の遮断は呼び出し側
-    （setup_tagger_from_settings）の責務。
+    未宣言カテゴリは返さず、遮断は thresholds_limits_for_tagger 側に委ねる。
+    as_enum=True の場合は TagCategory キーで返す（そのまま推論へ渡せる形）。
     """
     cats = list(ui_cfg.get("categories", ["general", "character"])) if categories is None else list(categories)
-    thresholds: dict[str, float] = {}
-    limits: dict[str, int] = {}
+    thresholds: dict = {}
+    limits: dict = {}
     for category in cats:
         if not isinstance(category, str):
             continue
-        thresholds[category] = model_default_threshold(ui_cfg, category)
-        limits[category] = model_default_limit(ui_cfg, category)
+        key = CATEGORY_NAME_TO_ENUM.get(category) if as_enum else category
+        if as_enum and key is None:
+            continue
+        thresholds[key] = model_default_threshold(ui_cfg, category)
+        limits[key] = model_default_limit(ui_cfg, category)
     return thresholds, limits
 
 
+def thresholds_limits_for_tagger(ui_cfg: dict, user_thresholds=None, user_limits=None):
+    """宣言カテゴリだけを有効化し、他は遮断した TagCategory キーの閾値/上限を作る。
 
+    user_thresholds/user_limits は文字列キーでも TagCategory キーでもよい
+    （seed_thresholds_limits の戻り値をそのまま渡せる）。未宣言カテゴリは
+    閾値1.1・上限0で遮断する（渡さないと一般閾値へ落ちて無言で漏れるため）。
+    """
+    def _get(mapping, name, cat):
+        if not mapping:
+            return None
+        if name in mapping:
+            return mapping[name]
+        if cat in mapping:
+            return mapping[cat]
+        return None
+
+    thresholds: dict[TagCategory, float] = {cat: 1.1 for cat in TagCategory}
+    limits: dict[TagCategory, int] = {cat: 0 for cat in TagCategory}
+    for name in ui_cfg.get("categories", ["general", "character"]):
+        cat = CATEGORY_NAME_TO_ENUM.get(name) if isinstance(name, str) else None
+        if cat is None:
+            continue
+        tv = _get(user_thresholds, name, cat)
+        if tv is not None:
+            thresholds[cat] = float(tv)
+        lv = _get(user_limits, name, cat)
+        if lv is not None:
+            limits[cat] = int(lv)
+    return thresholds, limits
 
 def filter_tags_by_solo_rule(
     tag_result: TagResult,

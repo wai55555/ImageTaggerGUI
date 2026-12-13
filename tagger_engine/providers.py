@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 else:
     try:
         import onnxruntime as ort  # type: ignore
-    except ImportError:
+    except (ImportError, OSError):
         ort = None
 
 
@@ -188,7 +188,7 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
             if not isinstance(entry, dict):
                 return None
             name = entry.get("name")
-            if not _is_safe_filename(name):
+            if not isinstance(name, str) or not _is_safe_filename(name):
                 return None
             try:
                 if not (root / name).is_file():
@@ -407,7 +407,7 @@ def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> None:
         if entry.get("location") != "capi":
             continue
         name = entry.get("name")
-        if not _is_safe_filename(name):
+        if not isinstance(name, str) or not _is_safe_filename(name):
             # Defense in depth: `_read_ready_files` already rejects unsafe names
             # before this is ever called with a live manifest, but this function
             # takes a bare `files` list and shouldn't trust it on its own (cubic

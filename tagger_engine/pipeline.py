@@ -17,7 +17,6 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from .providers import classify_provider
 from .core import (
     PreparedItem,
     TagResult,
@@ -26,6 +25,7 @@ from .core import (
     log_dbg,
     resolve_batch_workers,
 )
+from .providers import classify_provider
 
 PROGRESS_SIGNAL_BUDGET = 200
 
@@ -54,7 +54,8 @@ class ItemStatus:
     """1ページ分の最終状態。status は success 系と区別できる語彙で返す。"""
     index: int
     path: Path
-    status: str  # written / unchanged / corrupt / error / skipped / cancelled
+    status: str  # written / unchanged / corrupt / error / skipped_duplicate / skipped_existing / cancelled
+    reason: str = ""
 
 
 @dataclass
@@ -69,6 +70,8 @@ class PipelineResult:
     unchanged: int = 0
     errors: int = 0
     stopped_at: int | None = None
+    effective_batch: int = 0
+    effective_workers: int = 0
 
     @property
     def appended(self) -> int:
@@ -77,7 +80,21 @@ class PipelineResult:
 
 @dataclass
 class PipelineHooks:
-    """呼び出し側が注入する結線。書込・ダイアログ・既存判定はアプリ側の責務。"""
+    """呼び出し側が注入する結線。書込・ダイアログ・既存判定はアプリ側の責務。
+
+    フック契約:
+    - 全フックはコーディネータスレッドから直列に呼ばれる（スレッドセーフな
+      共有状態は呼び出し側の責務。エンジン内部状態は触らないこと）。
+    - ``write_fn(ctx, tag_result, account)`` は書込完了後に ``account(change)``
+      を最大1回呼んでよい（二重呼出しは無視される）。戻り値の kind は
+      "written" / "unchanged" / "error" のいずれか。未知の kind は error 扱い。
+      通常の例外はその1件の error として会計される（MemoryError と
+      BaseException は致命的経路へ伝播する）。
+    - ``progress_cb`` は最終処分後に予算間引きで呼ばれる（コーディネータ
+      スレッド）。例外は致命的として伝播するが、計上済み件は二重計上しない。
+    - ``resolve_ask_fn`` は ASK flush 時点でのみ呼ばれる。戻り値は
+      "skip" / "overwrite" / "append"。
+    """
     output_path_for: Callable[[Path], Path]
     relative_path_for: Callable[[Path], Any]
     exists_fn: Callable[[Path], bool]
@@ -224,7 +241,9 @@ class _TaggingPipeline:
         self.stop_logged = False
         self._any_inference_success = False
         self._accounted_written: set[int] = set()
+        self._accounted_finalized: set[int] = set()
         self.inference_disabled_reason = unsupported_reason
+        self.inference_disabled: bool = bool(unsupported_reason)
         self.fixed_dim = getattr(tagger, "input_batch_dim", None)
         if not isinstance(self.fixed_dim, int) or isinstance(self.fixed_dim, bool) or self.fixed_dim <= 0:
             self.fixed_dim = None
@@ -256,6 +275,8 @@ class _TaggingPipeline:
             )
         self.base_batch = self.fixed_dim if self.fixed_dim else resolved_batch
         self.workers = resolved_workers
+        self.result.effective_batch = self.base_batch
+        self.result.effective_workers = self.workers
         self.cap = self.base_batch
         self.byte_cap = max(128 * 1024 * 1024, self.base_batch * self.item_bytes_estimate)
         self.window_cap = self.base_batch * 2
@@ -280,6 +301,13 @@ class _TaggingPipeline:
     def _output_for(self, path: Path) -> Path:
         return self.hooks.output_path_for(path)
 
+    def _msg(self, key: str, plain: str, **kw) -> str:
+        # ローカライズが注入されていれば従来キーで、なければ素の英語文で出す
+        # （エンジン単体ではアプリの言語キーを前提にしない）。
+        if self.hooks.localize:
+            return self.hooks.localize("TaggerCore", key, **kw)
+        return plain.format(**kw) if kw else plain
+
     def _log_gui(self, message: str, color: str = "black") -> None:
         if self.log_gui_cb:
             self.log_gui_cb(message, color)
@@ -293,8 +321,8 @@ class _TaggingPipeline:
     def _emit_stop_once(self) -> None:
         if not self.stop_logged:
             self.stop_logged = True
-            self._log_gui(self.get_string_fn("TaggerCore", "Tagging_Process_Aborted_By_User"), "red")
-            log_dbg(self.get_string_fn("TaggerCore", "Tagging_Process_Aborted_By_User_Debug"))
+            self._log_gui(self._msg("Tagging_Process_Aborted_By_User", "Tagging process aborted by user"), "red")
+            log_dbg(self._msg("Tagging_Process_Aborted_By_User_Debug", "Tagging process aborted by user (debug)"))
 
     def _mark_failed(self, path: Path) -> None:
         if path in self.seen_failed:
@@ -319,26 +347,31 @@ class _TaggingPipeline:
         self.reserved_bytes -= amount
 
     # --- 最終処分 ---------------------------------------------------------
-    def _record_status(self, idx: int, status: str) -> None:
-        self.result.items.append(ItemStatus(index=idx, path=self.image_paths[idx], status=status))
+    def _record_status(self, idx: int, status: str, reason: str = "") -> None:
+        self.result.items.append(ItemStatus(index=idx, path=self.image_paths[idx], status=status, reason=reason))
 
     def _finalize_disposition(self, idx: int, *, emit_progress: bool = True) -> None:
         self.answered_single.discard(idx)
+        # ログ例外で中断しても再計上しないための印（計上はこの後の分岐で行う）。
+        self._accounted_finalized.add(idx)
         kind, ctx, payload = self.dispositions.pop(idx)
         current_index_str = self._index_str(ctx)
         if kind == "duplicate":
             self.result.skipped += 1
-            self._record_status(idx, "skipped")
+            self._record_status(idx, "skipped_duplicate",
+                                reason=f"duplicate of index {self.duplicates.get(idx)}")
             log_dbg(f"tagging: {ctx.image_path} shares {ctx.output_path.name} with an "
                     f"earlier image in this batch; skipping it.")
-            self._log_gui(self.get_string_fn(
-                "TaggerCore", "Tag_Skipped_Duplicate_Output",
+            self._log_gui(self._msg(
+                "Tag_Skipped_Duplicate_Output",
+                "skipped duplicate output {output_path_name} at {current_index_str}",
                 current_index_str=current_index_str, output_path_name=ctx.output_path.name), "orange")
         elif kind == "existing_skip":
             self.result.skipped += 1
-            self._record_status(idx, "skipped")
-            log_dbg(self.get_string_fn(
-                "TaggerCore", "Tag_Output_Skipped_Existing_File",
+            self._record_status(idx, "skipped_existing", reason="existing txt")
+            log_dbg(self._msg(
+                "Tag_Output_Skipped_Existing_File",
+                "skipped existing file at {current_index_str}: {relative_path}",
                 current_index_str=current_index_str, relative_path=str(ctx.relative_path)))
         else:  # error
             self.result.errors += 1
@@ -350,20 +383,28 @@ class _TaggingPipeline:
                 self._add_prep_stats(prep)
             cause = payload.get("cause") if isinstance(payload, dict) else None
             if cause is not None and prep is not None and prep.error_kind == "load":
-                log_dbg(self.get_string_fn(
-                    "TaggerCore", "Image_Load_Failed", current_index_str=current_index_str,
+                log_dbg(self._msg(
+                    "Image_Load_Failed",
+                    "image load failed at {current_index_str}: {relative_path} ({type_e_name}: {e})",
+                    current_index_str=current_index_str,
                     relative_path=str(ctx.relative_path), type_e_name=type(cause).__name__, e=str(cause)))
-                self._log_gui(self.get_string_fn(
-                    "TaggerCore", "Image_Load_Failed_Short", current_index_str=current_index_str,
+                self._log_gui(self._msg(
+                    "Image_Load_Failed_Short",
+                    "failed to load {relative_path_name} at {current_index_str}",
+                    current_index_str=current_index_str,
                     relative_path_name=ctx.relative_path.name), "red")
             else:
-                log_dbg(self.get_string_fn(
-                    "TaggerCore", "Tag_Inference_Failed", current_index_str=current_index_str,
+                log_dbg(self._msg(
+                    "Tag_Inference_Failed",
+                    "inference failed at {current_index_str}: {relative_path} ({type_e_name}: {e})",
+                    current_index_str=current_index_str,
                     relative_path=str(ctx.relative_path),
                     type_e_name=type(cause).__name__ if cause else "RuntimeError",
                     e=str(cause) if cause else "inference unavailable"))
-                self._log_gui(self.get_string_fn(
-                    "TaggerCore", "Tag_Inference_Failed_Short", current_index_str=current_index_str,
+                self._log_gui(self._msg(
+                    "Tag_Inference_Failed_Short",
+                    "inference failed for {relative_path_name} at {current_index_str}",
+                    current_index_str=current_index_str,
                     relative_path_name=ctx.relative_path.name), "red")
         self._release_reservation(idx)
         self.head = idx + 1
@@ -385,6 +426,8 @@ class _TaggingPipeline:
         elif outcome.kind == "unchanged":
             self.result.unchanged += 1
             self._record_status(idx, "unchanged")
+        elif outcome.kind == "error" and idx in self._accounted_written:
+            self._record_status(idx, "written")
         elif outcome.kind == "error":
             self._record_status(idx, "error")
             self.result.errors += 1
@@ -395,6 +438,9 @@ class _TaggingPipeline:
 
     def _on_written_account(self, idx: int, change) -> None:
         # 書込直後（成功ログ・進捗より先）に結果とカウンタを確定させる。
+        # account コールバックは1件につき最大1回だけ効く（二重呼出しは無視）。
+        if idx in self._accounted_written:
+            return
         self.result.written += 1
         self.result.changes.append(change)
         if self.hooks.on_accounted is not None:
@@ -407,7 +453,17 @@ class _TaggingPipeline:
         try:
             kind, change = self.hooks.write_fn(
                 ctx, tag_result, lambda ch: self._on_written_account(idx, ch))
+            if kind not in ("written", "unchanged", "error"):
+                log_dbg(f"onnx pipeline: write_fn returned unknown kind {kind!r} for index {idx}; treating as error")
+                kind, change = "error", None
             return _WriteOutcome(kind=kind, change=change)
+        except MemoryError:
+            raise
+        except Exception as write_error:
+            # 書込側の想定外例外はその1件のerrorとして会計し、全体は止めない。
+            # （MemoryError と BaseException は致命的経路へそのまま伝播する。）
+            log_dbg(f"onnx pipeline: write_fn failed for index {idx}: {write_error!r}")
+            return _WriteOutcome(kind="error", change=None)
         finally:
             if self.stats is not None:
                 self.stats['write_s'] = float(self.stats.get('write_s', 0.0)) + (perf_counter() - write_start)
@@ -435,17 +491,19 @@ class _TaggingPipeline:
                 if self.mode == "ask" and self.hooks.resolve_ask_fn is None:
                     self.dispositions[idx] = ("existing_skip", ctx, None)
                     return "existing"
-                if self.inference_disabled_reason:
+                if self.inference_disabled:
                     self.dispositions[idx] = ("error", ctx, {"cause": RuntimeError(str(self.inference_disabled_reason)), "prep": None})
                     return "error"
-                if self.hooks.ask_target_fn is not None and self.hooks.ask_target_fn(ctx.output_path):
+                if (self.hooks.resolve_ask_fn is not None
+                        and self.hooks.ask_target_fn is not None
+                        and self.hooks.ask_target_fn(ctx.output_path)):
                     return "ask"
             ctx.decision = (
                 "overwrite" if self.mode == "overwrite"
                 else "append" if self.mode == "append"
                 else None
             )
-            if self.inference_disabled_reason:
+            if self.inference_disabled:
                 self.dispositions[idx] = ("error", ctx, {"cause": RuntimeError(str(self.inference_disabled_reason)), "prep": None})
                 return "error"
             return "eligible"
@@ -580,6 +638,18 @@ class _TaggingPipeline:
             if self.stats is not None:
                 self.stats['inference_s'] = float(self.stats.get('inference_s', 0.0)) + infer_s
                 self.stats['inference_errors'] = int(self.stats.get('inference_errors', 0)) + 1
+            if (not self._any_inference_success
+                    and getattr(self.tagger, "_has_unconfigured_session_inputs", False)
+                    and (self.fixed_dim or len(batch) == 1)):
+                reason = "生成対象外の必須セッション入力があり推論できません"
+                if getattr(self.tagger, "unsupported_reason", None) is None:
+                    try:
+                        self.tagger.unsupported_reason = reason
+                    except Exception as _set_error:
+                        log_dbg(f"onnx pipeline: could not set unsupported_reason on tagger: {_set_error!r}")
+                if self.stats is not None:
+                    self.stats['final_cap'] = 0
+                raise _PipelineUnsupportedNow(batch, e, reason) from e
             if self.fixed_dim:
                 for _item in items:
                     self._add_prep_stats(_item)
@@ -643,6 +713,12 @@ class _TaggingPipeline:
         if self._stopped():
             raise _PipelineStop()
         self.ask_pending = None
+        if not self.hooks.exists_fn(ctx.output_path):
+            # flush 直前に既存txtが消えていれば、ダイアログを出さず適格として扱う。
+            ctx.decision = "overwrite"
+            self.answered_single.add(idx)
+            self.pending_submit.append(idx)
+            return
         decision = self.hooks.resolve_ask_fn(ctx.output_path)  # 例外は致命的として伝播
         if decision == "skip":
             self.dispositions[idx] = ("existing_skip", ctx, None)
@@ -682,13 +758,13 @@ class _TaggingPipeline:
             output_path = self._output_for(self.image_paths[idx])
             if self.mode == "skip" and self.hooks.exists_fn(output_path):
                 self.result.skipped += 1
-                self._record_status(idx, "skipped")
+                self._record_status(idx, "skipped_existing", reason="existing txt")
                 self.head = idx + 1
                 continue
             if (self.mode == "ask" and self.hooks.resolve_ask_fn is None
                     and self.hooks.exists_fn(output_path)):
                 self.result.skipped += 1
-                self._record_status(idx, "skipped")
+                self._record_status(idx, "skipped_existing", reason="existing txt")
                 self.head = idx + 1
                 continue
             self.result.errors += 1
@@ -710,6 +786,9 @@ class _TaggingPipeline:
             idx = self.head
             if idx in self._accounted_written:
                 # 書込直後に計上済み（ログ例外等で中断した件）。二重計上しない。
+                self.head = idx + 1
+                continue
+            if idx in self._accounted_finalized and idx not in self.dispositions:
                 self.head = idx + 1
                 continue
             if idx in self.dispositions:
@@ -770,7 +849,7 @@ class _TaggingPipeline:
                     break
                 if self.elig_ptr - self.head >= self.gap_cap:
                     break
-                if not self._window_allows() and not self.inference_disabled_reason:
+                if not self._window_allows() and not self.inference_disabled:
                     break
                 if self._stopped():
                     raise _PipelineStop()
@@ -837,7 +916,8 @@ def _pipeline_errorize_remaining(pipeline, batch_indices, cause, disabled_reason
     適格判定は最後まで通常どおり行い（重複・既存SKIPは skipped）、
     ASK 対象分はダイアログを出さず error とする。
     """
-    pipeline.inference_disabled_reason = disabled_reason
+    pipeline.inference_disabled = True
+    pipeline.inference_disabled_reason = disabled_reason or "inference failed"
     for idx in batch_indices:
         if idx >= pipeline.head and idx not in pipeline.dispositions:
             prep = pipeline.prepared.pop(idx, None)
@@ -914,11 +994,29 @@ def run_tagging(
             pipeline.run()
             return pipeline.result
         except _PipelineFixedFailure as fixed:
-            _pipeline_errorize_remaining(pipeline, fixed.batch_indices, fixed.cause, str(fixed.cause))
+            try:
+                _pipeline_errorize_remaining(pipeline, fixed.batch_indices, fixed.cause, str(fixed.cause))
+            except BaseException:
+                try:
+                    pipeline._fatal_cleanup()
+                finally:
+                    if pipeline.executor is not None:
+                        pipeline.executor.shutdown(wait=True, cancel_futures=True)
+                        pipeline.executor = None
+                raise
             return pipeline.result
         except _PipelineUnsupportedNow as unsupported_now:
-            _pipeline_errorize_remaining(
-                pipeline, unsupported_now.batch_indices, unsupported_now.cause, unsupported_now.reason)
+            try:
+                _pipeline_errorize_remaining(
+                    pipeline, unsupported_now.batch_indices, unsupported_now.cause, unsupported_now.reason)
+            except BaseException:
+                try:
+                    pipeline._fatal_cleanup()
+                finally:
+                    if pipeline.executor is not None:
+                        pipeline.executor.shutdown(wait=True, cancel_futures=True)
+                        pipeline.executor = None
+                raise
             return pipeline.result
         except BaseException:
             try:
@@ -944,7 +1042,7 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
     from .text_io import long_path_str as _lps
 
     total = len(image_paths)
-    result = PipelineResult(total=total)
+    result = PipelineResult(total=total, effective_batch=1, effective_workers=1)
     seen: set[Path] = set(failed_paths or ())
 
     def _mark_failed(path):
@@ -1006,7 +1104,7 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                     if hooks.on_accounted is not None:
                         hooks.on_accounted(change)
 
-                kind, change = hooks.write_fn(ctx, tag_result, _account)
+                kind, _change = hooks.write_fn(ctx, tag_result, _account)
                 if kind == "written":
                     result.written += 1
                     result.items.append(ItemStatus(index=idx, path=path, status="written"))
@@ -1020,3 +1118,72 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
         if progress_cb and ((idx + 1) % step == 0 or idx == total - 1):
             progress_cb(idx + 1, total)
     return result
+
+
+@dataclass
+class TaggingResults:
+    """結果列を返す入口（collect_tag_results）の戻り値。"""
+    results: list = field(default_factory=list)  # 入力順の TagResult|None
+    statuses: list = field(default_factory=list)  # ItemStatus 列（入力順）
+    failed: list = field(default_factory=list)
+    written: int = 0
+    skipped: int = 0
+    unchanged: int = 0
+    errors: int = 0
+    stopped_at: int | None = None
+    effective_batch: int = 0
+    effective_workers: int = 0
+
+
+def collect_tag_results(
+    tagger,
+    image_paths,
+    *,
+    thresholds=None,
+    max_tags=None,
+    batch_setting: int = 0,
+    workers_setting: int = 0,
+    onnx_threads_setting: int = 0,
+    progress_cb=None,
+    stop_checker=None,
+    failed_paths=None,
+    stats=None,
+) -> TaggingResults:
+    """txt 書出しを前提としない一括タグ付け（結果列を返す入口）。
+
+    入力順の TagResult 列（失敗・スキップ・キャンセルは None）と
+    ページ単位の状態を返す。重複判定は入力キー（パス自体）基準のため、
+    同名で拡張子違いの入力も欠落しない。既存ファイルの扱いは行わない
+    （mode="overwrite" 固定で exists 判定も行わない）。
+    """
+    captured: dict[int, TagResult] = {}
+
+    def _write(ctx, tag_result, account):
+        captured[ctx.index] = tag_result
+        account(tag_result)
+        return "written", tag_result
+
+    hooks = PipelineHooks(
+        output_path_for=lambda p: Path(p),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=lambda p: False,
+        write_fn=_write,
+        mode="overwrite",
+    )
+    result = run_tagging(
+        tagger, list(image_paths), thresholds=thresholds, max_tags=max_tags,
+        batch_setting=batch_setting, workers_setting=workers_setting,
+        onnx_threads_setting=onnx_threads_setting, hooks=hooks,
+        progress_cb=progress_cb, stop_checker=stop_checker,
+        failed_paths=failed_paths, stats=stats,
+    )
+    return TaggingResults(
+        results=[captured.get(i) for i in range(len(list(image_paths)))],
+        statuses=list(result.items),
+        failed=list(result.failed),
+        written=result.written, skipped=result.skipped,
+        unchanged=result.unchanged, errors=result.errors,
+        stopped_at=result.stopped_at,
+        effective_batch=result.effective_batch,
+        effective_workers=result.effective_workers,
+    )
