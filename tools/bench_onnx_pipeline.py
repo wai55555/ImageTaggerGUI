@@ -936,6 +936,15 @@ def _run_child(args_list: list[str], timeout_s: float | None) -> dict | None:
             "stderr_tail": (proc.stderr or "")[-500:]}
 
 
+def _write_checkpoint(out_path, payload) -> None:
+    if not out_path:
+        return
+    try:
+        Path(out_path).write_text(json.dumps(payload, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _child_argv(mode, model_id, images_dir, provider, batch, workers, onnx_threads, warmup_images, repeat=1):
     return [
         str(Path(__file__).resolve()), "--child", "--mode", mode,
@@ -1020,6 +1029,14 @@ def run_matrix(args) -> dict:
     plan = plan_reductions(legacy_rep_seconds, repeats, conditions)
     planned = plan["conditions"]
     repeats = int(plan["repeat"])
+    raw_records: list[dict] = []
+    _write_checkpoint(getattr(args, "out", None), {
+        "stage": "legacy_done", "env": env, "fixture": fixture_meta,
+        "legacy": {f"{k[0]}|{k[1]}": {kk: vv for kk, vv in v.items() if kk not in ("reps", "hashes_rep1")} for k, v in legacy_agg.items()},
+        "legacy_hashes_rep1": {f"{k[0]}|{k[1]}": v.get("hashes_rep1", {}) for k, v in legacy_agg.items()},
+        "plan": {"repeat": repeats, "reductions": plan["reductions"], "planned": len(planned)},
+        "raw_records": raw_records,
+    })
 
     # マトリクス実行（反復はラウンドロビン順）。
     groups: dict = {}
@@ -1044,6 +1061,11 @@ def run_matrix(args) -> dict:
             groups.setdefault(key, {}).setdefault((cond["batch"], cond["workers"]), {"reps": [], "hashes": []})
             slot = groups[key][(cond["batch"], cond["workers"])]
             slot["reps"].append(rec)
+            raw_records.append({"cond": {**cond, "rep": rep_index}, "record": rec})
+            _write_checkpoint(getattr(args, "out", None), {
+                "stage": "matrix_partial", "raw_records": raw_records,
+                "completed": len(raw_records), "planned_total": len(planned) * repeats,
+            })
             if rec.get("hashes") and len(slot["hashes"]) == 0:
                 slot["hashes"] = rec["hashes"]
 
