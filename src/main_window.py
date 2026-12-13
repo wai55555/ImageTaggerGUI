@@ -416,6 +416,24 @@ class MainWindow(QMainWindow):
         self._tag_button_min_width = 100
         self._tag_button_min_height = 25
 
+    def _report_runtime_prepare_failure(self) -> None:
+        """起動入口の prepare_runtime 失敗理由を GUI ログに出す。
+
+        入口時点ではログ注入前で理由が debug ログにしか残らなかったため、
+        記録された理由（``prepare_failure_reason``）を起動直後の GUI ログで
+        知らせる。CPU で動き続けること自体は従来どおり（起動は止めない）。
+        """
+        try:
+            import onnx_providers
+        except ImportError:
+            return
+        reason = onnx_providers.prepare_failure_reason()
+        if not reason:
+            return
+        write_debug_log(f"runtime prepare failed: {reason}")
+        self.update_log(self.locale_manager.get_string(
+            "Gpu", "Runtime_Fallback_Log", reason=reason), "orange")
+
     def _report_storage_location(self) -> None:
         """REQ-9.4 / U-5: 設定・ログの保存先が exe 隣か退避先かを 1 行で知らせる。"""
         write_debug_log(
@@ -439,6 +457,7 @@ class MainWindow(QMainWindow):
     def initial_load(self):
         """Performs the initial loading of images and tags after the main window is shown."""
         self._report_storage_location()
+        self._report_runtime_prepare_failure()
         self._report_vlm_config_problems()
         # REQ-8: capture the stamp BEFORE loading. If a clone changes while the map is
         # being read, the post-load state must not be recorded as "already applied" -
@@ -1134,14 +1153,23 @@ class MainWindow(QMainWindow):
         右端にあるチェックボックスで、GPUが実際に使える（ビルド対応＋コンポーネント
         導入済み）場合のみ表示される（ui_main_window._create_input_group）。
 
-        ONで`cuda`、OFFで`cpu`を`config.ini [Behavior] onnx_device`に書く。GPU DLLは
+        ONでその種別（cuda/directml。種別はチェックボックスの gpu_kind プロパティ、
+        無ければ現在の設定値）で、OFFで`cpu`を`config.ini [Behavior] onnx_device`に書く。
         起動時に既にプロセスへpreload済みなので、次回のタグ付け実行から即座に反映
         される（アプリ再起動が要るのはGPUコンポーネントの初回導入直後だけ）。
         `auto`のまま一度もこのチェックボックスに触れていないユーザーの設定は、
         toggled シグナルが発火しない限り上書きしない（ui_main_window 側で
         setChecked() を toggled.connect() より先に呼んでいるのはこのため）。"""
         checked = bool(checked)
-        new_device = "cuda" if checked else "cpu"
+        kind = ""
+        try:
+            kind = str(self.use_gpu_check.property("gpu_kind") or "")
+        except RuntimeError:
+            kind = ""
+        if kind not in ("cuda", "directml"):
+            current = str(self.settings.behavior.onnx_device or "").lower()
+            kind = current if current in ("cuda", "directml") else "cuda"
+        new_device = kind if checked else "cpu"
         if new_device == self.settings.behavior.onnx_device:
             return
         self.settings.behavior.onnx_device = new_device

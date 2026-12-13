@@ -25,12 +25,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from onnx_providers import capi_dir, gpu_runtime_dir
+from onnx_providers import _ORT_DEFAULT as _ORT_SENTINEL
+from onnx_providers import _backup_usable, capi_dir, gpu_runtime_dir
 from utils import calculate_sha256, log_dbg
 
 SCHEMA = 1
 COMPONENT_SPEC_NAME = "gpu_components.json"
 _MANIFEST_NAME = "manifest.json"
+_PENDING_UNINSTALL_NAME = "uninstall_pending.json"
 _STAGING_DIRNAME = ".staging"
 # SHA-256 欄がこの値なら「未確定」（Windows 実機でリリース時に埋める）。検証をスキップする。
 SHA_PLACEHOLDER_PREFIX = "TODO"
@@ -242,6 +244,15 @@ class GpuRuntimeInstaller:
 
         kind を渡した場合はその種別のファイルだけを消し、他種別の
         コンポーネントとmanifestエントリを残す。kind=None は従来どおり全体を消す。
+
+        稼働中にロード済みのコア（DirectML版 onnxruntime.dll 等）は unlink
+        できない。この場合に manifest だけ消すと「いつ復元すべきか」を示す
+        記録ごと消えて孤児化するため、失敗したファイルと対象種別を
+        ``uninstall_pending.json`` に残し、後始末（原本復元＋ファイル削除＋
+        manifest更新）を次回起動の ``prepare_runtime`` に委ねる。その間
+        manifestとgpu_runtime/側ファイルは残す（再ミラーで上書きされないよう
+        prepare側が先に保留を処理する）。なお .bak は版スタンプ付きで、現在と
+        同じ版の原本だと保証できる場合にだけ復元する（古い .bak で ORTを壊さない）。
         """
         capi_names: list[str] = []
         manifest = self._root / _MANIFEST_NAME
@@ -252,7 +263,8 @@ class GpuRuntimeInstaller:
                 data = loaded
         except (OSError, ValueError):
             data = {}
-        kinds_data: dict = data.get("kinds") if isinstance(data.get("kinds"), dict) else {}
+        _kinds = data.get("kinds")
+        kinds_data: dict = _kinds if isinstance(_kinds, dict) else {}
         target_files: list[dict] = []
         if kind is None:
             seen_names: set[str] = set()
@@ -276,6 +288,7 @@ class GpuRuntimeInstaller:
                 return
         capi_names = [e["name"] for e in target_files
                       if e.get("location") == "capi" and e.get("name")]
+        failed: list[str] = []
         if self._capi is not None:
             for name in capi_names:
                 if not _is_safe_filename(name):
@@ -296,12 +309,53 @@ class GpuRuntimeInstaller:
                         if not ours:
                             log_dbg(f"gpu_runtime: {name} was replaced by something else; leaving it")
                             continue
+                        # 復元する .bak が現行版の原本だと保証できない場合は、
+                        # 消してから詰むより「触らない＋保留」を選ぶ。
+                        if backup.is_file() and not _backup_usable(
+                                backup, self.ort_module if self.ort_module is not None else _ORT_SENTINEL):
+                            log_dbg(f"gpu_runtime: backup for {name} is stale/unstamped; "
+                                    "deferring uninstall to next launch")
+                            failed.append(name)
+                            continue
                         dst.unlink(missing_ok=True)
                     if backup.is_file():
                         os.replace(backup, dst)
+                        stamp = backup.with_name(backup.name + ".version")
+                        try:
+                            stamp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                         log_dbg(f"gpu_runtime: restored the pre-existing {name} from backup")
                 except OSError as exc:
                     log_dbg(f"gpu_runtime: could not restore {name} ({exc!r})")
+                    failed.append(name)
+        if failed:
+            # 後始末は次回起動（prepare_runtime冒頭）へ委ねる。manifestと
+            # gpu_runtime/側ファイルは残し、記録（marker）だけを置く。
+            payload = {
+                "kind": kind,
+                "files": [e["name"] for e in target_files
+                          if isinstance(e.get("name"), str) and _is_safe_filename(e["name"])],
+                "capi": failed,
+            }
+            try:
+                self._root.mkdir(parents=True, exist_ok=True)
+                tmp = self._root / (_PENDING_UNINSTALL_NAME + ".part")
+                tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                os.replace(tmp, self._root / _PENDING_UNINSTALL_NAME)
+            except OSError as exc:
+                log_dbg(f"gpu_runtime: could not record pending uninstall ({exc!r})")
+            log_dbg(f"gpu_runtime: uninstall deferred for {failed}; will finish on next launch")
+            return
+        # 失敗が無かった分だけ、従来どおり後始末する。復元/削除済みファイルの
+        # スタンプ残骸があれば消す。
+        for name in capi_names:
+            if _is_safe_filename(name) and self._capi is not None:
+                stamp = self._capi / (name + ".bak.version")
+                try:
+                    stamp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if kind is None:
             shutil.rmtree(self._root, ignore_errors=True)
             return

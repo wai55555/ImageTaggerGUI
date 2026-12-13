@@ -63,18 +63,13 @@ class StartupPrompts:
             import gpu_runtime
             import onnx_providers
 
-            # 振り分け: 明示指定を優先し、自動では NVIDIA 実機確認を先に見る
-            # （既存のCUDA誘導とモック互換を保つ）。それ以外は列挙で決める。
-            # 明示directmlでは列挙に依らず提案する（判定失敗時もDirectML側）。
-            if beh.onnx_device == "directml":
-                kind = "directml"
-            elif beh.onnx_device == "cuda" or onnx_providers.has_nvidia_gpu():
-                kind = "cuda"
-            else:
-                kind = onnx_providers.prompt_kind_for_device(
-                    "auto", onnx_providers.enumerate_gpu_vendor_ids(), has_nvidia=False)
-                if kind is None:
-                    return
+            # 判定はセッション側と同一の prompt_kind_for_device に一本化する
+            # （明示指定はその種別、auto は NVIDIA 実機確認→列挙の順）。
+            kind = onnx_providers.prompt_kind_for_device(
+                beh.onnx_device, onnx_providers.enumerate_gpu_vendor_ids(),
+                has_nvidia=onnx_providers.has_nvidia_gpu())
+            if kind is None:
+                return
             if kind == "cuda":
                 if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
                     return  # this build has no CUDA support -> nothing to offer
@@ -91,7 +86,9 @@ class StartupPrompts:
                         return  # GPUアダプタの証拠なし（列挙失敗含む）-> 提案しない
             # dismissed suppresses the prompt, except when a partly-installed gpu_runtime/
             # is sitting there broken (crashed download etc.) - offer to repair it once.
-            partial = onnx_providers.gpu_runtime_dir().exists()
+            # 種別ごとに判定する: 他種別が正常でもその種別が未導入なだけなら壊れていないし、
+            # 逆に他種別の壊れで正常な種別まで巻き込まない。
+            partial = onnx_providers.gpu_runtime_partial(kind=kind)
             if beh.gpu_setup_prompt != "ask" and not partial:
                 return
             spec = gpu_runtime.load_component_spec()
@@ -130,10 +127,10 @@ class StartupPrompts:
                 # (CodeRabbit review, PR #21). `gpu_runtime` was already imported
                 # above (same function scope).
                 try:
-                    gpu_runtime.GpuRuntimeInstaller().uninstall()
+                    gpu_runtime.GpuRuntimeInstaller().uninstall(kind=kind)
                 except Exception as exc:  # noqa: BLE001
                     write_debug_log(f"_maybe_prompt_gpu_setup: could not clear broken gpu_runtime/ ({exc!r})")
-                if onnx_providers.gpu_runtime_dir().exists():
+                if onnx_providers.gpu_runtime_partial(kind=kind):
                     # uninstall() swallows per-file OSError (locked/permission-denied
                     # files) so gpu_runtime/ can survive it; the repair prompt will
                     # then keep reappearing despite Never (cubic review, PR #21).

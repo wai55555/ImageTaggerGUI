@@ -24,7 +24,9 @@ def test_route_from_vendor_ids():
     assert prov.route_from_vendor_ids(None) == "directml"
 
 
-def test_resolve_runtime_route_manual_overrides():
+def test_resolve_runtime_route_manual_overrides(monkeypatch):
+    # auto の判定は実機の NVIDIA 有無に依るため、ベンダー列挙の検証として固定する。
+    monkeypatch.setattr(prov, "has_nvidia_gpu", lambda: False)
     assert prov.resolve_runtime_route("cuda", [0x1002]) == "cuda"
     assert prov.resolve_runtime_route("directml", [0x10DE]) == "directml"
     assert prov.resolve_runtime_route("cpu", [0x10DE]) == "cpu"
@@ -34,6 +36,7 @@ def test_resolve_runtime_route_manual_overrides():
 
 
 def test_resolve_runtime_route_auto_uses_enumeration(monkeypatch):
+    monkeypatch.setattr(prov, "has_nvidia_gpu", lambda: False)
     monkeypatch.setattr(prov, "enumerate_gpu_vendor_ids", lambda: [0x1002])
     assert prov.resolve_runtime_route("auto") == "directml"
     monkeypatch.setattr(prov, "enumerate_gpu_vendor_ids", lambda: None)
@@ -73,6 +76,7 @@ def test_resolve_providers_auto_amd_requires_ready_component(monkeypatch):
     assert prov.resolve_providers("auto", ort_module=ort) == ["CPUExecutionProvider"]
     monkeypatch.setattr(prov, "gpu_runtime_ready", lambda *a, **k: True)
     # auto では列挙結果で振り分けるため、列挙を差し替える。
+    monkeypatch.setattr(prov, "has_nvidia_gpu", lambda: False)
     monkeypatch.setattr(prov, "enumerate_gpu_vendor_ids", lambda: [0x1002])
     assert prov.resolve_providers("auto", ort_module=ort) == [
         "DmlExecutionProvider", "CPUExecutionProvider"]
@@ -320,3 +324,148 @@ def test_prepare_runtime_after_ort_import_fails(tmp_path):
     assert "False" in proc.stdout
     # スタブ環境では実DLLがロードされていないためファイル置換自体は起きうるが、
     # ロード済みなら成功扱いにしない契約（戻り値False）だけをここで固定する。
+
+
+# --- 第2回レビュー指摘（prepare の種別連動・版ロック・コア復元・保留） ------
+
+def _two_kind_manifest(base: Path) -> Path:
+    root = base / "gpu_runtime"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "onnxruntime.dll").write_bytes(b"dml-core")
+    (root / "DirectML.dll").write_bytes(b"dml")
+    (root / "onnxruntime_providers_cuda.dll").write_bytes(b"cuda-prov")
+    payload = {
+        "schema": 1, "kind": "cuda", "ort_version": "1.23.0",
+        "files": [{"name": "onnxruntime_providers_cuda.dll", "location": "capi"}],
+        "kinds": {
+            "cuda": {"ort_version": "1.23.0",
+                     "files": [{"name": "onnxruntime_providers_cuda.dll", "location": "capi"}]},
+            "directml": {"ort_version": "1.23.0",
+                         "files": [{"name": "onnxruntime.dll", "location": "capi"},
+                                   {"name": "DirectML.dll", "location": "gpu_runtime"}]},
+        },
+    }
+    (root / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+    return root
+
+
+def _fake_capi_env(tmp_path, monkeypatch):
+    capi = tmp_path / "site" / "onnxruntime" / "capi"
+    capi.mkdir(parents=True)
+    (capi / "onnxruntime.dll").write_bytes(b"orig-core")
+    monkeypatch.setattr(prov, "capi_dir", lambda *a, **k: capi)
+    monkeypatch.setattr(prov, "_ort_loaded", lambda: False)
+    monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
+    monkeypatch.setattr(prov, "_directml_core_prepared", False)
+    monkeypatch.setattr(prov, "_prepared_device", None)
+    return capi
+
+
+def test_prepare_switches_target_kind_and_restores_core(tmp_path, monkeypatch):
+    """両種別保持時も、設定値で差し替え対象とコア復元が切り替わる（#2）。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+
+    assert prov.prepare_runtime(tmp_path, device="directml") is True
+    assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"
+    bak = capi / "onnxruntime.dll.bak"
+    assert bak.read_bytes() == b"orig-core"
+    assert (capi / "onnxruntime.dll.bak.version").read_text(encoding="utf-8") == "1.23.0"
+
+    # cuda へ切り替えると DirectML コアは原本へ戻り、CUDA provider がミラーされる。
+    assert prov.prepare_runtime(tmp_path, device="cuda") is True
+    assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"
+    assert not bak.exists()
+    assert (capi / "onnxruntime_providers_cuda.dll").read_bytes() == b"cuda-prov"
+    assert prov.prepare_failure_reason() is None
+
+
+def test_prepare_version_lock_blocks_old_core_before_import(tmp_path, monkeypatch):
+    """manifest の版がインストール版と食い違う旧コアは、import 前でも差し替えない（#4）。"""
+    root = _two_kind_manifest(tmp_path)
+    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    data["kinds"]["directml"]["ort_version"] = "0.0.1"
+    data["ort_version"] = "1.23.0"
+    (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+
+    assert prov.prepare_runtime(tmp_path, device="directml") is False
+    assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"
+    reason = prov.prepare_failure_reason()
+    assert reason and "different onnxruntime version" in reason
+
+
+def test_gpu_runtime_partial_is_per_kind(tmp_path, monkeypatch):
+    """他種別が正常でも対象種別が未導入なら partial でない（#9）。"""
+    monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
+    root = _two_kind_manifest(tmp_path)
+    assert prov.gpu_runtime_ready(tmp_path, provider_name="CUDAExecutionProvider") is True
+    assert prov.gpu_runtime_partial(tmp_path, kind="cuda") is False
+    assert prov.gpu_runtime_partial(tmp_path, kind="directml") is False
+
+    # cuda側を壊すと cuda だけ partial になり、directml は巻き込まれない。
+    (root / "onnxruntime_providers_cuda.dll").unlink()
+    assert prov.gpu_runtime_partial(tmp_path, kind="cuda") is True
+    assert prov.gpu_runtime_partial(tmp_path, kind="directml") is False
+
+
+def test_uninstall_defers_when_backup_stale_and_next_launch_finishes(tmp_path, monkeypatch):
+    """古い .bak しか無いアンインストールは保留され、次回起動で後始末される（#6）。"""
+    import gpu_runtime
+
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+
+    class _FakeOrt:
+        __version__ = "1.23.0"
+
+        def __init__(self, capi_dir_path):
+            self.__file__ = str(capi_dir_path.parent / "__init__.py")
+
+    fake = _FakeOrt(capi)
+    # DirectMLコアを差し替え済みの状態（capi側=ours、.bak は古い版スタンプ）
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")
+    (capi / "onnxruntime.dll.bak").write_bytes(b"ancient-core")
+    (capi / "onnxruntime.dll.bak.version").write_text("0.0.1", encoding="utf-8")
+
+    installer = gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path, ort_module=fake)
+    installer.uninstall(kind="directml")
+
+    root = tmp_path / "gpu_runtime"
+    marker = root / "uninstall_pending.json"
+    assert marker.is_file(), "後始末の記録が残る"
+    assert (root / "manifest.json").is_file(), "manifest は保留中消さない"
+    assert (root / "onnxruntime.dll").is_file(), "gpu_runtime側も保留中残す"
+    assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"
+
+    # 次回起動: .bak は古いため復元せず破棄し、後始末だけ完了する。
+    assert prov.prepare_runtime(tmp_path, device="cpu") is True
+    assert not marker.exists()
+    assert not (root / "onnxruntime.dll").exists()
+    assert not (capi / "onnxruntime.dll.bak").exists()
+    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert set(data["kinds"]) == {"cuda"}
+
+
+def test_preload_default_directml_prepares_without_importing_ort(tmp_path, monkeypatch):
+    """公開API（モジュール指定なし）でも、ORTをロードせずにDirectML化できる（#3）。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    loaded_before = "onnxruntime" in sys.modules
+
+    assert prov.preload_gpu_dlls(tmp_path, device="directml") is True
+    assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"
+    assert ("onnxruntime" in sys.modules) == loaded_before or loaded_before
+
+
+def test_installed_ort_version_parses_init_without_import(tmp_path, monkeypatch):
+    """版ロック用の版取得は import せず __init__.py から読める（#4）。"""
+    pkg = tmp_path / "site" / "onnxruntime"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text('__version__ = "9.8.7"\n', encoding="utf-8")
+    monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    import importlib
+
+    importlib.invalidate_caches()
+    assert prov._installed_ort_version() == "9.8.7"

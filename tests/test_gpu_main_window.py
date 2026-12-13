@@ -202,7 +202,7 @@ def test_never_on_repair_prompt_clears_broken_gpu_runtime(monkeypatch, tmp_path)
 
     uninstall_calls = []
     monkeypatch.setattr(GR.GpuRuntimeInstaller, "uninstall",
-                        lambda self: uninstall_calls.append(True))
+                        lambda self, *a, **k: uninstall_calls.append(True))
 
     class _FakeBox:
         """addButton() is called 3x (download/later/never, in that order); the
@@ -404,3 +404,28 @@ def test_detach_prunes_already_finished_threads():
     for _ in range(3):
         _APP.processEvents()
     MW._detached_threads.clear()
+
+
+def test_gpu_checkbox_directml_kind_visible_and_toggle_writes_directml(monkeypatch, tmp_path):
+    """DirectML利用者は再起動後もチェックボックスが見え、ONで directml を書く（#7）。"""
+    import onnxruntime
+
+    import onnx_providers as OP
+
+    monkeypatch.setattr(onnxruntime, "get_available_providers",
+                        lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: True)
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = directml\n", encoding="utf-8")
+    w = _mw_ready()
+    assert w.use_gpu_check.isHidden() is False
+    assert w.use_gpu_check.isChecked() is True
+    assert w.use_gpu_check.property("gpu_kind") == "directml"
+
+    saved = []
+    monkeypatch.setattr(w, "save_current_config", lambda: saved.append(True))
+    w.use_gpu_check.setChecked(False)
+    assert w.settings.behavior.onnx_device == "cpu"
+    w.use_gpu_check.setChecked(True)
+    assert w.settings.behavior.onnx_device == "directml"  # cuda に化けない
+    assert saved == [True, True]
+    w.close()

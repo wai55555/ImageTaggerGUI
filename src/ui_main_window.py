@@ -224,34 +224,46 @@ class Ui_MainWindow:
         # まとめて設定する(このため _vlm_on を main_window へ一時保存しておく)。
         main_window._initial_vlm_visible = _vlm_on  # type: ignore
 
-        # GPU/CPU トグル（同じ行の右端）。NVIDIA GPUが実際に使える場合、つまり
-        # onnxruntime-gpuビルド（静的な対応可否）かつGPUコンポーネント導入済みの
+        # GPU/CPU トグル（同じ行の右端）。その種別の実行系が実際に使える場合、
+        # つまり対応EP入りのビルドかつその種別のGPUコンポーネント導入済みの
         # 場合だけ表示する — 使えない選択肢は見せない。判定は起動時1回のみ（GPU
         # コンポーネントの導入自体がアプリ再起動を要求する既存仕様と揃える）。
+        # 種別はチェックボックスのプロパティに保持し、ON時の保存値に使う
+        # （CUDA前提で書くと DirectML 利用者の設定が cuda に化ける）。
         main_window.use_gpu_check = QCheckBox(
             main_window.locale_manager.get_string("Gpu", "Use_Gpu_Checkbox"))
         main_window.use_gpu_check.setToolTip(
             main_window.locale_manager.get_string("Gpu", "Use_Gpu_Tooltip"))
-        try:
-            import onnx_providers as _op_for_route
-            _device_pref = main_window.settings.behavior.onnx_device
-            _vendor_ids = _op_for_route.enumerate_gpu_vendor_ids()
-            if _vendor_ids is not None or _device_pref in ("cuda", "directml"):
-                _route = _op_for_route.resolve_runtime_route(_device_pref, _vendor_ids)
-                if _route != "cpu":
-                    main_window.use_gpu_check.setToolTip(
-                        main_window.use_gpu_check.toolTip() + f" ({_route})")
-        except Exception as _route_error:
-            write_debug_log(f"ui_main_window: runtime route probe failed: {_route_error!r}")
+        gpu_kind = "cuda"
         gpu_usable = False
         try:
             import onnxruntime
 
-            import onnx_providers
-            gpu_usable = bool("CUDAExecutionProvider" in onnxruntime.get_available_providers()
-                              and onnx_providers.gpu_runtime_ready())
-        except Exception:
-            gpu_usable = False
+            import onnx_providers as _op_for_route
+            _device_pref = main_window.settings.behavior.onnx_device
+            _available = set(onnxruntime.get_available_providers())
+            _cuda_usable = bool("CUDAExecutionProvider" in _available
+                                and _op_for_route.gpu_runtime_ready(
+                                    provider_name="CUDAExecutionProvider"))
+            _dml_usable = bool("DmlExecutionProvider" in _available
+                               and _op_for_route.gpu_runtime_ready(
+                                   provider_name="DmlExecutionProvider"))
+            gpu_usable = _cuda_usable or _dml_usable
+            if _device_pref in ("cuda", "directml"):
+                gpu_kind = _device_pref
+            elif _cuda_usable:
+                gpu_kind = "cuda"
+            elif _dml_usable:
+                gpu_kind = "directml"
+            else:
+                _vendor_ids = _op_for_route.enumerate_gpu_vendor_ids()
+                if _vendor_ids is not None:
+                    gpu_kind = _op_for_route.resolve_runtime_route(_device_pref, _vendor_ids)
+            main_window.use_gpu_check.setToolTip(
+                main_window.use_gpu_check.toolTip() + f" ({gpu_kind})")
+        except Exception as _route_error:
+            write_debug_log(f"ui_main_window: runtime route probe failed: {_route_error!r}")
+        main_window.use_gpu_check.setProperty("gpu_kind", gpu_kind)
         # setChecked() before connecting toggled: matches use_vlm_check above -
         # otherwise this fires _on_use_gpu_toggled during construction and can
         # collapse an "auto" onnx_device setting to "cuda"/"cpu" unasked.

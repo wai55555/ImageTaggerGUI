@@ -35,7 +35,7 @@ else:
         Image = None  # type: ignore
         ImageOps = None  # type: ignore
 
-from .providers import _load_ort, make_session
+from .providers import _load_ort, make_session, prepare_runtime
 from .registry import (
     DEFAULT_CHARACTER_THRESHOLD,
     config_mapping,
@@ -725,6 +725,9 @@ class OnnxTagger:
         if not model_path.is_file():
             log_dbg(self.get_string("TaggerCore", "Model_File_Not_Found", model_path=str(model_path)))
             raise FileNotFoundError(self.get_string("TaggerCore", "Model_File_Not_Found", model_path=str(model_path)))
+        # ORT をロードする前に、DirectML コア差し替えを含むランタイム準備を済ませる
+        # （ロード後はコア差し替えが効かない。失敗しても構築は続ける＝CPUへ落ちる）。
+        prepare_runtime(base_dir, device=onnx_device)
         if _load_ort() is None:
             log_dbg(self.get_string("TaggerCore", "Onnxruntime_Not_Installed"))
             raise ImportError(self.get_string("TaggerCore", "Onnxruntime_Not_Installed"))
