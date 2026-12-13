@@ -73,8 +73,65 @@ def classify_provider(provider_name: str) -> str:
     """実効 provider 名を自動値用の分類（"gpu" / "cpu"）へ寄せる。"""
     return "gpu" if provider_name in GPU_PROVIDER_NAMES else "cpu"
 CUDA_THEN_CPU: list[str] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+DML_THEN_CPU: list[str] = ["DmlExecutionProvider", "CPUExecutionProvider"]
 
-_VALID_DEVICES = ("auto", "cpu", "cuda")
+_VALID_DEVICES = ("auto", "cpu", "cuda", "directml")
+
+# --- ランタイム振り分け（純粋関数＋DXGI列挙） ------------------------------
+NVIDIA_VENDOR_ID = 0x10DE
+
+
+def route_from_vendor_ids(vendor_ids) -> str:
+    """列挙したGPUベンダーIDから実行系を決める（純粋関数）。
+
+    NVIDIA（0x10DE）があれば CUDA、それ以外（列挙失敗・空を含む）は DirectML。
+    """
+    try:
+        ids = [int(v) for v in (vendor_ids or [])]
+    except (TypeError, ValueError):
+        return "directml"
+    return "cuda" if NVIDIA_VENDOR_ID in ids else "directml"
+
+
+def resolve_runtime_route(preference, vendor_ids=None) -> str:
+    """設定値（auto/cuda/directml/cpu）と列挙結果から実行系を一択する。
+
+    明示指定（cuda/directml/cpu）は列挙によらずその値を採る。auto は
+    列挙結果（vendor_ids=None のときは実機列挙）から振り分ける。
+    """
+    device = _normalize_device(preference)
+    if device in ("cuda", "directml", "cpu"):
+        return device
+    ids = vendor_ids if vendor_ids is not None else enumerate_gpu_vendor_ids()
+    return route_from_vendor_ids(ids)
+
+
+def enumerate_gpu_vendor_ids() -> list[int] | None:
+    """Windows のGPUアダプタ列挙でベンダーIDを得る（失敗時は None）。
+
+    非Windows・列挙失敗はすべて None（呼び出し側は DirectML へ倒す）。
+    ctypes によるDXGI直接呼び出しはプロセスを不安定にしうるため、
+    PowerShell の CIM（Win32_VideoController.PNPDeviceID の VEN_xxxx）を
+    子プロセスで読む。ベンダーIDの意味は route_from_vendor_ids が一本で判定する。
+    """
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import subprocess
+
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_VideoController).PNPDeviceID"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        import re
+
+        return [int(m, 16) for m in re.findall(r"VEN_([0-9A-Fa-f]{4})", proc.stdout)]
+    except (OSError, subprocess.SubprocessError):
+        return None
+
 
 # ``ort_module`` 引数の「未指定」を表すセンチネル。None は「onnxruntime が無い」を
 # 意味する正当な値なので区別する必要がある。
@@ -118,7 +175,6 @@ def _base_dir(base_dir: Path | None) -> Path:
         return Path(_default_base_dir_fn())
     return Path.cwd()
 
-
 def gpu_runtime_dir(base_dir: Path | None = None) -> Path:
     """GPU コンポーネントの設置ディレクトリ（存在は保証しない）。"""
     return _base_dir(base_dir) / GPU_RUNTIME_DIRNAME
@@ -142,7 +198,26 @@ def _is_safe_filename(name: Any) -> bool:
             and "/" not in name and "\\" not in name and ":" not in name)
 
 
-def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT) -> list[dict] | None:
+def _manifest_kind(base_dir: Path | None = None) -> str:
+    """gpu_runtime/manifest.json の kind（無ければ旧形式として cuda）。"""
+    try:
+        data = json.loads((gpu_runtime_dir(base_dir) / _MANIFEST_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "cuda"
+    kind = data.get("kind") if isinstance(data, dict) else None
+    return kind if kind in ("cuda", "directml") else "cuda"
+
+
+def _kind_for_provider(provider_name: str | None) -> str | None:
+    if provider_name == "DmlExecutionProvider":
+        return "directml"
+    if provider_name in ("CUDAExecutionProvider", "TensorRTExecutionProvider", "TensorrtExecutionProvider"):
+        return "cuda"
+    return None
+
+
+def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT,
+                      kind: str | None = None) -> list[dict] | None:
     """gpu_runtime/ が「使える状態」か検証し、揃っているなら files のリストを返す。
 
     gpu_runtime/manifest.json を読み、記載された各ファイルが **gpu_runtime/ 直下に**
@@ -183,6 +258,9 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
             running_version = getattr(ort_mod, "__version__", None) if ort_mod is not None else None
             if running_version and running_version != manifest_version:
                 return None  # built for a different onnxruntime-gpu version
+            manifest_kind = data.get("kind") or "cuda"
+            if kind is not None and manifest_kind != kind:
+                return None  # 別の種別のコンポーネントは使わない
         normalized: list[dict] = []
         for entry in files:
             if not isinstance(entry, dict):
@@ -212,9 +290,15 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
     return [{"name": rel, "location": "gpu_runtime"} for rel in required]
 
 
-def gpu_runtime_ready(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT) -> bool:
-    """gpu_runtime/ が「使える状態」か（`_read_ready_files` の真偽版）。"""
-    return _read_ready_files(base_dir, ort_module=ort_module) is not None
+def gpu_runtime_ready(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT,
+                      provider_name: str | None = None) -> bool:
+    """gpu_runtime/ が「使える状態」か（`_read_ready_files` の真偽版）。
+
+    provider_name を渡すと、そのprovider向けの種別（cuda/directml）の
+    コンポーネントであることを要求する。
+    """
+    return _read_ready_files(base_dir, ort_module=ort_module,
+                             kind=_kind_for_provider(provider_name)) is not None
 
 
 def _normalize_device(prefer: Any) -> str:
@@ -230,20 +314,25 @@ def resolve_providers(
 ) -> list[str]:
     """config.ini [Behavior] onnx_device の値から InferenceSession の providers を決める。
 
-    prefer: "auto" | "cpu" | "cuda"（空文字・不正値・None は "auto" 扱い）。
+    prefer: "auto" | "cpu" | "cuda" | "directml"（空文字・不正値・None は "auto" 扱い）。
       - "cpu": 常に CPU。
-      - "auto": GPU が使えそうなら CUDA、駄目なら CPU（黙って）。
-      - "cuda": GPU を積極的に使う。条件未達なら CPU に落ち、warning を残す
+      - "auto": 判定で一択する（NVIDIA があれば CUDA、それ以外は DirectML）。
+                選ばれた側のコンポーネントが揃っているときだけ opt-in し、
+                駄目なら CPU（黙って）。
+      - "cuda" / "directml": 明示指定。使えなければ CPU に落ち、warning を残す
                （利用者が明示的に選んだのに効いていない、と分かるように）。
     """
     device = _normalize_device(prefer)
     if device == "cpu":
         return list(CPU_ONLY)
 
+    route = resolve_runtime_route(device)
+    log_dbg(f"resolve_providers: onnx_device={device!r} -> route={route}")
+
     ort_mod = _resolve_ort(ort_module)
     if ort_mod is None:
-        if device == "cuda":
-            log_dbg("resolve_providers: onnx_device=cuda but onnxruntime is unavailable; using CPU")
+        if device in ("cuda", "directml"):
+            log_dbg(f"resolve_providers: onnx_device={device} but onnxruntime is unavailable; using CPU")
         return list(CPU_ONLY)
 
     try:
@@ -251,7 +340,24 @@ def resolve_providers(
     except Exception:  # pragma: no cover - defensive
         available = set()
 
-    reasons: list[str] = []
+    if route == "directml":
+        reasons: list[str] = []
+        if "DmlExecutionProvider" not in available:
+            reasons.append("DmlExecutionProvider not offered by this onnxruntime build")
+        # 明示指定は利用者が自分で用意した宣言として素直に試す（駄目なら
+        # make_session が CPU へフォールバックし warning を残す）。
+        # auto は既定なので保守的に、DL 済みのときだけ opt-in する。
+        if device != "directml" and not gpu_runtime_ready(
+                base_dir, ort_module=ort_mod, provider_name="DmlExecutionProvider"):
+            reasons.append("gpu_runtime/ not present or incomplete (directml)")
+        if not reasons:
+            return list(DML_THEN_CPU)
+        if device == "directml":
+            log_dbg("resolve_providers: onnx_device=directml requested but falling back to CPU ("
+                    + "; ".join(reasons) + ")")
+        return list(CPU_ONLY)
+
+    reasons = []
     if "CUDAExecutionProvider" not in available:
         reasons.append("CUDAExecutionProvider not offered by this onnxruntime build")
     # gpu_runtime_ready() は「凍結 exe が自前 DL した CUDA/cuDNN が揃っているか」。
@@ -259,7 +365,8 @@ def resolve_providers(
     # onnxruntime-gpu + nvidia-*）なので、このゲートは課さず素直に CUDA を試す
     # （駄目なら make_session が CPU へフォールバックし warning を残す）。
     # "auto" は既定なので保守的に、DL 済みのときだけ opt-in する。
-    if device != "cuda" and not gpu_runtime_ready(base_dir, ort_module=ort_mod):
+    if device != "cuda" and not gpu_runtime_ready(
+            base_dir, ort_module=ort_mod, provider_name="CUDAExecutionProvider"):
         reasons.append("gpu_runtime/ not present or incomplete")
 
     if not reasons:
@@ -337,6 +444,12 @@ def preload_gpu_dlls(base_dir: Path | None = None, ort_module: Any = _ORT_DEFAUL
         directory = str(directory_path)
         _mirror_capi_files(files, directory_path, ort_mod)
         _prepend_dll_search([directory])
+        if _manifest_kind(base_dir) == "directml":
+            # DirectML版はコアDLL（DML EP内蔵）を差し替える前提。コア差し替えは
+            # onnxruntime の import より前に preload を呼ぶ入口でのみ効く。
+            # DirectML.dll は検索パス（gpu_runtime/）から見つかる。
+            log_dbg(f"preload_gpu_dlls: directml runtime mirrored from {directory}")
+            return True
         try:
             preload(cuda=True, cudnn=True, directory=directory)
             log_dbg(f"preload_gpu_dlls: loaded GPU runtime DLLs from {directory}")
