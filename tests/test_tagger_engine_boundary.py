@@ -171,3 +171,217 @@ def test_version_and_effective_values_are_retrievable():
     assert identity["effective_provider"] == "CPUExecutionProvider"
     assert identity["tag_count"] == 1
     assert identity["input_size"] == 8
+
+
+# ---------------------------------------------------------------------------
+# build_tagger / 単体推論 / 生スコア / フック契約 / ソース起動形
+# ---------------------------------------------------------------------------
+
+def test_build_tagger_unknown_and_missing_kinds(tmp_path):
+    unknown = tagger_engine.build_tagger("no-such-model", tmp_path)
+    assert unknown.tagger is None
+    assert unknown.kind == "unknown_model"
+
+    model_dir = tmp_path / "mymodel"
+    model_dir.mkdir()
+    (model_dir / "model_config.json").write_text(
+        '{"model_id": "mymodel", "model_type": "tagger",'
+        ' "network": {"files": {"model.onnx": "https://example.invalid/model.onnx"}}}',
+        encoding="utf-8",
+    )
+    missing = tagger_engine.build_tagger("mymodel", tmp_path)
+    assert missing.tagger is None
+    assert missing.kind == "missing"
+
+
+def test_build_tagger_rejects_captioner(tmp_path):
+    model_dir = tmp_path / "capmodel"
+    model_dir.mkdir()
+    (model_dir / "model_config.json").write_text(
+        '{"model_id": "capmodel", "model_type": "captioner"}', encoding="utf-8")
+    (model_dir / "model.onnx").write_bytes(b"not a real model")
+    built = tagger_engine.build_tagger("capmodel", tmp_path)
+    assert built.tagger is None
+    assert built.kind == "unsupported"
+    assert "captioner" in (built.reason or "")
+
+
+def test_build_tagger_legacy_pixai_fallback_path(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    class _FakeBuiltTagger:
+        def __init__(self, model_path, **kwargs):
+            seen["model_path"] = model_path
+            self.tags = []
+            self.unsupported_reason = None
+            self.session_providers = []
+
+    monkeypatch.setattr(tagger_engine, "OnnxTagger", _FakeBuiltTagger)
+    fallback = tmp_path / "legacy" / "model.onnx"
+    fallback.parent.mkdir()
+    fallback.write_bytes(b"fake")
+    built = tagger_engine.build_tagger(
+        "pixai-tagger-v0.9", tmp_path / "models", fallback_model_path=fallback)
+    assert built.tagger is not None
+    assert seen["model_path"] == fallback
+    assert built.tagger.model_id == "pixai-tagger-v0.9"
+
+
+def _bare_tagggery(scores):
+    from tagger_engine.core import InferenceConfig, OnnxTagger
+
+    class _Session:
+        def run(self, names, feed):
+            return [scores]
+
+    tagger = object.__new__(OnnxTagger)
+    tagger.inference_config = InferenceConfig(input_size=16, output_activation="none")
+    tagger.session = _Session()
+    tagger.input_name = "input"
+    tagger.output_name = "prediction"
+    tagger.tags = [
+        SimpleNamespace(name="general_tag", category=TagCategory.GENERAL),
+        SimpleNamespace(name="rating_tag", category=TagCategory.RATING),
+    ]
+    tagger.tag_meta_lookup = {}
+    tagger.input_batch_dim = None
+    tagger.unsupported_reason = None
+    tagger.effective_provider = "CPUExecutionProvider"
+    tagger.session_providers = ["CPUExecutionProvider"]
+    tagger._build_tag_arrays()
+    return tagger
+
+
+def test_seed_to_blocked_maps_gate_inference(tmp_path):
+    ui_cfg = {"categories": ["general"], "default_threshold": 0.4}
+    seed_thr, seed_lim = tagger_engine.seed_thresholds_limits(ui_cfg, as_enum=True)
+    thresholds, limits = tagger_engine.thresholds_limits_for_tagger(ui_cfg, seed_thr, seed_lim)
+    scores = np.array([[0.9, 0.95]], dtype=np.float32)
+    tagger = _bare_tagggery(scores)
+    results = tagger.infer_prepared(
+        [SimpleNamespace(tensor=np.zeros((3, 16, 16), dtype=np.float32), extra_inputs={})],
+        thresholds=thresholds, max_tags=limits)
+    names = [p.name for p in results[0].tags]
+    assert names == ["general_tag"]
+
+
+def test_tag_image_file_and_scores_public_api(tmp_path):
+    from tagger_engine.core import PreparedItem
+
+    scores = np.array([[0.9, 0.1]], dtype=np.float32)
+    tagger = _bare_tagggery(scores)
+    path = tmp_path / "one.png"
+    from PIL import Image as _Image
+    _Image.new("RGB", (8, 8), (10, 20, 30)).save(path)
+    result = tagger.tag_image_file(path, thresholds={}, max_tags={})
+    assert {p.name for p in result.tags} == {"general_tag", "rating_tag"}
+    raw = tagger.infer_prepared_scores([
+        PreparedItem(tensor=np.zeros((3, 16, 16), dtype=np.float32))])
+    assert raw.shape == (1, 2)
+
+
+def test_tag_image_file_unsupported_raises(tmp_path):
+    tagger = _bare_tagggery(np.array([[0.9, 0.1]], dtype=np.float32))
+    tagger.unsupported_reason = "not supported here"
+    path = tmp_path / "one.png"
+    from PIL import Image as _Image
+    _Image.new("RGB", (8, 8), (0, 0, 0)).save(path)
+    try:
+        tagger.tag_image_file(path)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as e:
+        assert "not supported" in str(e)
+
+
+def test_collect_tag_results_same_stem_different_extension(tmp_path):
+    p0 = tmp_path / "a_0.png"
+    p1 = tmp_path / "a_0.jpg"
+    p0.write_bytes(b"x")
+    p1.write_bytes(b"x")
+    out = tagger_engine.collect_tag_results(
+        _FakeTagger(), [p0, p1], thresholds={}, max_tags={},
+        batch_setting=2, workers_setting=1)
+    assert out.results[0] is not None and out.results[1] is not None
+    assert out.written == 2
+    assert out.effective_batch >= 1
+
+
+def test_write_fn_exception_and_unknown_kind_are_item_errors(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png", "c_2.png"])
+
+    def write_fn(ctx, tag_result, account):
+        if ctx.index == 0:
+            raise RuntimeError("write boom")
+        if ctx.index == 1:
+            return "bogus-kind", None
+        account(SimpleNamespace(was_append=False))
+        account(SimpleNamespace(was_append=False))  # 二重呼出しは無視される
+        return "written", SimpleNamespace(was_append=False)
+
+    hooks = PipelineHooks(
+        output_path_for=lambda p: Path(str(p)[:-3] + "txt"),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=lambda p: False,
+        write_fn=write_fn,
+        mode="overwrite",
+    )
+    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+    assert result.errors == 2
+    assert result.written == 1
+    assert len(result.changes) == 1
+
+
+def test_item_status_reasons_distinguish_skip_kinds(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png"])
+    existing = Path(str(paths[1])[:-3] + "txt")
+    existing.write_text("old", encoding="utf-8")
+    hooks = _hooks(tmp_path, [])
+    hooks.mode = "skip"
+    hooks.exists_fn = lambda p: p.exists()
+    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                         batch_setting=2, workers_setting=1, hooks=hooks, stats={})
+    by_path = {item.path.name: item for item in result.items}
+    assert by_path["b_1.png"].status == "skipped_existing"
+    assert by_path["b_1.png"].reason
+
+
+def test_import_survives_broken_onnxruntime(tmp_path):
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "onnxruntime.py").write_text("raise OSError('dll broken')\n", encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(stub) + os.pathsep + str(ROOT)
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         ("import tagger_engine; print('import-ok'); "
+          "print(tagger_engine.build_tagger('nope', '/nonexistent').kind)")],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "import-ok" in proc.stdout
+    assert "unknown_model" in proc.stdout
+
+
+def test_source_launch_forms_resolve_engine(tmp_path):
+    # ベンチスクリプトは cwd がルートでなくても --help が通る。
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "bench_onnx_pipeline.py"), "--help"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "usage" in proc.stdout.lower()
+
+    # ソース起動形: スクリプトのあるディレクトリ(src)だけをパスに入れ、
+    # cwd がルートでなくてもエントリモジュールが読み込めること（GUIは起動しない）。
+    code = (
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        f"runpy.run_path({str(ROOT / 'src' / 'image_tagger_gui.py')!r}, run_name='not_main')\n"
+        "print('entry-import-ok')\n"
+    )
+    proc2 = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=180, check=False)
+    assert proc2.returncode == 0, proc2.stderr
+    assert "entry-import-ok" in proc2.stdout
