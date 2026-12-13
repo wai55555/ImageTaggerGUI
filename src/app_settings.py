@@ -180,7 +180,7 @@ def parse_target_mode_setting(raw: str) -> str:
     return value if value in TARGET_MODES else "ALL"
 
 
-ONNX_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
+ONNX_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda", "directml")
 GPU_SETUP_PROMPT_STATES: tuple[str, ...] = ("ask", "dismissed")
 
 

@@ -226,6 +226,17 @@ class Ui_MainWindow(object):
             main_window.locale_manager.get_string("Gpu", "Use_Gpu_Checkbox"))
         main_window.use_gpu_check.setToolTip(
             main_window.locale_manager.get_string("Gpu", "Use_Gpu_Tooltip"))
+        try:
+            import onnx_providers as _op_for_route
+            _device_pref = main_window.settings.behavior.onnx_device
+            _vendor_ids = _op_for_route.enumerate_gpu_vendor_ids()
+            if _vendor_ids is not None or _device_pref in ("cuda", "directml"):
+                _route = _op_for_route.resolve_runtime_route(_device_pref, _vendor_ids)
+                if _route != "cpu":
+                    main_window.use_gpu_check.setToolTip(
+                        main_window.use_gpu_check.toolTip() + f" ({_route})")
+        except Exception:
+            pass
         gpu_usable = False
         try:
             import onnxruntime

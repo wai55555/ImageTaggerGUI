@@ -688,9 +688,10 @@ class GpuRuntimeDownloadWorker(QObject):
 
     _LEVEL_COLOR = {"info": "blue", "warn": "orange", "error": "red"}
 
-    def __init__(self, get_string: GetString | None = None):
+    def __init__(self, get_string: GetString | None = None, kind: str = "cuda"):
         super().__init__()
         self.get_string: GetString = get_string if get_string else default_get_string_fallback
+        self._kind = kind
         self._stop_event = threading.Event()
         # REQ-5.19: 進捗シグナルの間引き用（直前に発行したパーセント）。
         self._last_progress_percent = -1
@@ -769,7 +770,7 @@ class GpuRuntimeDownloadWorker(QObject):
         except Exception as exc:  # noqa: BLE001
             write_debug_log(f"GpuRuntimeDownloadWorker: uninstall-before-reinstall skipped ({exc!r})")
         try:
-            ok = installer.install(spec, progress_cb=self._on_progress,
+            ok = installer.install(spec, kind=self._kind, progress_cb=self._on_progress,
                                    log_cb=self._on_log, stop_cb=self.is_stopped)
         except Exception as exc:  # noqa: BLE001 - defensive; installer already guards
             write_debug_log(f"GpuRuntimeDownloadWorker: unexpected {exc!r}")
@@ -900,7 +901,8 @@ class TaggerThreadWorker(QObject):
             # user can see GPU acceleration is (or isn't) active without opening the log
             # file. onnx_providers already handled any fallback; this is just a report.
             try:
-                on_gpu = tagger.session.get_providers()[0] == "CUDAExecutionProvider"
+                _providers = tagger.session.get_providers() or []
+                on_gpu = bool(_providers) and tagging_core.classify_provider(_providers[0]) == "gpu"
             except Exception:
                 on_gpu = False
             self.log_message.emit(

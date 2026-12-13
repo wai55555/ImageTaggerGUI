@@ -62,12 +62,30 @@ class StartupPrompts:
 
             import gpu_runtime
             import onnx_providers
-            if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
-                return  # this build has no CUDA support -> nothing to offer
-            if onnx_providers.gpu_runtime_ready():
-                return  # components already installed
-            if not onnx_providers.has_nvidia_gpu():
-                return  # no NVIDIA GPU detected on this machine -> nothing to offer
+
+            # 振り分け: 明示指定を優先し、自動では NVIDIA 実機確認を先に見る
+            # （既存のCUDA誘導とモック互換を保つ）。それ以外はDXGI列挙で決める。
+            if beh.onnx_device == "directml":
+                kind = "directml"
+            elif beh.onnx_device == "cuda":
+                kind = "cuda"
+            elif onnx_providers.has_nvidia_gpu():
+                kind = "cuda"
+            else:
+                kind = onnx_providers.resolve_runtime_route("auto")
+            if kind == "cuda":
+                if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+                    return  # this build has no CUDA support -> nothing to offer
+                if onnx_providers.gpu_runtime_ready(provider_name="CUDAExecutionProvider"):
+                    return  # components already installed
+                if not onnx_providers.has_nvidia_gpu():
+                    return  # no NVIDIA GPU detected on this machine -> nothing to offer
+            else:
+                if onnx_providers.gpu_runtime_ready(provider_name="DmlExecutionProvider"):
+                    return  # components already installed
+                _vendor_ids = onnx_providers.enumerate_gpu_vendor_ids()
+                if not _vendor_ids:
+                    return  # GPUアダプタの証拠なし（列挙失敗含む）-> 提案しない
             # dismissed suppresses the prompt, except when a partly-installed gpu_runtime/
             # is sitting there broken (crashed download etc.) - offer to repair it once.
             partial = onnx_providers.gpu_runtime_dir().exists()
@@ -79,7 +97,9 @@ class StartupPrompts:
         if spec is None:
             return  # no (valid) gpu_components.json bundled -> dev build or unpinned
 
-        gb = gpu_runtime.spec_total_bytes(spec) / (1024 ** 3)
+        if kind == "directml" and not spec.get("directml"):
+            return  # this build bundles no DirectML components -> nothing to offer
+        gb = gpu_runtime.spec_total_bytes(spec, kind) / (1024 ** 3)
         size_txt = (f"{gb:.1f} GB" if gb >= 0.05
                     else self.mw.locale_manager.get_string("Gpu", "Prompt_Size_Unknown"))
         box = _ui("QMessageBox")(self.mw)
@@ -95,7 +115,7 @@ class StartupPrompts:
         box.exec()
         clicked = box.clickedButton()
         if clicked is dl_btn:
-            self.mw._start_gpu_runtime_download()
+            self.mw._start_gpu_runtime_download(kind)
         elif clicked is never_btn:
             beh.gpu_setup_prompt = "dismissed"
             self.mw.save_current_config()
@@ -235,7 +255,7 @@ class StartupPrompts:
             beh.update_skip_version = info.version
             self.mw.save_current_config()
 
-    def _start_gpu_runtime_download(self):
+    def _start_gpu_runtime_download(self, kind: str = "cuda"):
         if self._gpu_dl_thread and self._gpu_dl_thread.isRunning():
             return
         self.mw.update_log(self.mw.locale_manager.get_string("Gpu", "Download_Start"), "black")
@@ -261,7 +281,7 @@ class StartupPrompts:
         self._gpu_dl_progress = progress
 
         self._gpu_dl_thread = _ui("QThread")()
-        self._gpu_dl_worker = GpuRuntimeDownloadWorker(self.mw.locale_manager.get_string)
+        self._gpu_dl_worker = GpuRuntimeDownloadWorker(self.mw.locale_manager.get_string, kind=kind)
         self._gpu_dl_worker.moveToThread(self._gpu_dl_thread)
         self._gpu_dl_worker.log_message.connect(self.mw.update_log)
         self._gpu_dl_worker.progress_update.connect(

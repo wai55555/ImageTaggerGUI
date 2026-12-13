@@ -673,8 +673,8 @@ class MainWindow(QMainWindow):
     def _show_update_prompt(self, info):
         return self._startup._show_update_prompt(info)
 
-    def _start_gpu_runtime_download(self):
-        return self._startup._start_gpu_runtime_download()
+    def _start_gpu_runtime_download(self, kind: str = "cuda"):
+        return self._startup._start_gpu_runtime_download(kind)
 
     def _cancel_gpu_runtime_download(self):
         return self._startup._cancel_gpu_runtime_download()

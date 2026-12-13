@@ -104,13 +104,30 @@ def load_component_spec(resource_dir: Path | None = None) -> dict | None:
     # that check (CodeRabbit review, PR #21) and let a mismatched provider DLL load.
     if not isinstance(data.get("ort_version"), str) or not data["ort_version"].strip():
         return None
+    # DirectML 側のサブスペック（任意）。ある場合は CUDA 側と同じ検証を通す。
+    directml = data.get("directml")
+    if directml is not None:
+        if not isinstance(directml, dict):
+            return None
+        d_direct = directml.get("direct", [])
+        d_wheels = directml.get("wheels", [])
+        if not isinstance(d_direct, list) or not isinstance(d_wheels, list) or not (d_direct or d_wheels):
+            return None
+        if not all(isinstance(e, dict) and e.get("name") and e.get("url") and _is_pinned_sha256(e.get("sha256"))
+                   for e in d_direct):
+            return None
+        if not all(isinstance(e, dict) and e.get("url") and _is_pinned_sha256(e.get("sha256"))
+                   and isinstance(e.get("members"), list) and e["members"]
+                   for e in d_wheels):
+            return None
     return data
 
 
-def spec_total_bytes(spec: dict) -> int:
+def spec_total_bytes(spec: dict, kind: str = "cuda") -> int:
     """ダウンロード見込みバイト数（`bytes` 欄の合計。未記入は 0 扱い）。プロンプト表示用。"""
+    sub = spec if kind == "cuda" else (spec.get("directml") or {})
     total = 0
-    for item in list(spec.get("direct", [])) + list(spec.get("wheels", [])):
+    for item in list(sub.get("direct", [])) + list(sub.get("wheels", [])):
         if isinstance(item, dict):
             try:
                 total += int(item.get("bytes", 0) or 0)
@@ -148,11 +165,16 @@ class GpuRuntimeInstaller:
 
     # -- public -----------------------------------------------------------
 
-    def install(self, spec: dict, *, progress_cb: ProgressCb | None = None,
+    def install(self, spec: dict, *, kind: str = "cuda", progress_cb: ProgressCb | None = None,
                 log_cb: LogCb | None = None, stop_cb: StopCb | None = None) -> bool:
         log = log_cb or (lambda m, lv="info", **_kw: log_dbg(f"gpu_runtime[{lv}]: {m}"))
         stop = stop_cb or (lambda: False)
-        total = spec_total_bytes(spec) or 0
+        sub = spec if kind == "cuda" else spec.get("directml")
+        if not isinstance(sub, dict):
+            log(f"install aborted: no {kind} components in gpu_components.json", "error",
+                key="Runtime_Install_Aborted", args={"detail": f"no {kind} components"})
+            return False
+        total = spec_total_bytes(spec, kind) or 0
         done = 0
 
         def bump(n: int) -> None:
@@ -172,12 +194,12 @@ class GpuRuntimeInstaller:
             self._staging.mkdir(parents=True, exist_ok=True)
             planned: list[_Planned] = []
 
-            for item in spec.get("direct", []):
+            for item in sub.get("direct", []):
                 if stop():
                     raise _Stopped("stopped")
                 planned.append(self._fetch_direct(item, log, stop, bump))
 
-            for item in spec.get("wheels", []):
+            for item in sub.get("wheels", []):
                 if stop():
                     raise _Stopped("stopped")
                 planned.extend(self._fetch_wheel(item, log, stop, bump))
@@ -196,7 +218,7 @@ class GpuRuntimeInstaller:
                 seen[item.name] = item.location
 
             self._place(planned, log)
-            self._write_manifest(spec, planned)
+            self._write_manifest(spec, planned, kind)
             self._reset_staging(remove_only=True)  # success: nothing left to resume
             log("GPU components installed; restart to enable GPU inference",
                 key="Runtime_Installed_Restart")
@@ -455,9 +477,10 @@ class GpuRuntimeInstaller:
         log(f"placed {len(planned)} file(s)", key="Runtime_Placed_Files",
             args={"count": len(planned)})
 
-    def _write_manifest(self, spec: dict, planned: list[_Planned]) -> None:
+    def _write_manifest(self, spec: dict, planned: list[_Planned], kind: str = "cuda") -> None:
         payload = {
             "schema": SCHEMA,
+            "kind": kind,
             "ort_version": spec.get("ort_version", ""),
             "files": [{"name": p.name, "location": p.location, "sha256": p.sha256} for p in planned],
         }
