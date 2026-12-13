@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Qt
 
 import app_settings
-from utils import write_debug_log
 from model_registry import ModelEntry, config_mapping
+from utils import write_debug_log
 
 if TYPE_CHECKING:
     from main_window import MainWindow

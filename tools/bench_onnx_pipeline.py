@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 import statistics
 import subprocess
@@ -419,7 +418,7 @@ def _vram_used_mb() -> float | None:
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=5, check=False,
         )
         if out.returncode != 0:
             return None
@@ -565,8 +564,8 @@ def _warmup(tagger, settings_dict, images_dir: Path, batch_eff: int, warmup_imag
 
 
 def _child_record(args, mode: str) -> dict:
-    from onnx_providers import classify_provider
     import tagging_core
+    from onnx_providers import classify_provider
 
     record: dict = {
         "mode": mode,
@@ -581,7 +580,7 @@ def _child_record(args, mode: str) -> dict:
     vram_baseline = _vram_used_mb()
     sampler = _Sampler(vram_baseline)
     try:
-        tagger, settings_dict, entry = _build_tagger(args)
+        tagger, settings_dict, _entry = _build_tagger(args)
     except BaseException as e:
         record["valid"] = False
         record["invalid_reasons"].append(f"setup failed: {type(e).__name__}: {e}")
@@ -742,12 +741,12 @@ def _child_concurrent(args, record, tagger, settings_dict, image_paths, sampler)
                     barrier = threading.Barrier(2)
                     errors: list = []
 
-                    def _run(feed):
+                    def _run(feed, _barrier=barrier, _errors=errors):
                         try:
-                            barrier.wait(timeout=30)
+                            _barrier.wait(timeout=30)
                             tagger.session.run([out_name], feed)
-                        except BaseException as e:  # noqa: BLE001 - 記録用
-                            errors.append(e)
+                        except Exception as e:
+                            _errors.append(e)
 
                     threads = [threading.Thread(target=_run, args=(feed_a,)),
                                threading.Thread(target=_run, args=(feed_b,))]
@@ -853,7 +852,7 @@ def _env_info(images_dir: Path, image_files: list[Path]) -> dict:
     except Exception:
         info["onnxruntime"] = "取得不可"
     try:
-        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=5)
+        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=5, check=False)
         info["gpu"] = out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else "取得不可"
     except Exception:
         info["gpu"] = "取得不可"
@@ -892,6 +891,7 @@ def _prepare_fixture(images_dir: Path, target_images: int, work_root: Path) -> t
         while len(copied) < target_images and source_paths:
             src = source_paths[index % len(source_paths)]
             index += 1
+            variant = None
             try:
                 with Image.open(src) as im:
                     im.load()
@@ -899,6 +899,8 @@ def _prepare_fixture(images_dir: Path, target_images: int, work_root: Path) -> t
                     size = (max(1, int(im.width * scale)), max(1, int(im.height * scale)))
                     variant = im.convert("RGB").resize(size)
             except Exception:
+                variant = None
+            if variant is None:
                 continue
             rel_parent = src.relative_to(images_dir).parent
             target_dir = dest_root / rel_parent
@@ -920,7 +922,7 @@ def _run_child(args_list: list[str], timeout_s: float | None) -> dict | None:
     try:
         proc = subprocess.run(
             [sys.executable, *args_list],
-            capture_output=True, text=True, timeout=timeout_s,
+            capture_output=True, text=True, timeout=timeout_s, check=False,
         )
     except subprocess.TimeoutExpired:
         return {"valid": False, "invalid_reasons": [f"timeout ({timeout_s}s)"], "timed_out": True}
@@ -1020,8 +1022,7 @@ def run_matrix(args) -> dict:
     repeats = int(plan["repeat"])
 
     # マトリクス実行（反復はラウンドロビン順）。
-    grouped: dict = {}
-    grouped_hashes: dict = {}
+    groups: dict = {}
     for rep_index in range(repeats):
         for cond in planned:
             key = (cond["model_id"], cond["provider"])
@@ -1126,7 +1127,6 @@ def run_matrix(args) -> dict:
 
 
 def run_single(args) -> dict:
-    import tagging_core
 
     work_root = Path(tempfile.mkdtemp(prefix="onnx-bench-single-"))
     fixture_dir, fixture_meta = _prepare_fixture(Path(args.images), int(args.target_images or 100), work_root)

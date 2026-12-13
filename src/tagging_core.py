@@ -1,36 +1,36 @@
 from __future__ import annotations
 
-import sys
-import inspect
-import math
-import csv
-import json
 import configparser
-import traceback
+import csv
+import inspect
+import json
+import math
 import os
-from pathlib import Path
-from dataclasses import dataclass, field
-from enum import Enum, IntEnum, auto
-from typing import Mapping, Sequence, Any, Callable, TYPE_CHECKING
+import sys
+import traceback
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
 from concurrent.futures import wait as _futures_wait
+from dataclasses import dataclass, field
+from enum import Enum, IntEnum, auto
+from pathlib import Path
 from time import perf_counter
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 import constants
 from constants import BASE_DIR
 
 if TYPE_CHECKING:
     import numpy as np
+    import onnxruntime as ort  # type: ignore
     from numpy.typing import NDArray
     from PIL import Image, ImageOps
-    import onnxruntime as ort # type: ignore
 else:
     try:
         import numpy as np
+        import onnxruntime as ort  # type: ignore
         from numpy.typing import NDArray
         from PIL import Image, ImageOps
-        import onnxruntime as ort # type: ignore
     except ImportError:
         np = None
         NDArray = None
@@ -41,12 +41,16 @@ else:
 LOG_FILE_PATH = BASE_DIR / "debug_log.txt"
 CONFIG_PATH = BASE_DIR / "config.ini"
 
-from utils import config_mapping, log_dbg, GetString
-from app_settings import DEFAULT_CHARACTER_THRESHOLD, AppSettings, load_settings, normalize_hidden_onnx_value
+from app_settings import (
+    DEFAULT_CHARACTER_THRESHOLD,
+    AppSettings,
+    load_settings,
+    normalize_hidden_onnx_value,
+)
 from onnx_providers import classify_provider, make_session
 from text_io import atomic_write_text, long_path_str, read_text
 from text_io import is_file as text_is_file
-
+from utils import GetString, config_mapping, log_dbg
 
 # カテゴリ別の最大タグ数が1つも指定されていない場合に適用する出力上限。
 # 呼び出し側（GUI）は必ず設定値を渡すので、これが効くのは max_tags を省略して
@@ -72,11 +76,16 @@ if not TYPE_CHECKING:
 
 # REQ-3.3: バッチ処理の骨格（batch_runner）と共有する型は batch_types へ移した。
 # 既存の `from tagging_core import FileChange` 等が壊れないよう、ここで再エクスポートする。
-from batch_types import ExistingFileMode, FileChange, OverwriteDecision
 from batch_runner import (
     ERROR as _OUTCOME_ERROR,
+)
+from batch_runner import (
     UNCHANGED as _OUTCOME_UNCHANGED,
+)
+from batch_runner import (
     WRITTEN as _OUTCOME_WRITTEN,
+)
+from batch_runner import (
     BatchResult,
     ItemContext,
     ItemOutcome,
@@ -84,7 +93,7 @@ from batch_runner import (
     is_ask_target,
     run_batch,
 )
-
+from batch_types import ExistingFileMode, FileChange, OverwriteDecision
 
 EXISTING_FILE_MODE_MAP: dict[str, ExistingFileMode] = {
     "ASK": ExistingFileMode.ASK,
@@ -2167,9 +2176,7 @@ class _TaggingPipeline:
         if self.elig_ptr - self.head >= self.gap_cap:
             return True
         window_full = self._window_count() >= self.window_cap or self.reserved_bytes >= self.byte_cap
-        if window_full and not self.futures:
-            return True
-        return False
+        return bool(window_full and not self.futures)
 
     # --- 推論と書込 -------------------------------------------------------
     def _discard_next_window(self, keep: set[int]) -> None:
@@ -2314,8 +2321,8 @@ class _TaggingPipeline:
         if batch:
             try:
                 self._attempt_infer(batch)
-            except Exception:
-                pass
+            except Exception as flush_error:
+                log_dbg(f"onnx pipeline: fatal cleanup flush failed: {type(flush_error).__name__}: {flush_error}")
         while self.head < self.total and self.head in self.dispositions:
             self._finalize_disposition(self.head, emit_progress=False)
         while self.head < self.total and self.head in self.contexts:
@@ -2441,7 +2448,7 @@ def _run_tagging_pipeline(
     changes_out,
     stats,
     unsupported_reason=None,
-) -> list:
+) -> BatchResult:
     """タグ付けパイプラインの入口。process_image_loop からだけ呼ばれる。"""
     pipeline = _TaggingPipeline(
         tagger=tagger, settings=settings, image_paths=image_paths,

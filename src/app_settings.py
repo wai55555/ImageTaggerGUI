@@ -4,12 +4,12 @@ import math
 import os
 import threading
 import time
-from typing import Any
-from dataclasses import dataclass, field, is_dataclass, fields
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
+from typing import Any
 
 from text_io import atomic_write_text
-from utils import write_debug_log, GetString, default_get_string_fallback
+from utils import GetString, default_get_string_fallback, write_debug_log
 from vlm_profiles import DEFAULT_MAX_OUTPUT_TOKENS
 
 _get_string: GetString = default_get_string_fallback

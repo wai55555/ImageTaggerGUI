@@ -605,7 +605,6 @@ def test_seed_pure_function_matches_controller(tmp_path):
         "default_limits": {"general": 42},
     }
     thresholds, limits = tagging_core.seed_thresholds_limits(ui_cfg)
-    fake_entry = SimpleNamespace(config={"ui": ui_cfg})
     controller = object.__new__(mmc.ModelModeController)
     for category in ui_cfg["categories"]:
         assert thresholds[category] == controller._model_default_threshold(ui_cfg, category)
