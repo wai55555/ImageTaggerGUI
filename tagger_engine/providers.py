@@ -106,6 +106,10 @@ def resolve_runtime_route(preference, vendor_ids=None) -> str:
     return route_from_vendor_ids(ids)
 
 
+_UNSET: Any = object()
+_VENDOR_IDS_CACHE: Any = _UNSET
+
+
 def enumerate_gpu_vendor_ids() -> list[int] | None:
     """Windows のGPUアダプタ列挙でベンダーIDを得る（失敗時は None）。
 
@@ -116,6 +120,9 @@ def enumerate_gpu_vendor_ids() -> list[int] | None:
     """
     if not sys.platform.startswith("win"):
         return None
+    global _VENDOR_IDS_CACHE
+    if _VENDOR_IDS_CACHE is not _UNSET:
+        return list(_VENDOR_IDS_CACHE) if _VENDOR_IDS_CACHE is not None else None
     try:
         import subprocess
 
@@ -123,13 +130,17 @@ def enumerate_gpu_vendor_ids() -> list[int] | None:
             ["powershell", "-NoProfile", "-Command",
              "(Get-CimInstance Win32_VideoController).PNPDeviceID"],
             capture_output=True, text=True, timeout=10, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0 or not proc.stdout:
+            _VENDOR_IDS_CACHE = None
             return None
         import re
 
-        return [int(m, 16) for m in re.findall(r"VEN_([0-9A-Fa-f]{4})", proc.stdout)]
+        _VENDOR_IDS_CACHE = [int(m, 16) for m in re.findall(r"VEN_([0-9A-Fa-f]{4})", proc.stdout)]
+        return list(_VENDOR_IDS_CACHE)
     except (OSError, subprocess.SubprocessError):
+        _VENDOR_IDS_CACHE = None
         return None
 
 
@@ -252,15 +263,16 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
 
     files = data.get("files")
     if isinstance(files, list) and files:
+        manifest_kind = data.get("kind") or "cuda"
+        if kind is not None and manifest_kind != kind:
+            return None  # 別の種別のコンポーネントは使わない
         manifest_version = data.get("ort_version")
-        if isinstance(manifest_version, str) and manifest_version:
-            ort_mod = _resolve_ort(ort_module)
-            running_version = getattr(ort_mod, "__version__", None) if ort_mod is not None else None
-            if running_version and running_version != manifest_version:
-                return None  # built for a different onnxruntime-gpu version
-            manifest_kind = data.get("kind") or "cuda"
-            if kind is not None and manifest_kind != kind:
-                return None  # 別の種別のコンポーネントは使わない
+        if not isinstance(manifest_version, str) or not manifest_version.strip():
+            return None  # バージョン欠落のmanifestは照合不能として使わない
+        ort_mod = _resolve_ort(ort_module)
+        running_version = getattr(ort_mod, "__version__", None) if ort_mod is not None else None
+        if running_version and running_version != manifest_version:
+            return None  # built for a different onnxruntime-gpu version
         normalized: list[dict] = []
         for entry in files:
             if not isinstance(entry, dict):
@@ -326,9 +338,6 @@ def resolve_providers(
     if device == "cpu":
         return list(CPU_ONLY)
 
-    route = resolve_runtime_route(device)
-    log_dbg(f"resolve_providers: onnx_device={device!r} -> route={route}")
-
     ort_mod = _resolve_ort(ort_module)
     if ort_mod is None:
         if device in ("cuda", "directml"):
@@ -340,40 +349,48 @@ def resolve_providers(
     except Exception:  # pragma: no cover - defensive
         available = set()
 
-    if route == "directml":
-        reasons: list[str] = []
-        if "DmlExecutionProvider" not in available:
-            reasons.append("DmlExecutionProvider not offered by this onnxruntime build")
-        # 明示指定は利用者が自分で用意した宣言として素直に試す（駄目なら
-        # make_session が CPU へフォールバックし warning を残す）。
-        # auto は既定なので保守的に、DL 済みのときだけ opt-in する。
-        if device != "directml" and not gpu_runtime_ready(
-                base_dir, ort_module=ort_mod, provider_name="DmlExecutionProvider"):
-            reasons.append("gpu_runtime/ not present or incomplete (directml)")
-        if not reasons:
-            return list(DML_THEN_CPU)
-        if device == "directml":
-            log_dbg("resolve_providers: onnx_device=directml requested but falling back to CPU ("
-                    + "; ".join(reasons) + ")")
+    def _route_providers(cand: str) -> list[str]:
+        return list(DML_THEN_CPU) if cand == "directml" else list(CUDA_THEN_CPU)
+
+    def _route_ep(cand: str) -> str:
+        return "DmlExecutionProvider" if cand == "directml" else "CUDAExecutionProvider"
+
+    def _try(cand: str, *, require_ready: bool, why: str) -> list[str] | None:
+        ep = _route_ep(cand)
+        if ep not in available:
+            log_dbg(f"resolve_providers: {ep} not offered by this onnxruntime build ({why})")
+            return None
+        if require_ready and not gpu_runtime_ready(
+                base_dir, ort_module=ort_mod, provider_name=ep):
+            log_dbg(f"resolve_providers: gpu_runtime/ not ready for {cand} ({why})")
+            return None
+        return _route_providers(cand)
+
+    if device != "auto":
+        got = _try(device, require_ready=False, why=f"onnx_device={device}")
+        if got is not None:
+            log_dbg(f"resolve_providers: onnx_device={device!r} -> route={device}")
+            return got
+        log_dbg(f"resolve_providers: onnx_device={device} requested but falling back to CPU")
         return list(CPU_ONLY)
 
-    reasons = []
-    if "CUDAExecutionProvider" not in available:
-        reasons.append("CUDAExecutionProvider not offered by this onnxruntime build")
-    # gpu_runtime_ready() は「凍結 exe が自前 DL した CUDA/cuDNN が揃っているか」。
-    # onnx_device="cuda" は利用者が自分で CUDA を用意した宣言（例: pip install
-    # onnxruntime-gpu + nvidia-*）なので、このゲートは課さず素直に CUDA を試す
-    # （駄目なら make_session が CPU へフォールバックし warning を残す）。
-    # "auto" は既定なので保守的に、DL 済みのときだけ opt-in する。
-    if device != "cuda" and not gpu_runtime_ready(
-            base_dir, ort_module=ort_mod, provider_name="CUDAExecutionProvider"):
-        reasons.append("gpu_runtime/ not present or incomplete")
-
-    if not reasons:
-        return list(CUDA_THEN_CPU)
-
-    if device == "cuda":
-        log_dbg("resolve_providers: onnx_device=cuda requested but falling back to CPU (" + "; ".join(reasons) + ")")
+    # auto: 列挙で一択しつつ、選ばれた側が使えない場合はもう一方のGPU系を試す。
+    # 列挙に失敗した場合は DirectML を主候補にしつつ CUDA も試す
+    # （NVIDIA機で列挙だけ失敗してCPUに落ちる回帰を防ぐ）。
+    vendor_ids = enumerate_gpu_vendor_ids()
+    route = route_from_vendor_ids(vendor_ids)
+    log_dbg(f"resolve_providers: onnx_device='auto' -> route={route} (vendors={vendor_ids})")
+    candidates = [route] + (["cuda"] if route == "directml" else [])
+    for cand in candidates:
+        # 主候補は列挙に成功したときだけコンポーネント前提を課す。
+        # 列挙失敗時の副候補（CUDA）は素直に試し、セッション失敗は
+        # make_session が CPU へ落とす。
+        require_ready = cand == route and vendor_ids is not None
+        got = _try(cand, require_ready=require_ready, why="auto")
+        if got is not None:
+            if cand != route:
+                log_dbg(f"resolve_providers: auto fell back from {route} to {cand}")
+            return got
     return list(CPU_ONLY)
 
 

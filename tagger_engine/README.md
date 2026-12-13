@@ -78,3 +78,20 @@ print(tagger_engine.tagger_identity(built.tagger))
   per-tagger `tagger_identity()` (model id, tags fingerprint, effective
   provider, fixed batch dim, unsupported reason) provide separation-key
   material; defining equivalence classes is the caller's job.
+
+## GPU / DirectML routing
+
+- `onnx_device` values: `auto` / `cpu` / `cuda` / `directml`. `auto` first
+  tries the detected route (NVIDIA vendor id -> CUDA, everything else
+  including enumeration failure -> DirectML), then the other GPU route,
+  then CPU. Explicit `cuda` / `directml` requests try that provider and
+  fall back to CPU with a logged reason when unavailable.
+- Call `tagger_engine.providers.prepare_runtime()` (or the app entry's
+  preload) before importing onnxruntime so a downloaded DirectML core
+  library can be mirrored into `capi/` in time. Swapping after import is
+  not possible and is reported as a failure.
+- The `gpu` extra alone is not enough for CUDA: the CUDA provider DLL and
+  NVIDIA runtime libraries must also be present (pip `nvidia-*-cu12`
+  wheels in a source environment, or the downloadable `gpu_runtime/`
+  components in the frozen app). Without a valid `gpu_runtime/`
+  manifest, `auto` falls back to CPU.

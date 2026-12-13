@@ -628,7 +628,7 @@ def test_ready_files_form_all_present(tmp_path):
     (root / "cudnn64_9.dll").write_bytes(b"x")
     (root / "onnxruntime_providers_cuda.dll").write_bytes(b"x")
     (root / "manifest.json").write_text(json.dumps({
-        "schema": 1, "files": [
+        "schema": 1, "ort_version": "1.23.0", "files": [
             {"name": "cudnn64_9.dll", "location": "gpu_runtime"},
             {"name": "onnxruntime_providers_cuda.dll", "location": "capi"}],
     }), encoding="utf-8")

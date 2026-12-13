@@ -720,6 +720,7 @@ class OnnxTagger:
         self.get_string = get_string if get_string else _get_string
         self.inference_config = inference_config if inference_config is not None else InferenceConfig()
         self.unsupported_reason: str | None = self.inference_config.unsupported_reason
+        self.model_path = Path(model_path)
         self.input_batch_dim: int | None = None
         self.effective_provider: str = ""
         self.session_providers: list[str] = []
@@ -1552,6 +1553,10 @@ def seed_thresholds_limits(ui_cfg: dict, categories=None, *, as_enum: bool = Fal
     if as_enum:
         thresholds = {cat: 1.1 for cat in TagCategory}
         limits = {cat: 0 for cat in TagCategory}
+    else:
+        # 文字列キー形も遮断済みで返す（そのまま推論へ渡しても漏れない）。
+        thresholds = {name: 1.1 for name in CATEGORY_NAME_TO_ENUM}
+        limits = {name: 0 for name in CATEGORY_NAME_TO_ENUM}
     for category in cats:
         if not isinstance(category, str):
             continue

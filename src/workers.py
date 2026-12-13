@@ -432,14 +432,19 @@ class DownloaderWorker(QObject):
     def _mark_model_as_unverified(self):
         """REQ-E6(b): 不完全の疑いがあるファイルを含むモデルの verified を取り消す。"""
         try:
-            update_model_verification_status(self.model_id, False, self.get_string)
-            write_debug_log(f"DownloaderWorker: cleared the verified flag for '{self.model_id}' because a downloaded file could not be proven complete.")
+            if update_model_verification_status(self.model_id, False, self.get_string):
+                write_debug_log(f"DownloaderWorker: cleared the verified flag for '{self.model_id}' because a downloaded file could not be proven complete.")
+            else:
+                write_debug_log(f"DownloaderWorker: failed to clear the verified flag for '{self.model_id}' (save_config returned False).")
         except Exception as e:
             write_debug_log(f"DownloaderWorker: failed to clear the verified flag for '{self.model_id}': {e}")
 
     def _mark_model_as_verified(self):
         try:
-            update_model_verification_status(self.model_id, True, self.get_string)
+            if not update_model_verification_status(self.model_id, True, self.get_string):
+                self.log_message.emit(self.get_string("Workers", "DownloaderWorker_ModelVerified_Fail"), "red")
+                write_debug_log(str(self.get_string("Workers", "DownloaderWorker_ModelVerified_Fail_Debug", e="save_config returned False")), self.get_string)
+                return
             self.log_message.emit(self.get_string("Workers", "DownloaderWorker_ModelVerified_Success"), "green")
             write_debug_log(str(self.get_string("Workers", "DownloaderWorker_ModelVerified_Success_Debug")), self.get_string)
 
@@ -862,8 +867,11 @@ class TaggerThreadWorker(QObject):
 
     def _mark_model_as_unverified(self):
         try:
-            update_model_verification_status(self._settings.model.model_id, False, self.get_string)
-            self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_ModelUnverified"), "orange")
+            if update_model_verification_status(self._settings.model.model_id, False, self.get_string):
+                self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_ModelUnverified"), "orange")
+            else:
+                # 保存失敗時は成功扱いにせず、設定を更新できなかったことを表示する。
+                self.log_message.emit(self.get_string("ConfigUtils", "ModelVerification_Update_Failed_Debug", e="save_config returned False"), "red")
             self.model_status_changed.emit()
         except Exception as e:
             write_debug_log(str(f"Debug: Failed to save model unverified status: {e}"), self.get_string)
@@ -900,13 +908,23 @@ class TaggerThreadWorker(QObject):
             # user can see GPU acceleration is (or isn't) active without opening the log
             # file. onnx_providers already handled any fallback; this is just a report.
             try:
-                on_gpu = tagger.session.get_providers()[0] == "CUDAExecutionProvider"
+                _actual_providers = tagger.session.get_providers() or []
+                on_gpu = bool(_actual_providers) and tagging_core.classify_provider(_actual_providers[0]) == "gpu"
             except Exception:
+                _actual_providers = []
                 on_gpu = False
             self.log_message.emit(
                 self.get_string("Workers", "TaggerThreadWorker_Provider_Gpu" if on_gpu
                                 else "TaggerThreadWorker_Provider_Cpu"),
                 "green" if on_gpu else "black")
+            # 明示指定/autoでGPU系を要求したのにCPUへ落ちた場合は理由をGUIログにも出す
+            # （解決側のデバッグログだけでは理由が届かない）。
+            _pref = str(getattr(self._settings.behavior, "onnx_device", "auto") or "auto").lower()
+            _expected_ep = {"cuda": "CUDAExecutionProvider", "directml": "DmlExecutionProvider"}.get(_pref)
+            if _expected_ep and (_actual_providers[:1] != [_expected_ep]):
+                _actual = _actual_providers[0] if _actual_providers else "none"
+                self.log_message.emit(
+                    f"requested { _pref} unavailable; using {_actual}", "orange")
 
             # 非対応モデルの理由表示・未検証化は、画像0件でもここで行う（列挙前）。
             # 非対応時は共有タグCSVの取得も行わない。
@@ -1015,8 +1033,10 @@ class CaptionerThreadWorker(QObject):
 
     def _mark_model_as_unverified(self):
         try:
-            update_model_verification_status(self._settings.model.model_id, False, self.get_string)
-            self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_ModelUnverified"), "orange")
+            if update_model_verification_status(self._settings.model.model_id, False, self.get_string):
+                self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_ModelUnverified"), "orange")
+            else:
+                self.log_message.emit(self.get_string("ConfigUtils", "ModelVerification_Update_Failed_Debug", e="save_config returned False"), "red")
             self.model_status_changed.emit()
         except Exception as e:
             write_debug_log(str(f"Debug: Failed to save model unverified status: {e}"), self.get_string)

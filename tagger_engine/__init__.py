@@ -178,8 +178,44 @@ def tagger_identity(tagger) -> dict[str, Any]:
     tags_fingerprint = _hashlib.sha256(
         "\n".join(f"{getattr(t, 'name', '')}\t{int(getattr(t, 'category', 0) or 0)}" for t in tags)
         .encode("utf-8")).hexdigest()[:16] if tags else ""
+    weights_fingerprint = ""
+    _mp = getattr(tagger, "model_path", None)
+    if _mp is not None:
+        try:
+            _p = Path(_mp)
+            if _p.is_file():
+                _h = _hashlib.sha256()
+                _size = _p.stat().st_size
+                _h.update(str(_size).encode())
+                with _p.open("rb") as _f:
+                    _h.update(_f.read(1024 * 1024))
+                    if _size > 1024 * 1024:
+                        _f.seek(max(0, _size - 1024 * 1024))
+                        _h.update(_f.read(1024 * 1024))
+                weights_fingerprint = _h.hexdigest()[:16]
+        except OSError:
+            weights_fingerprint = ""
+    _cfg = getattr(tagger, "inference_config", None)
+    preprocess = {
+        "input_size": int(getattr(_cfg, "input_size", 0) or 0),
+        "layout": str(getattr(_cfg, "layout", "") or ""),
+        "channel_order": str(getattr(_cfg, "channel_order", "") or ""),
+        "rescale_to_unit": bool(getattr(_cfg, "rescale_to_unit", True)),
+        "pad_color_rgb": list(getattr(_cfg, "pad_color_rgb", ()) or ()),
+        "alpha_background_rgb": (list(_cfg.alpha_background_rgb)
+                                  if getattr(_cfg, "alpha_background_rgb", None) is not None else None),
+        "normalize_mean": (list(_cfg.normalize_mean)
+                            if getattr(_cfg, "normalize_mean", None) is not None else None),
+        "normalize_std": (list(_cfg.normalize_std)
+                           if getattr(_cfg, "normalize_std", None) is not None else None),
+        "extra_inputs": list(getattr(_cfg, "extra_inputs", ()) or ()),
+        "output_activation": str(getattr(_cfg, "output_activation", "") or ""),
+        "resampling": str(getattr(_cfg, "resampling", "") or ""),
+    } if _cfg is not None else {}
     return {
         "model_id": str(getattr(tagger, "model_id", "") or ""),
+        "weights_fingerprint": weights_fingerprint,
+        "preprocess": preprocess,
         "engine_version": engine_version(),
         "ort_version": ort_version(),
         "preprocess_version": preprocess_version(),

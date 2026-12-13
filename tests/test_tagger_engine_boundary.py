@@ -6,6 +6,7 @@
 - 進捗・停止・破損画像の通知と会計
 - 版情報と実効値が取得できること
 """
+import json
 import os
 import subprocess
 import sys
@@ -564,3 +565,14 @@ def test_serial_fallback_contract(tmp_path):
     assert result.errors == 1
     assert len(result.changes) == 2
     assert written_calls == [0, 1, 2]
+
+
+def test_ready_files_rejects_manifest_without_ort_version(tmp_path):
+    root = tmp_path / "gpu_runtime"
+    root.mkdir(parents=True)
+    (root / "x.dll").write_bytes(b"x")
+    (root / "manifest.json").write_text(json.dumps({
+        "schema": 1, "kind": "directml",
+        "files": [{"name": "x.dll", "location": "gpu_runtime"}]}), encoding="utf-8")
+    from tagger_engine import providers as _prov
+    assert _prov._read_ready_files(tmp_path, kind="directml") is None

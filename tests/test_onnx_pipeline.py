@@ -609,7 +609,9 @@ def test_seed_pure_function_matches_controller(tmp_path):
     for category in ui_cfg["categories"]:
         assert thresholds[category] == controller._model_default_threshold(ui_cfg, category)
         assert limits[category] == controller._model_default_limit(ui_cfg, category)
-    assert set(thresholds) == {"general", "character", "rating"}
+    # 既定形も遮断済みで返る（未宣言カテゴリは閾値1.1・上限0）。
+    assert thresholds["artist"] == 1.1 and limits["artist"] == 0
+    assert thresholds["general"] == 0.44
 
 
 def test_build_inference_config_unsupported_fields_fall_back():
