@@ -309,7 +309,6 @@ def test_main_window_image_view_uses_normalized_translation_key():
     ns._delete_image_tag = lambda tag: None
     ns._current_image_tags = ["long_hair"]
     ns._current_image_tag_page = 0
-    ns._tag_display_language = "日本語"
     ns.tag_translation_map = {"long hair": ["長い髪"]}
     ns._tag_button_min_width = 1
     ns._tag_button_min_height = 1
@@ -320,7 +319,9 @@ def test_main_window_image_view_uses_normalized_translation_key():
     ns._controls_enabled = True  # Phase 2: チップは錠状態を引き継いで生成される
 
     import tag_panel
-    tag_panel.TagPanel(ns)._display_image_tag_page()
+    panel = tag_panel.TagPanel(ns)
+    panel._tag_display_language = "日本語"
+    panel._display_image_tag_page()
     assert [b.text() for b in ns.tag_buttons_for_image] == ["長い髪"]
 
 

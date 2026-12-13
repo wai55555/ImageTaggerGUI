@@ -66,11 +66,11 @@ def _drain_update_check(w, timeout=10.0):
     """Pump the GUI event loop until the UpdateCheckWorker thread (if any) has
     delivered its result and been torn down by _on_update_check_finished."""
     deadline = time.monotonic() + timeout
-    while w._update_check_thread is not None and time.monotonic() < deadline:
+    while w._startup._update_check_thread is not None and time.monotonic() < deadline:
         _APP.processEvents()
         time.sleep(0.01)
-    assert w._update_check_thread is None, "update-check thread did not finish in time"
-    assert w._update_check_worker is None
+    assert w._startup._update_check_thread is None, "update-check thread did not finish in time"
+    assert w._startup._update_check_worker is None
 
 
 def _mw_ready():
@@ -167,7 +167,7 @@ def test_no_thread_and_no_network_when_dismissed(monkeypatch):
     w.settings.behavior.update_check = "dismissed"
     w._maybe_prompt_update_check()
 
-    assert w._update_check_thread is None, "dismissed must not start the worker thread"
+    assert w._startup._update_check_thread is None, "dismissed must not start the worker thread"
     assert calls == [], "dismissed must skip the network check entirely"
     assert w.settings.behavior.update_check_last == "", "dismissed must not touch the timestamp"
     w.close()
@@ -185,7 +185,7 @@ def test_no_thread_and_no_network_within_24h_throttle(monkeypatch):
     w.settings.behavior.update_check_last = recent.isoformat()
     w._maybe_prompt_update_check()
 
-    assert w._update_check_thread is None
+    assert w._startup._update_check_thread is None
     assert calls == [], "a check within the last 24h must not hit the network again"
     assert w.settings.behavior.update_check_last == recent.isoformat(), "throttled: timestamp untouched"
     w.close()
@@ -199,7 +199,7 @@ def test_checks_again_after_24h_and_updates_timestamp(monkeypatch):
     w.settings.behavior.update_check_last = old.isoformat()
     w._maybe_prompt_update_check()
 
-    assert w._update_check_thread is not None, "after 24h the check must run"
+    assert w._startup._update_check_thread is not None, "after 24h the check must run"
     new_last = datetime.fromisoformat(w.settings.behavior.update_check_last)
     assert new_last > old
     _drain_update_check(w)
@@ -220,7 +220,7 @@ def test_unparseable_or_future_timestamp_is_treated_as_never_checked(monkeypatch
     w.settings.behavior.update_check_last = bad_last
     w._maybe_prompt_update_check()
 
-    assert w._update_check_thread is not None
+    assert w._startup._update_check_thread is not None
     new_last = datetime.fromisoformat(w.settings.behavior.update_check_last)
     assert new_last <= datetime.now(timezone.utc)
     _drain_update_check(w)
@@ -237,7 +237,7 @@ def test_naive_timestamp_within_24h_is_still_throttled(monkeypatch):
     w.settings.behavior.update_check_last = recent_naive.isoformat()
     w._maybe_prompt_update_check()
 
-    assert w._update_check_thread is None
+    assert w._startup._update_check_thread is None
     w.close()
 
 
@@ -282,14 +282,14 @@ def test_second_call_while_check_is_running_is_ignored(monkeypatch):
     w = _mw_ready()  # (patched after: the automatic startup check must not block on the gate)
     monkeypatch.setattr(UC, "check_for_update", lambda *a, **k: gate.wait(10) and None)
     w._maybe_prompt_update_check()
-    first_thread = w._update_check_thread
+    first_thread = w._startup._update_check_thread
     first_last = w.settings.behavior.update_check_last
     assert first_thread is not None and first_thread.isRunning()
     time.sleep(0.02)  # make a second timestamp distinguishable if it were written
 
     w._maybe_prompt_update_check()
 
-    assert w._update_check_thread is first_thread
+    assert w._startup._update_check_thread is first_thread
     assert w.settings.behavior.update_check_last == first_last
     gate.set()
     _drain_update_check(w)
@@ -332,7 +332,7 @@ def test_close_while_check_is_running_does_not_hang_or_prompt(monkeypatch):
                         lambda *a, **k: (gate.wait(10) and None) or _fake_update_info())
     _FakeBox.instances.clear()
     w._maybe_prompt_update_check()
-    thread = w._update_check_thread
+    thread = w._startup._update_check_thread
     assert thread is not None and thread.isRunning()
 
     gate.set()
@@ -341,6 +341,48 @@ def test_close_while_check_is_running_does_not_hang_or_prompt(monkeypatch):
     _APP.processEvents()
     _APP.processEvents()  # deliver the queued check_finished, if any
     assert _FakeBox.instances == []
+
+
+def test_startup_stop_all_stops_and_joins_both_owned_systems():
+    """stop_all() is what closeEvent relies on for these two systems: it must
+    request stop() + quit() on each running thread and wait through the window's
+    helper, without needing the references to live on MainWindow."""
+    from types import SimpleNamespace
+
+    import startup_prompts
+
+    calls: list = []
+
+    class _FakeThread:
+        def __init__(self, name):
+            self.name = name
+        def isRunning(self):
+            return True
+        def quit(self):
+            calls.append(("quit", self.name))
+
+    class _FakeWorker:
+        def __init__(self, name):
+            self.name = name
+        def stop(self):
+            calls.append(("stop", self.name))
+
+    gpu_thread, gpu_worker = _FakeThread("gpu"), _FakeWorker("gpu")
+    upd_thread, upd_worker = _FakeThread("update"), _FakeWorker("update")
+    fake_mw = SimpleNamespace(
+        _wait_for_tagger_thread_stop=lambda thread, timeout=5.0: calls.append(("wait", thread.name)) or True,
+        _detach_running_thread=lambda thread, worker: calls.append(("detach", thread.name)),
+    )
+    sp = startup_prompts.StartupPrompts(fake_mw)
+    sp._gpu_dl_thread, sp._gpu_dl_worker = gpu_thread, gpu_worker
+    sp._update_check_thread, sp._update_check_worker = upd_thread, upd_worker
+
+    sp.stop_all()
+
+    assert calls == [
+        ("stop", "gpu"), ("quit", "gpu"), ("wait", "gpu"),
+        ("stop", "update"), ("quit", "update"), ("wait", "update"),
+    ]
 
 
 # --------------------------------------------------------------------------
@@ -541,3 +583,79 @@ def test_gpu_prompt_runs_before_update_check_in_initial_load(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_tag_display_language_order_matches_combo():
+    from tag_panel import TagPanel
+
+    w = _mw_ready()
+    try:
+        combo = tuple(w.language_combo.itemText(i)
+                      for i in range(w.language_combo.count()))
+        assert combo == TagPanel.TAG_DISPLAY_LANGUAGES
+    finally:
+        w.close()
+        _APP.processEvents()
+
+
+def test_bulk_page_restore_clamps_and_changes_within_bounds():
+    from types import SimpleNamespace
+    from tag_panel import TagPanel
+    import constants
+
+    panel = object.__new__(TagPanel)
+    mw = SimpleNamespace(_current_page=0, _all_tags=[], displayed=0,
+                         display_current_tag_page=lambda: setattr(mw, "displayed", mw.displayed + 1))
+    panel.mw = mw
+    assert panel._clamped_bulk_page(0, None) == 0
+    assert panel._clamped_bulk_page(constants.TAGS_PER_PAGE * 3, 5) == 2
+    mw._all_tags = [("tag", 1)] * (constants.TAGS_PER_PAGE * 3)
+    mw._current_page = 0
+    panel.change_bulk_page(1)
+    assert mw._current_page == 1
+    panel.change_bulk_page(-1)
+    assert mw._current_page == 0
+    panel.change_bulk_page(-1)
+    assert mw._current_page == 0
+
+
+def test_startup_stop_all_detaches_when_wait_fails():
+    from types import SimpleNamespace
+    import startup_prompts
+
+    calls = []
+
+    class _Thread:
+        def isRunning(self):
+            return True
+        def quit(self):
+            calls.append("quit")
+
+    class _Worker:
+        def stop(self):
+            calls.append("stop")
+
+    fake_mw = SimpleNamespace(
+        _wait_for_tagger_thread_stop=lambda thread, timeout=5.0: False,
+        _detach_running_thread=lambda thread, worker: calls.append("detach"),
+    )
+    sp = startup_prompts.StartupPrompts(fake_mw)
+    sp._gpu_dl_thread, sp._gpu_dl_worker = _Thread(), _Worker()
+    sp.stop_all()
+    assert calls == ["stop", "quit", "detach"]
+
+
+def test_tags_loaded_slot_passes_the_saved_page():
+    w = _mw_ready()
+    seen = []
+    original = w._update_bulk_tag_buttons
+    w._update_bulk_tag_buttons = lambda tags, saved_page=None: seen.append((tags, saved_page))
+    try:
+        w._tag_loader_saved_page = 2
+        w._on_tags_loaded([("tag", 1)])
+        assert seen == [([("tag", 1)], 2)]
+        assert w._tag_loader_saved_page is None
+    finally:
+        w._update_bulk_tag_buttons = original
+        w.close()
+        _APP.processEvents()

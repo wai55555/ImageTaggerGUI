@@ -317,11 +317,8 @@ class MainWindow(QMainWindow):
         self._vlm_settings_dialog = None
         self._download_thread: QThread | None = None
         self._downloader_worker: DownloaderWorker | None = None
-        self._gpu_dl_thread: QThread | None = None
-        self._gpu_dl_worker: GpuRuntimeDownloadWorker | None = None
-        self._gpu_dl_progress: QProgressDialog | None = None
-        self._update_check_thread: QThread | None = None
-        self._update_check_worker: UpdateCheckWorker | None = None
+        # 更新チェックと GPU ダウンロードのスレッド/ワーカー/進捗ダイアログは
+        # StartupPrompts が自前で持つ（生成も終了時の停止もそちらが担当する）。
         self._bulk_tag_thread: QThread | None = None
         self._bulk_tag_worker: BulkTagWorker | None = None
         self.tag_thread: QThread | None = None
@@ -391,7 +388,7 @@ class MainWindow(QMainWindow):
         self._model_mode = ModelModeController(self)
         # 起動時プロンプト（GPU 導入提案・更新チェック）の判定と状態（REQ-6.2）。
         self._startup = StartupPrompts(self)
-        # タグ表示・編集パネル（REQ-6.4）。ロック判定の正本は MainWindow のまま。
+        # タグ表示・編集パネル（REQ-6.4）。処理中判定の正本は WorkerHost にある。
         self._tag_panel = TagPanel(self)
         # スライダー同期・touched・設定保存（REQ-6.3）。
         self._settings_binding = SettingsBinding(self)
@@ -409,7 +406,7 @@ class MainWindow(QMainWindow):
         self._tag_map_abandoned_at: float | None = None
         # キャプション編集欄が最後にロード／保存した内容（REQ-4.3 の dirty 判定）。
         self._caption_loaded_text: str = ""
-        self._tag_display_language: str = "English"
+        # タグ表示言語の正本は TagPanel が持つ（コンボは表示専用）。
         self._current_caption_image_path: Path | None = None
 
         # Tag cache for hover highlight feature
@@ -660,7 +657,7 @@ class MainWindow(QMainWindow):
         self.display_current_tag_page()
         self._display_image_tag_page()
         self.grid_view_widget.set_tag_display_language(
-            self._tag_display_language, self.tag_translation_map)
+            self._tag_panel._tag_display_language, self.tag_translation_map)
         return True
 
     def _maybe_prompt_gpu_setup(self):
@@ -669,6 +666,7 @@ class MainWindow(QMainWindow):
     def _maybe_prompt_update_check(self):
         return self._startup._maybe_prompt_update_check()
 
+    @Slot(object)
     def _on_update_check_finished(self, info):
         return self._startup._on_update_check_finished(info)
 
@@ -684,9 +682,11 @@ class MainWindow(QMainWindow):
     def _on_gpu_dl_progress_destroyed(self):
         return self._startup._on_gpu_dl_progress_destroyed()
 
+    @Slot(int, float, float)
     def _on_gpu_runtime_progress(self, percent: int, done_mb: float, total_mb: float):
         return self._startup._on_gpu_runtime_progress(percent, done_mb, total_mb)
 
+    @Slot(bool)
     def _on_gpu_runtime_finished(self, ok: bool):
         return self._startup._on_gpu_runtime_finished(ok)
 
@@ -853,10 +853,9 @@ class MainWindow(QMainWindow):
             # The bulk add/delete UI is hidden in caption mode anyway (spec.md 8.3節).
             return
 
-        if preserve_page:
-            self._saved_bulk_page = self._current_page
-        else:
-            self._saved_bulk_page = None
+        # 再読込前のページは完了時に引数で渡す（属性への退避をやめ、読み込み中の
+        # ページ変更や古い完了通知と混線しない形にする）。
+        saved_page = self._current_page if preserve_page else None
 
         if self.tag_thread and self.tag_thread.isRunning():
             old_thread, old_worker = self.tag_thread, self.tag_worker
@@ -865,13 +864,16 @@ class MainWindow(QMainWindow):
                 old_worker.stop()
                 # 古いスレッドのシグナルを切断して二重発火・混線を防ぐ
                 # （REQ-6.6(b) / R8-1: tags_loaded だけでなく finished も切る）。
-                for signal, slot in (
-                        (old_worker.tags_loaded, self._update_bulk_tag_buttons),
-                        (old_worker.finished, self._on_tag_loader_finished)):
-                    try:
-                        signal.disconnect(slot)
-                    except (RuntimeError, TypeError):
-                        pass
+                # tags_loaded 側は引数を捕捉した lambda を繋ぐため個別切断ができず、
+                # このシグナルの接続は全て外す（繋ぐのはこの完了スロットだけ）。
+                try:
+                    old_worker.tags_loaded.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+                try:
+                    old_worker.finished.disconnect(self._on_tag_loader_finished)
+                except (RuntimeError, TypeError):
+                    pass
             old_thread.quit()
             if not self._wait_for_tagger_thread_stop(old_thread, timeout=1.0):
                 # U-6: terminate() は使わない（読み取り専用のローダなので自然終了を待てる）。
@@ -897,7 +899,8 @@ class MainWindow(QMainWindow):
         self.tag_worker.moveToThread(self.tag_thread)
         
         self.tag_thread.started.connect(self.tag_worker.run)
-        self.tag_worker.tags_loaded.connect(self._update_bulk_tag_buttons)
+        self._tag_loader_saved_page = saved_page
+        self.tag_worker.tags_loaded.connect(self._on_tags_loaded)
         self.tag_worker.finished.connect(self._on_tag_loader_finished)
         
         if self.loading_timer is None:
@@ -907,6 +910,13 @@ class MainWindow(QMainWindow):
         self.tag_thread.start()
         self.loading_timer.start(100)
     
+    @Slot(object)
+    def _on_tags_loaded(self, tags) -> None:
+        """Handle the loader result on the GUI thread with its saved page."""
+        saved_page = getattr(self, "_tag_loader_saved_page", None)
+        self._update_bulk_tag_buttons(tags, saved_page)
+        self._tag_loader_saved_page = None
+
     def _load_and_fit_image(self, item: QListWidgetItem | None):
         """Loads the image and its tags for the selected list item."""
         if item is None:
@@ -1230,8 +1240,8 @@ class MainWindow(QMainWindow):
         if self._image_viewer_dialog:
             self._image_viewer_dialog.close()
 
-    def _update_bulk_tag_buttons(self, all_tags: list[tuple[str, int]]):
-        return self._tag_panel._update_bulk_tag_buttons(all_tags)
+    def _update_bulk_tag_buttons(self, all_tags: list[tuple[str, int]], saved_page: int | None = None):
+        return self._tag_panel._update_bulk_tag_buttons(all_tags, saved_page)
 
     def _tag_display_grid_dims(self) -> tuple[int, int]:
         return self._tag_panel._tag_display_grid_dims()
@@ -1256,19 +1266,11 @@ class MainWindow(QMainWindow):
     def toggle_tag_language(self, index: int):
         return self._tag_panel.toggle_tag_language(index)
 
-    # .txt を書きうる実行が 1 つでも進行中か（REQ-2.2 の正本）。各ハンドラは
-    # 自前の部分的なガードではなくこの判定を見る。ダウンロードは .txt を書かないが、
-    # ロック中に編集経路だけが通る非対称を作らないため含める。メモリ内の状態だけを
-    # 参照し、経路ごとにファイル I/O を足さない（REQ-2.7）。状態の所有者は既存の
-    # フラグ群のままで、判定だけをここへ一本化する（NFR-9）。
+    # 処理中かどうかの判定の正本は WorkerHost._is_processing() にある
+    # （REQ-2.2 / REQ-2.7 / NFR-9）。ここは従来の呼出し側のための委譲に留める。
     def _is_processing(self) -> bool:
         """True while a run that can write .txt files is active."""
-        return bool(
-            self._is_downloading
-            or self._is_bulk_deleting
-            or (self._tagger_thread is not None and self._tagger_thread.isRunning())
-            or (self._bulk_tag_thread is not None and self._bulk_tag_thread.isRunning())
-        )
+        return self._workers._is_processing()
 
     def _update_ui_for_processing(self, is_running: bool, process_type: str):
         """Updates UI elements based on whether a process is starting or stopping."""
@@ -1383,8 +1385,6 @@ class MainWindow(QMainWindow):
 
         threads_to_stop: list[tuple[QThread | None, StoppableWorker | None]] = [ # type: ignore
             (self._download_thread, self._downloader_worker),
-            (self._gpu_dl_thread, self._gpu_dl_worker),
-            (self._update_check_thread, self._update_check_worker),
             (self._tagger_thread, self._tagger_worker),
             (self._bulk_tag_thread, self._bulk_tag_worker),
             (self.tag_thread, self.tag_worker)
@@ -1402,6 +1402,9 @@ class MainWindow(QMainWindow):
                     write_debug_log(f"DEBUG: closeEvent: Returned from stop() on worker {type(worker).__name__}.")
                 write_debug_log(f"DEBUG: closeEvent: Calling quit() on thread {thread}.")
                 thread.quit()
+
+        # 更新チェックと GPU ダウンロードは StartupPrompts が自分の系統を止めて待つ
+        self._startup.stop_all()
 
         # Now, wait for them to finish
         for thread, worker in threads_to_stop:
@@ -1674,11 +1677,7 @@ class MainWindow(QMainWindow):
 
     def _change_tag_page(self, delta: int):
         """Changes the displayed page for bulk tags."""
-        new_page = self._current_page + delta
-        total_pages = (len(self._all_tags) + constants.TAGS_PER_PAGE - 1) // constants.TAGS_PER_PAGE
-        if 0 <= new_page < total_pages:
-            self._current_page = new_page
-            self.display_current_tag_page()
+        return self._tag_panel.change_bulk_page(delta)
 
     def _change_image_tag_page(self, delta: int):
         """Changes the displayed page for single image tags."""

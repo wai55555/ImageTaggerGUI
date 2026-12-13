@@ -30,6 +30,13 @@ class StartupPrompts:
 
     def __init__(self, mw) -> None:
         self.mw = mw
+        # この結線が生成するスレッド/ワーカー/進捗ダイアログの参照は自前で持つ。
+        # 旧来は MainWindow の属性へ置かれ、closeEvent が全系統を列挙して止めていた。
+        self._update_check_thread = None
+        self._update_check_worker = None
+        self._gpu_dl_thread = None
+        self._gpu_dl_worker = None
+        self._gpu_dl_progress = None
 
     def _maybe_prompt_gpu_setup(self):
         """NVIDIA GPU が使えるビルドで GPU コンポーネント未整備なら、ダウンロードを尋ねる。
@@ -48,7 +55,7 @@ class StartupPrompts:
         beh = self.mw.settings.behavior
         if beh.onnx_device == "cpu":
             return
-        if self.mw._gpu_dl_thread and self.mw._gpu_dl_thread.isRunning():
+        if self._gpu_dl_thread and self._gpu_dl_thread.isRunning():
             return
         try:
             import onnxruntime
@@ -133,7 +140,7 @@ class StartupPrompts:
         beh = self.mw.settings.behavior
         if beh.update_check == "dismissed":
             return
-        if self.mw._update_check_thread is not None:
+        if self._update_check_thread is not None:
             # Still running, or finished but its check_finished slot hasn't run yet
             # (which is what clears this) - either way a second thread must not be
             # started on top of it.
@@ -161,25 +168,26 @@ class StartupPrompts:
         # network that silently drops packets (every other network call in this
         # app is on a _ui("QThread") for the same reason). The dialog is shown from
         # _on_update_check_finished, back on the GUI thread.
-        self.mw._update_check_thread = _ui("QThread")()
-        self.mw._update_check_worker = UpdateCheckWorker(constants.APP_VERSION)
-        self.mw._update_check_worker.moveToThread(self.mw._update_check_thread)
-        self.mw._update_check_worker.check_finished.connect(self.mw._on_update_check_finished)
-        self.mw._update_check_thread.started.connect(self.mw._update_check_worker.run_check)
-        self.mw._update_check_thread.start()
+        self._update_check_thread = _ui("QThread")()
+        self._update_check_worker = UpdateCheckWorker(constants.APP_VERSION)
+        self._update_check_worker.moveToThread(self._update_check_thread)
+        self._update_check_worker.check_finished.connect(
+            self.mw._on_update_check_finished)
+        self._update_check_thread.started.connect(self._update_check_worker.run_check)
+        self._update_check_thread.start()
 
     def _on_update_check_finished(self, info):
         """UpdateCheckWorker の結果を受けて、必要ならダイアログを出す（GUI スレッド）。
 
         `info` は update_checker.UpdateInfo か None（新版なし／取得失敗、区別しない）。
         """
-        if self.mw._update_check_thread:
-            self.mw._update_check_thread.quit()
-            self.mw._update_check_thread.wait()
-            if self.mw._update_check_worker:
-                self.mw._update_check_worker.deleteLater()
-            self.mw._update_check_thread.deleteLater()
-            self.mw._update_check_thread = self.mw._update_check_worker = None
+        if self._update_check_thread:
+            self._update_check_thread.quit()
+            self._update_check_thread.wait()
+            if self._update_check_worker:
+                self._update_check_worker.deleteLater()
+            self._update_check_thread.deleteLater()
+            self._update_check_thread = self._update_check_worker = None
         if self.mw._is_shutting_down or info is None:
             return
         self.mw._show_update_prompt(info)
@@ -228,7 +236,7 @@ class StartupPrompts:
             self.mw.save_current_config()
 
     def _start_gpu_runtime_download(self):
-        if self.mw._gpu_dl_thread and self.mw._gpu_dl_thread.isRunning():
+        if self._gpu_dl_thread and self._gpu_dl_thread.isRunning():
             return
         self.mw.update_log(self.mw.locale_manager.get_string("Gpu", "Download_Start"), "black")
 
@@ -241,7 +249,7 @@ class StartupPrompts:
         progress.setAutoReset(False)
         progress.setMinimumDuration(0)
         progress.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        progress.canceled.connect(self.mw._cancel_gpu_runtime_download)
+        progress.canceled.connect(self._cancel_gpu_runtime_download)
         # WA_DeleteOnClose means the underlying C++ object can be destroyed by the
         # user clicking the dialog's own close button (not just our Cancel/close()
         # calls) at any time. `destroyed` fires synchronously right when that
@@ -249,38 +257,40 @@ class StartupPrompts:
         # sync - without it, a later access (from the async finished handler) can
         # hit an already-deleted PySide6 wrapper and raise RuntimeError
         # (cubic review, PR #21).
-        progress.destroyed.connect(self.mw._on_gpu_dl_progress_destroyed)
-        self.mw._gpu_dl_progress = progress
+        progress.destroyed.connect(self._on_gpu_dl_progress_destroyed)
+        self._gpu_dl_progress = progress
 
-        self.mw._gpu_dl_thread = _ui("QThread")()
-        self.mw._gpu_dl_worker = GpuRuntimeDownloadWorker(self.mw.locale_manager.get_string)
-        self.mw._gpu_dl_worker.moveToThread(self.mw._gpu_dl_thread)
-        self.mw._gpu_dl_worker.log_message.connect(self.mw.update_log)
-        self.mw._gpu_dl_worker.progress_update.connect(self.mw._on_gpu_runtime_progress)
-        self.mw._gpu_dl_worker.download_finished.connect(self.mw._on_gpu_runtime_finished)
-        self.mw._gpu_dl_thread.started.connect(self.mw._gpu_dl_worker.run_download)
-        self.mw._gpu_dl_thread.start()
+        self._gpu_dl_thread = _ui("QThread")()
+        self._gpu_dl_worker = GpuRuntimeDownloadWorker(self.mw.locale_manager.get_string)
+        self._gpu_dl_worker.moveToThread(self._gpu_dl_thread)
+        self._gpu_dl_worker.log_message.connect(self.mw.update_log)
+        self._gpu_dl_worker.progress_update.connect(
+            self.mw._on_gpu_runtime_progress)
+        self._gpu_dl_worker.download_finished.connect(
+            self.mw._on_gpu_runtime_finished)
+        self._gpu_dl_thread.started.connect(self._gpu_dl_worker.run_download)
+        self._gpu_dl_thread.start()
         progress.show()
 
     def _cancel_gpu_runtime_download(self):
-        if self.mw._gpu_dl_worker:
+        if self._gpu_dl_worker:
             self.mw.update_log(self.mw.locale_manager.get_string("Gpu", "Download_Cancelling"), "orange")
-            self.mw._gpu_dl_worker.stop()
+            self._gpu_dl_worker.stop()
 
     def _on_gpu_dl_progress_destroyed(self):
-        self.mw._gpu_dl_progress = None
+        self._gpu_dl_progress = None
 
     def _on_gpu_runtime_progress(self, percent: int, done_mb: float, total_mb: float):
-        if not self.mw._gpu_dl_progress:
+        if not self._gpu_dl_progress:
             return
         if total_mb > 0:
-            self.mw._gpu_dl_progress.setRange(0, 100)
-            self.mw._gpu_dl_progress.setValue(percent)
-            self.mw._gpu_dl_progress.setLabelText(
+            self._gpu_dl_progress.setRange(0, 100)
+            self._gpu_dl_progress.setValue(percent)
+            self._gpu_dl_progress.setLabelText(
                 self.mw.locale_manager.get_string("Gpu", "Download_Progress_Detail",
                                                done=f"{done_mb:.0f}", total=f"{total_mb:.0f}"))
         else:
-            self.mw._gpu_dl_progress.setRange(0, 0)  # indeterminate
+            self._gpu_dl_progress.setRange(0, 0)  # indeterminate
 
     def _on_gpu_runtime_finished(self, ok: bool):
         if self.mw._is_shutting_down:
@@ -293,26 +303,26 @@ class StartupPrompts:
         # finish successfully right as the user clicks Cancel, so is_stopped() may
         # be true even though ok is also true - that must still show the success
         # dialog, not be silently swallowed as "cancelled".
-        cancelled = bool(not ok and self.mw._gpu_dl_worker and self.mw._gpu_dl_worker.is_stopped())
-        if self.mw._gpu_dl_progress:
+        cancelled = bool(not ok and self._gpu_dl_worker and self._gpu_dl_worker.is_stopped())
+        if self._gpu_dl_progress:
             # close() counts as a cancel for _ui("QProgressDialog") and would re-fire
             # canceled -> _cancel_gpu_runtime_download; drop the connection first.
             # Both calls are guarded: _on_gpu_dl_progress_destroyed (connected to
             # `destroyed`) is the normal way this reference gets cleared, but a
             # user-initiated close (WA_DeleteOnClose) can race ahead of us.
             try:
-                self.mw._gpu_dl_progress.canceled.disconnect(self.mw._cancel_gpu_runtime_download)
-                self.mw._gpu_dl_progress.close()  # WA_DeleteOnClose frees it
+                self._gpu_dl_progress.canceled.disconnect(self._cancel_gpu_runtime_download)
+                self._gpu_dl_progress.close()  # WA_DeleteOnClose frees it
             except (RuntimeError, TypeError):
                 pass  # already destroyed (e.g. user closed the dialog directly)
-            self.mw._gpu_dl_progress = None
-        if self.mw._gpu_dl_thread:
-            self.mw._gpu_dl_thread.quit()
-            self.mw._gpu_dl_thread.wait()
-            if self.mw._gpu_dl_worker:
-                self.mw._gpu_dl_worker.deleteLater()
-            self.mw._gpu_dl_thread.deleteLater()
-            self.mw._gpu_dl_thread = self.mw._gpu_dl_worker = None
+            self._gpu_dl_progress = None
+        if self._gpu_dl_thread:
+            self._gpu_dl_thread.quit()
+            self._gpu_dl_thread.wait()
+            if self._gpu_dl_worker:
+                self._gpu_dl_worker.deleteLater()
+            self._gpu_dl_thread.deleteLater()
+            self._gpu_dl_thread = self._gpu_dl_worker = None
         if cancelled:
             return  # already logged via Download_Cancelling / Worker_Stopped
         title = self.mw.locale_manager.get_string("Gpu", "Prompt_Title")
@@ -322,3 +332,23 @@ class StartupPrompts:
         else:
             _ui("QMessageBox").warning(self.mw, title,
                                 self.mw.locale_manager.get_string("Gpu", "Download_Failed"))
+
+    def stop_all(self) -> None:
+        """closeEvent 用: 更新チェックと GPU ダウンロードのスレッドを停止し、終了を待つ。
+
+        従来は MainWindow.closeEvent がこの2系統も含めて列挙し、stop() -> quit() ->
+        待機（終わらなければ参照を手放す）の手順を踏んでいた。終了時の待機は
+        従来どおり MainWindow 側の待機ヘルパーに委ね、ここでは自前の系統だけを扱う。
+        """
+        for thread, worker in (
+                (self._gpu_dl_thread, self._gpu_dl_worker),
+                (self._update_check_thread, self._update_check_worker)):
+            if thread and thread.isRunning():
+                if worker is not None and hasattr(worker, "stop"):
+                    worker.stop()
+                thread.quit()
+                if not self.mw._wait_for_tagger_thread_stop(thread, timeout=5.0):
+                    write_debug_log(
+                        "startup thread did not finish in time; "
+                        "detaching without terminate()")
+                    self.mw._detach_running_thread(thread, worker)

@@ -149,6 +149,23 @@ class WorkerHost:
     def __init__(self, mw) -> None:
         self.mw = mw
 
+    def _is_processing(self) -> bool:
+        """True while a run that can write .txt files is active.
+
+        処理中かどうかの判定の正本はここに一本化する（各ハンドラは自前の部分的な
+        ガードではなくこの判定を見る）。ダウンロードは .txt を書かないが、ロック中に
+        編集経路だけが通る非対称を作らないため含める。状態そのものは MainWindow の
+        フラグ群とスレッド参照が持ち、ここでは参照して判定するだけに留める（メモリ内の
+        状態だけを見て経路ごとにファイル I/O を足さない）。ワーカー側ブリッジが読む
+        単一参照の決定状態（_session_mode_override 等）はこの判定とは分けて扱う。
+        """
+        return bool(
+            self.mw._is_downloading
+            or self.mw._is_bulk_deleting
+            or (self.mw._tagger_thread is not None and self.mw._tagger_thread.isRunning())
+            or (self.mw._bulk_tag_thread is not None and self.mw._bulk_tag_thread.isRunning())
+        )
+
     def _settings_snapshot(self):
         """REQ-5.4 / R8-3: 実行中の UI 変更が走行中バッチへ混入しないよう、
         開始時点の設定の複製をワーカーへ渡す（次回開始から新しい値が効く）。"""
@@ -156,7 +173,7 @@ class WorkerHost:
 
     def _start_tagging_thread(self):
         """Initializes and starts the _ui("TaggerThreadWorker")."""
-        if self.mw._is_processing():
+        if self._is_processing():
             # REQ-2.3: 一括処理中などに開始経路が生きていても、ここで止まる。
             write_debug_log("_start_tagging_thread ignored while processing")
             return
@@ -289,7 +306,7 @@ class WorkerHost:
         if self.mw._download_thread and self.mw._download_thread.isRunning():
             return
         # REQ-2.3: processEvents を挟む経路から再入しても、他の実行中処理と重ねない。
-        if self.mw._is_processing():
+        if self._is_processing():
             write_debug_log("_start_download_thread ignored while another run is active")
             return
 
