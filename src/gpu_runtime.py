@@ -37,6 +37,12 @@ _PENDING_UNINSTALL_NAME = "uninstall_pending.json"
 _STAGING_DIRNAME = ".staging"
 # SHA-256 欄がこの値なら「未確定」（Windows 実機でリリース時に埋める）。検証をスキップする。
 SHA_PLACEHOLDER_PREFIX = "TODO"
+# これらは消えると onnxruntime の import 自体が壊れる。使える .bak が無いまま
+# 削除せず、保留／degraded として残す。
+_REQUIRED_CAPI_FILES = frozenset({
+    "onnxruntime.dll",
+    "onnxruntime_pybind11_state.pyd",
+})
 
 ProgressCb = Callable[[int, int], None]   # (done_bytes, total_bytes)
 # (message, level, *, key, args)。message は英語（デバッグログ用）、key/args は
@@ -351,8 +357,10 @@ class GpuRuntimeInstaller:
             if _root_names:
                 _synthesized = True
                 data = {"files": [{"name": n,
-                                   "location": "capi" if (n == "onnxruntime.dll"
-                                                          or n.startswith("onnxruntime_providers_"))
+                                   "location": "capi" if (
+                                       n == "onnxruntime.dll"
+                                       or n == "onnxruntime_pybind11_state.pyd"
+                                       or n.startswith("onnxruntime_providers_"))
                                    else "gpu_runtime"} for n in _root_names]}
         if kind is None or _synthesized:
             seen_names: set[str] = set()
@@ -405,10 +413,11 @@ class GpuRuntimeInstaller:
                                     "deferring uninstall to next launch")
                             failed.append(name)
                             continue
-                        if name == "onnxruntime.dll" and not backup.is_file():
-                            # コアDLLは .bak 無しで消すと復元先が無く import 不能になる。
-                            # provider DLL と違い、消さず保留に回す（後始末でも同じ扱い）。
-                            log_dbg("gpu_runtime: no backup for onnxruntime.dll; "
+                        if name in _REQUIRED_CAPI_FILES and not backup.is_file():
+                            # コアDLLとPythonバインディングは .bak 無しで消すと
+                            # 復元先が無く import 不能になる。provider DLL と違い、
+                            # 消さず保留に回す（後始末でも同じ扱い）。
+                            log_dbg(f"gpu_runtime: no backup for {name}; "
                                     "deferring uninstall to next launch")
                             failed.append(name)
                             continue

@@ -51,6 +51,12 @@ def log_dbg(message, *args, **kwargs) -> None:
 # 初めて必要になったときに遅延ロードする（失敗は覚えて再試行しない）。
 _ort_cache = None
 _ort_load_attempted = False
+# Files whose absence from capi/ prevents onnxruntime from importing. These
+# must never be removed without a usable backup, including deferred cleanup.
+_REQUIRED_CAPI_FILES = frozenset({
+    "onnxruntime.dll",
+    "onnxruntime_pybind11_state.pyd",
+})
 
 
 def _load_ort():
@@ -893,10 +899,11 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
                 _drop_backup(backup)  # stampだけ残るので消す（backup本体は移動済み）
                 continue
             ours = _same_file(dst, root / name) or _is_known_component_copy(root, dst, name)
-            if name == "onnxruntime.dll" and (backup.is_file() or ours):
-                # コアDLL: 使える .bak が無い状態で消すと復元先が無く import 不能になる。
-                # 我々の差し替えコアなら残置して後始末だけ完了させ（degraded）、
-                # 他者のファイルなら古い .bak 残骸だけ捨てる。
+            if name in _REQUIRED_CAPI_FILES and (backup.is_file() or ours):
+                # コアDLLとPythonバインディング: 使える .bak が無い状態で消すと
+                # 復元先が無く import 不能になる。我々の差し替えファイルなら残置して
+                # 後始末だけ完了させ（degraded）、他者のファイルなら古い .bak
+                # 残骸だけ捨てる。
                 _drop_backup(backup)
                 if ours:
                     _record_leftover_core(dst)
@@ -938,8 +945,25 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
     return True
 
 
+def _is_added_capi_component(name: str) -> bool:
+    """Files added to capi/ that have no original to restore.
+
+    Provider DLLs are shipped inside gpu_runtime/ and copied into capi/ on
+    first use; unlike the core/binding/shared DLL they do not replace a file
+    that existed in the installed onnxruntime distribution.
+    """
+    lower = name.lower()
+    return (lower.startswith("onnxruntime_providers_")
+            and lower != "onnxruntime_providers_shared.dll")
+
+
 def _restore_original_core(base_dir: Path | None) -> str | None:
-    """Restore any capi files we swapped from their version-stamped backups."""
+    """Restore every replaced capi file from its version-stamped backup.
+
+    Added files (CUDA provider DLLs) have no backup by design; they must not
+    stop restoration of the replaced core, shared DLL, or binding. Problems
+    are accumulated so one bad file cannot leave later replacements swapped.
+    """
     capi = capi_dir(_ORT_DEFAULT)
     if capi is None:
         return "cannot locate onnxruntime capi/ to restore the original core"
@@ -954,6 +978,7 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
             names.update(p.name[:-4] for p in capi.glob("*.bak"))
         except OSError:
             pass
+    problems: list[str] = []
     for name in sorted(names):
         dst = capi / name
         backup = dst.with_name(dst.name + ".bak")
@@ -961,30 +986,37 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
             dst_exists = dst.is_file()
             backup_exists = backup.is_file()
         except OSError as exc:
-            return f"cannot inspect the onnxruntime core files ({exc!r})"
+            problems.append(f"cannot inspect {name} ({exc!r})")
+            continue
         if not dst_exists and not backup_exists:
             continue
         ours = bool(dst_exists and (_same_file(dst, root / name)
                                     or _is_known_component_copy(root, dst, name)
                                     or _is_leftover_core_copy(dst)))
         if not backup_exists:
-            if ours:
-                return (f"a swapped onnxruntime file {name} is in place but no backup "
-                        "exists to restore the original from; reinstall onnxruntime to repair")
+            if ours and not _is_added_capi_component(name):
+                problems.append(
+                    f"a swapped onnxruntime file {name} is in place but no backup "
+                    "exists to restore the original from; reinstall onnxruntime to repair")
             continue
         if dst_exists and not ours:
             continue
         if _ort_loaded():
-            return "directml core restore deferred: onnxruntime already loaded"
+            problems.append("directml core restore deferred: onnxruntime already loaded")
+            break
         if not _backup_usable(backup):
-            return ("directml core backup is stale or unstamped; "
-                    "leaving the current core as-is (reinstall onnxruntime to repair)")
+            problems.append(
+                f"backup for {name} is stale or unstamped; leaving it in place "
+                "(reinstall onnxruntime to repair)")
+            continue
         try:
             os.replace(backup, dst)
             _drop_backup(backup)
             _drop_leftover_record(dst)
         except OSError as exc:
-            return f"could not restore the original onnxruntime core ({exc!r})"
+            problems.append(f"could not restore {name} ({exc!r})")
+    if problems:
+        return "; ".join(problems)
     log_dbg("prepare_runtime: restored the original onnxruntime core from backup")
     return None
 

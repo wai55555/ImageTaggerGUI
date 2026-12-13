@@ -138,7 +138,7 @@ def _bin_dll_members(whl_bytes: bytes) -> list[dict[str, str]]:
             parts = arc.split("/")
             if (len(parts) >= 2 and parts[-2] == "bin" and arc.lower().endswith(".dll")
                     and parts[-1] not in _EXCLUDED_DLL_NAMES):
-                out.append({"arcname": arc, "name": parts[-1]})
+                out.append({"arcname": arc, "name": parts[-1], "location": "gpu_runtime"})
     return out
 
 
@@ -180,7 +180,8 @@ def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
     elif ort_version and version != ort_version:
         problems.append(f"ort_version {version!r} != pinned {ort_version!r}")
 
-    def _check_member(label: str, item: object, seen: set[str]) -> dict | None:
+    def _check_member(label: str, item: object, seen: set[str], *,
+                      require_arcname: bool) -> dict | None:
         if not isinstance(item, dict):
             problems.append(f"{label} member is not an object")
             return None
@@ -189,7 +190,11 @@ def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
         location = item.get("location")
         if not isinstance(name, str) or not name or "/" in name or "\\" in name:
             problems.append(f"{label} member has an unsafe name")
-        if not isinstance(arc, str) or not arc or arc.startswith("/") or ".." in Path(arc).parts:
+        # direct entries are standalone downloads identified by name/url; an
+        # archive member is the only place where arcname is meaningful.
+        if (require_arcname or arc is not None) and (
+                not isinstance(arc, str) or not arc or arc.startswith("/")
+                or ".." in Path(arc).parts):
             problems.append(f"{label} member has an unsafe arcname")
         if location not in ("capi", "gpu_runtime"):
             problems.append(f"{label} member has invalid location")
@@ -220,7 +225,7 @@ def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
                 continue
             if not _is_pinned_sha256(item.get("sha256")):
                 problems.append(f"{label} direct entry has no pinned sha256")
-            member = _check_member(label, item, seen)
+            member = _check_member(label, item, seen, require_arcname=False)
             if member is not None:
                 members.append(member)
         for item in wheels:
@@ -239,7 +244,7 @@ def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
                 problems.append(f"{label} wheel entry needs members[]")
                 continue
             for row in rows:
-                member = _check_member(label, row, seen)
+                member = _check_member(label, row, seen, require_arcname=True)
                 if member is not None:
                     members.append(member)
         return bool(direct or wheels), members

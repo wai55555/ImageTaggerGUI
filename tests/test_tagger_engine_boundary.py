@@ -852,7 +852,9 @@ def test_serial_path_allows_missing_exists_fn(tmp_path):
 def test_tagging_core_import_does_not_load_onnxruntime(tmp_path):
     stub = tmp_path / "stub"
     stub.mkdir()
-    (stub / "onnxruntime.py").write_text("raise OSError('must not import')\n", encoding="utf-8")
+    (stub / "onnxruntime.py").write_text(
+        "raise AssertionError('tagging_core imported onnxruntime at module load')\n",
+        encoding="utf-8")
     env = dict(os.environ)
     env["PYTHONPATH"] = str(stub) + os.pathsep + str(ROOT) + os.pathsep + str(ROOT / "src")
     code = (

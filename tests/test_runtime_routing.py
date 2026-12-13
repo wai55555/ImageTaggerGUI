@@ -133,7 +133,8 @@ def _fake_pypi_and_download(mod, monkeypatch, *, directml_missing=False):
                 "onnxruntime/capi/onnxruntime_providers_cuda.dll": b"cuda-dll",
             })
         else:
-            data = _wheel_bytes({"nvidia/x/bin/runtime.dll": b"rt"})
+            pkg = url.rsplit("/", 1)[-1].split("-1.0")[0]
+            data = _wheel_bytes({f"nvidia/{pkg}/bin/{pkg}.dll": b"rt"})
         return data, hashlib.sha256(data).hexdigest(), len(data)
 
     monkeypatch.setattr(mod, "_pypi_json", fake_json)
@@ -153,6 +154,8 @@ def test_gen_manifest_both_kinds(monkeypatch):
     assert members["DirectML.dll"] == "gpu_runtime"
     assert members["onnxruntime_pybind11_state.pyd"] == "capi"
     assert members["onnxruntime_providers_shared.dll"] == "capi"
+    assert all(m.get("location") for m in spec["wheels"][1]["members"])
+    assert mod.validate_spec(spec, "1.23.0") == []
 
 
 def test_gen_manifest_directml_version_missing_is_detected(monkeypatch):
@@ -406,6 +409,8 @@ def test_prepare_switches_target_kind_and_restores_core(tmp_path, monkeypatch):
     assert prov.prepare_runtime(tmp_path, device="cuda") is True
     assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"
     assert not bak.exists()
+    assert (capi / "onnxruntime_pybind11_state.pyd").read_bytes() == b"orig-pyd"
+    assert (capi / "onnxruntime_providers_shared.dll").read_bytes() == b"orig-shared"
     assert (capi / "onnxruntime_providers_cuda.dll").read_bytes() == b"cuda-prov"
     assert prov.prepare_failure_reason() is None
 
@@ -825,6 +830,20 @@ def test_validate_spec_gate():
                   "name": "onnxruntime_providers_shared.dll", "location": "capi"}]}]},
     }
     assert mod.validate_spec(good_dml, "1.23.0") == []
+    direct = json.loads(json.dumps(good_dml))
+    direct["direct"] = [
+        {"name": "onnxruntime_providers_cuda.dll",
+         "url": "https://example.invalid/onnxruntime_providers_cuda.dll",
+         "sha256": "d" * 64, "location": "capi"},
+        {"name": "standalone.dll",
+         "url": "https://example.invalid/standalone.dll",
+         "sha256": "c" * 64, "location": "gpu_runtime"},
+    ]
+    assert mod.validate_spec(direct, "1.23.0") == []
+    wheel_without_arc = json.loads(json.dumps(good_dml))
+    del wheel_without_arc["directml"]["wheels"][0]["members"][0]["arcname"]
+    assert any("arcname" in p
+               for p in mod.validate_spec(wheel_without_arc, "1.23.0"))
     assert mod.validate_spec(good_dml, "9.9.9")  # 版ずれ
     assert mod.validate_spec({"schema": 1, "ort_version": "1.23.0",
                               "direct": [], "wheels": []}, "1.23.0")  # 空spec
@@ -924,6 +943,79 @@ def test_leftover_core_provenance_prevents_rebackup_as_original(tmp_path, monkey
     # 旧コアは現行版スタンプ付き .bak（原本）として退避されていない。
     assert not (capi / "onnxruntime.dll.bak").exists()
     assert not record.exists()
+
+
+def test_prepare_cuda_twice_tolerates_added_provider_without_backup(tmp_path, monkeypatch):
+    """CUDA provider is copied in without a .bak; a later prepare must not fail."""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    assert prov.prepare_runtime(tmp_path, device="cuda") is True
+    assert (capi / "onnxruntime_providers_cuda.dll").is_file()
+    assert not (capi / "onnxruntime_providers_cuda.dll.bak").exists()
+    assert prov.prepare_runtime(tmp_path, device="cuda") is True
+    assert prov.prepare_failure_reason() is None
+
+
+def test_uninstall_pyd_without_backup_defers_and_keeps_binding(tmp_path, monkeypatch):
+    """The DirectML binding must not be removed without a usable backup."""
+    import gpu_runtime
+
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime_pybind11_state.pyd").write_bytes(b"dml-pyd")
+
+    class _FakeOrt:
+        __version__ = "1.23.0"
+
+        def __init__(self, capi_dir_path):
+            self.__file__ = str(capi_dir_path.parent / "__init__.py")
+
+    installer = gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path, ort_module=_FakeOrt(capi))
+    installer.uninstall(kind="directml")
+    assert (capi / "onnxruntime_pybind11_state.pyd").read_bytes() == b"dml-pyd"
+    marker = tmp_path / "gpu_runtime" / "uninstall_pending.json"
+    assert "onnxruntime_pybind11_state.pyd" in marker.read_text(encoding="utf-8")
+
+
+def test_pending_finish_keeps_pyd_without_backup(tmp_path, monkeypatch):
+    """Deferred cleanup also keeps the binding and records a degraded reason."""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime_pybind11_state.pyd").write_bytes(b"dml-pyd")
+    root = tmp_path / "gpu_runtime"
+    (root / "uninstall_pending.json").write_text(json.dumps(
+        {"kinds": ["directml"], "files": ["onnxruntime_pybind11_state.pyd"],
+         "capi": ["onnxruntime_pybind11_state.pyd"]}), encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False
+    assert (capi / "onnxruntime_pybind11_state.pyd").read_bytes() == b"dml-pyd"
+    assert not (root / "uninstall_pending.json").exists()
+    assert "left in place" in (prov.prepare_failure_reason() or "")
+
+
+def test_manifest_less_uninstall_treats_binding_as_capi(tmp_path, monkeypatch):
+    """Synthesized manifests place the binding in capi, not only in root."""
+    import gpu_runtime
+
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    root = tmp_path / "gpu_runtime"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "onnxruntime_pybind11_state.pyd").write_bytes(b"dml-pyd")
+    (capi / "onnxruntime_pybind11_state.pyd").write_bytes(b"dml-pyd")
+    (capi / "onnxruntime_pybind11_state.pyd.bak").write_bytes(b"orig-pyd")
+    (capi / "onnxruntime_pybind11_state.pyd.bak.version").write_text(
+        "1.23.0", encoding="utf-8")
+
+    class _FakeOrt:
+        __version__ = "1.23.0"
+
+        def __init__(self, capi_dir_path):
+            self.__file__ = str(capi_dir_path.parent / "__init__.py")
+
+    installer = gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path, ort_module=_FakeOrt(capi))
+    installer.uninstall(kind="directml")
+    assert (capi / "onnxruntime_pybind11_state.pyd").read_bytes() == b"orig-pyd"
+    assert not (root / "onnxruntime_pybind11_state.pyd").exists()
 
 
 def test_manifest_less_uninstall_only_cleans_requested_kind(tmp_path):
