@@ -28,7 +28,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 # アプリ側のデバッグログは注入式にする（未注入時は無言）。
 _log_fn = None
@@ -43,13 +43,31 @@ def log_dbg(message, *args, **kwargs) -> None:
     if _log_fn is not None:
         _log_fn(message, *args, **kwargs)
 
-if TYPE_CHECKING:
-    import onnxruntime as ort  # type: ignore
-else:
+# onnxruntime はモジュール読込時には import しない。
+# DirectML のコアDLL差し替えは import 前でないと効かないため、
+# 初めて必要になったときに遅延ロードする（失敗は覚えて再試行しない）。
+_ort_cache = None
+_ort_load_attempted = False
+
+
+def _load_ort():
+    global _ort_cache, _ort_load_attempted
+    if _ort_cache is not None:
+        return _ort_cache
+    if _ort_load_attempted:
+        return None
+    _ort_load_attempted = True
     try:
-        import onnxruntime as ort  # type: ignore
+        import onnxruntime as _ort_module
+
+        _ort_cache = _ort_module
+        return _ort_cache
     except (ImportError, OSError):
-        ort = None
+        return None
+
+
+def _ort_loaded() -> bool:
+    return _ort_cache is not None or "onnxruntime" in sys.modules
 
 
 # gpu_runtime/ は exe 隣（frozen）/ リポジトリルート（source）に置く。model.onnx と同じ層。
@@ -106,6 +124,29 @@ def resolve_runtime_route(preference, vendor_ids=None) -> str:
     return route_from_vendor_ids(ids)
 
 
+_UNSET: Any = object()
+_vendor_ids_cache = _UNSET
+
+
+def prompt_kind_for_device(device, vendor_ids, *, has_nvidia: bool) -> str | None:
+    """起動時プロンプトで提案すべきコンポーネント種別（無ければ None）。
+
+    明示指定（cuda/directml）は列挙結果に依らずその種別を提案する。
+    auto は NVIDIA 実機確認を優先し、それ以外は列挙できたアダプタから
+    振り分ける（列挙不能・空なら提案しない）。
+    """
+    pref = _normalize_device(device)
+    if pref == "cpu":
+        return None
+    if pref in ("cuda", "directml"):
+        return pref
+    if has_nvidia:
+        return "cuda"
+    if not vendor_ids:
+        return None
+    return route_from_vendor_ids(vendor_ids)
+
+
 def enumerate_gpu_vendor_ids() -> list[int] | None:
     """Windows のGPUアダプタ列挙でベンダーIDを得る（失敗時は None）。
 
@@ -116,6 +157,9 @@ def enumerate_gpu_vendor_ids() -> list[int] | None:
     """
     if not sys.platform.startswith("win"):
         return None
+    global _vendor_ids_cache
+    if _vendor_ids_cache is not _UNSET:
+        return list(_vendor_ids_cache) if _vendor_ids_cache is not None else None
     try:
         import subprocess
 
@@ -123,13 +167,17 @@ def enumerate_gpu_vendor_ids() -> list[int] | None:
             ["powershell", "-NoProfile", "-Command",
              "(Get-CimInstance Win32_VideoController).PNPDeviceID"],
             capture_output=True, text=True, timeout=10, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0 or not proc.stdout:
+            _vendor_ids_cache = None
             return None
         import re
 
-        return [int(m, 16) for m in re.findall(r"VEN_([0-9A-Fa-f]{4})", proc.stdout)]
+        _vendor_ids_cache = [int(m, 16) for m in re.findall(r"VEN_([0-9A-Fa-f]{4})", proc.stdout)]
+        return list(_vendor_ids_cache)
     except (OSError, subprocess.SubprocessError):
+        _vendor_ids_cache = None
         return None
 
 
@@ -139,7 +187,7 @@ _ORT_DEFAULT = object()
 
 
 def _resolve_ort(ort_module: Any):
-    return ort if ort_module is _ORT_DEFAULT else ort_module
+    return _load_ort() if ort_module is _ORT_DEFAULT else ort_module
 
 
 def capi_dir(ort_module: Any = _ORT_DEFAULT) -> Path | None:
@@ -149,6 +197,19 @@ def capi_dir(ort_module: Any = _ORT_DEFAULT) -> Path | None:
     指すので、その隣の capi/ が得られる。onnxruntime が無い / 場所を特定できない
     ときは None。
     """
+    if ort_module is _ORT_DEFAULT:
+        # import 前でも場所が分かるよう、実行せずに spec から辿る。
+        try:
+            spec = importlib.util.find_spec("onnxruntime")
+        except (ImportError, OSError, ValueError):
+            return None
+        locations = list(getattr(spec, "submodule_search_locations", None) or []) if spec else []
+        if locations:
+            return Path(locations[0]) / "capi"
+        origin = getattr(spec, "origin", None) if spec else None
+        if not origin:
+            return None
+        return Path(origin).resolve().parent / "capi"
     mod = _resolve_ort(ort_module)
     path = getattr(mod, "__file__", None)
     if not path:
@@ -250,17 +311,47 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
     if not isinstance(data, dict):
         return None
 
+    kinds_data = data.get("kinds") if isinstance(data.get("kinds"), dict) else None
+    if kind is not None and kinds_data:
+        kind_entry = kinds_data.get(kind)
+        if not isinstance(kind_entry, dict):
+            return None
+        files = kind_entry.get("files")
+        if not isinstance(files, list) or not files:
+            return None
+        manifest_version = kind_entry.get("ort_version") or data.get("ort_version")
+        if isinstance(manifest_version, str) and manifest_version:
+            # バージョン確認でORTをロードしない（import前の差し替えを壊さない）。
+            ort_mod = ort_module if ort_module is not _ORT_DEFAULT else sys.modules.get("onnxruntime")
+            running_version = getattr(ort_mod, "__version__", None) if ort_mod is not None else None
+            if running_version and running_version != manifest_version:
+                return None
+        normalized: list[dict] = []
+        for entry in files:
+            if not isinstance(entry, dict):
+                return None
+            name = entry.get("name")
+            if not isinstance(name, str) or not _is_safe_filename(name):
+                return None
+            try:
+                if not (root / name).is_file():
+                    return None
+            except OSError:
+                return None
+            normalized.append({"name": name, "location": entry.get("location", "gpu_runtime")})
+        return normalized
     files = data.get("files")
     if isinstance(files, list) and files:
+        manifest_kind = data.get("kind") or "cuda"
+        if kind is not None and manifest_kind != kind:
+            return None  # 別の種別のコンポーネントは使わない
         manifest_version = data.get("ort_version")
         if isinstance(manifest_version, str) and manifest_version:
-            ort_mod = _resolve_ort(ort_module)
+            # バージョン確認でORTをロードしない（import前の差し替えを壊さない）。
+            ort_mod = ort_module if ort_module is not _ORT_DEFAULT else sys.modules.get("onnxruntime")
             running_version = getattr(ort_mod, "__version__", None) if ort_mod is not None else None
             if running_version and running_version != manifest_version:
                 return None  # built for a different onnxruntime-gpu version
-            manifest_kind = data.get("kind") or "cuda"
-            if kind is not None and manifest_kind != kind:
-                return None  # 別の種別のコンポーネントは使わない
         normalized: list[dict] = []
         for entry in files:
             if not isinstance(entry, dict):
@@ -415,6 +506,44 @@ def make_session(
     return session
 
 
+def prepare_runtime(base_dir: Path | None = None) -> bool:
+    """onnxruntime を import する前に呼ぶブートストラップ。
+
+    gpu_runtime/ の現在の種別を読み、provider DLL（DirectML ではコアDLLも）
+    を capi/ へミラーする。DirectML のコア差し替えは import 前でないと
+    効かないため、既に onnxruntime がロード済みの場合は失敗として False を
+    返し、理由をログに残す（成功扱いにしない）。
+    """
+    kind = _manifest_kind(base_dir)
+    files = _read_ready_files(base_dir, kind=kind)
+    if files is None:
+        return False
+    root = gpu_runtime_dir(base_dir)
+    _mirror_capi_files(files, root, _ORT_DEFAULT)
+    _prepend_dll_search([str(root)])
+    if kind != "directml":
+        return True
+    if _ort_loaded():
+        log_dbg("prepare_runtime: onnxruntime already loaded; directml core swap skipped")
+        return False
+    capi = capi_dir(_ORT_DEFAULT)
+    src_core = root / "onnxruntime.dll"
+    if capi is None:
+        log_dbg("prepare_runtime: cannot locate onnxruntime capi/ for directml core swap")
+        return False
+    dst_core = capi / "onnxruntime.dll"
+    try:
+        swapped = dst_core.is_file() and src_core.is_file() \
+            and dst_core.stat().st_size == src_core.stat().st_size
+    except OSError:
+        swapped = False
+    if swapped:
+        log_dbg(f"prepare_runtime: directml core mirrored into {capi}")
+    else:
+        log_dbg("prepare_runtime: directml core swap failed; falling back to CPU")
+    return swapped
+
+
 def preload_gpu_dlls(base_dir: Path | None = None, ort_module: Any = _ORT_DEFAULT) -> bool:
     """CUDA/cuDNN の DLL を最初の InferenceSession より前にロードする。
 
@@ -445,11 +574,23 @@ def preload_gpu_dlls(base_dir: Path | None = None, ort_module: Any = _ORT_DEFAUL
         _mirror_capi_files(files, directory_path, ort_mod)
         _prepend_dll_search([directory])
         if _manifest_kind(base_dir) == "directml":
-            # DirectML版はコアDLL（DML EP内蔵）を差し替える前提。コア差し替えは
-            # onnxruntime の import より前に preload を呼ぶ入口でのみ効く。
-            # DirectML.dll は検索パス（gpu_runtime/）から見つかる。
-            log_dbg(f"preload_gpu_dlls: directml runtime mirrored from {directory}")
-            return True
+            if _ort_loaded():
+                # import後に来た場合は差し替え済み（サイズ一致）だけを成功とみなす。
+                capi = capi_dir(ort_module)
+                src_core = directory_path / "onnxruntime.dll"
+                try:
+                    swapped = bool(capi and (capi / "onnxruntime.dll").is_file()
+                                   and src_core.is_file()
+                                   and (capi / "onnxruntime.dll").stat().st_size == src_core.stat().st_size)
+                except OSError:
+                    swapped = False
+                if swapped:
+                    log_dbg(f"preload_gpu_dlls: directml runtime mirrored from {directory}")
+                else:
+                    log_dbg("preload_gpu_dlls: onnxruntime already loaded and directml core "
+                            "not swapped; directml unavailable, falling back to CPU")
+                return swapped
+            return prepare_runtime(base_dir)
         try:
             preload(cuda=True, cudnn=True, directory=directory)
             log_dbg(f"preload_gpu_dlls: loaded GPU runtime DLLs from {directory}")

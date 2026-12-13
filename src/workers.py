@@ -766,7 +766,7 @@ class GpuRuntimeDownloadWorker(QObject):
         # here used to wipe on every single retry, silently defeating resume entirely.
         try:
             if (onnx_providers.gpu_runtime_dir() / gpu_runtime._MANIFEST_NAME).is_file():
-                installer.uninstall()
+                installer.uninstall(kind=self._kind)
         except Exception as exc:  # noqa: BLE001
             write_debug_log(f"GpuRuntimeDownloadWorker: uninstall-before-reinstall skipped ({exc!r})")
         try:

@@ -7,10 +7,19 @@ _ROOT = str(_Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+# onnxruntime を import する前に、DirectML コア差し替えを含む
+# ランタイム準備（capi/ へのミラー）だけを先に済ませる。
+try:
+    from tagger_engine.providers import prepare_runtime as _prepare_runtime
+
+    _prepare_runtime()
+except Exception as _prepare_error:  # noqa: BLE001 - 起動は止めない（CPUへ落ちる）
+    print(f"prepare_runtime unavailable: {_prepare_error!r}", file=sys.stderr)
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
-from constants import APP_VERSION as __version__
+
 from main_window import MainWindow
 
 

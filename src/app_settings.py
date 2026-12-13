@@ -8,8 +8,10 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
-from tagger_engine.registry import normalize_hidden_onnx_value  # noqa: F401  (正本はエンジン側、互換再輸出)
-from tagger_engine.registry import DEFAULT_CHARACTER_THRESHOLD
+from tagger_engine.registry import (
+    DEFAULT_CHARACTER_THRESHOLD,
+    normalize_hidden_onnx_value,
+)
 from text_io import atomic_write_text
 from utils import GetString, default_get_string_fallback, write_debug_log
 from vlm_profiles import DEFAULT_MAX_OUTPUT_TOKENS
@@ -704,7 +706,7 @@ def load_settings(config: configparser.ConfigParser) -> AppSettings:
 def _load_vlm(config: configparser.ConfigParser) -> Vlm:
     """[Vlm] セクションを読み込む。欠けているキーは Vlm の既定値へフォールバック。"""
     d = Vlm()
-    g = lambda k, fb: config.get('Vlm', k, fallback=fb)  # noqa: E731
+    g = lambda k, fb: config.get('Vlm', k, fallback=fb)
 
     def gb(k: str, fb: bool) -> bool:
         # 手書き config.ini の [Vlm] 真偽値が bool として

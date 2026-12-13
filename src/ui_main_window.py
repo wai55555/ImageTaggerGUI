@@ -1,30 +1,36 @@
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import (
-    Qt
-)
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout,
-    QGridLayout, QGroupBox, QLabel, QLineEdit, QPushButton,
-    QTextEdit, QSizePolicy, QSplitter, QStackedWidget, QComboBox, QButtonGroup,
-    QCheckBox
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
-from PySide6.QtGui import (
-    QIcon
-)
-
 
 import constants
 import model_registry
-
-from custom_widgets import PathLineEdit, TagListWidget
 from custom_dialogs import ClickableLabel
+from custom_widgets import PathLineEdit, TagListWidget
 from grid_view_widget import GridViewWidget
+from utils import write_debug_log
 
 if TYPE_CHECKING:
     from main_window import MainWindow
 
-class Ui_MainWindow(object):
+class Ui_MainWindow:
     def setup_ui(self, main_window: 'MainWindow'):
         main_window.setWindowTitle(constants.MSG_WINDOW_TITLE)
         main_window.setWindowIcon(QIcon(str(constants.RESOURCE_DIR / "icons/app_icon.ico")))
@@ -235,11 +241,12 @@ class Ui_MainWindow(object):
                 if _route != "cpu":
                     main_window.use_gpu_check.setToolTip(
                         main_window.use_gpu_check.toolTip() + f" ({_route})")
-        except Exception:
-            pass
+        except Exception as _route_error:
+            write_debug_log(f"ui_main_window: runtime route probe failed: {_route_error!r}")
         gpu_usable = False
         try:
             import onnxruntime
+
             import onnx_providers
             gpu_usable = bool("CUDAExecutionProvider" in onnxruntime.get_available_providers()
                               and onnx_providers.gpu_runtime_ready())
@@ -568,7 +575,7 @@ class Ui_MainWindow(object):
                 main_window.locale_manager.get_string("MainWindow", label_key), key)
         current = str(main_window.settings.behavior.existing_file_mode).upper()
         idx = main_window.existing_mode_combo.findData(current)
-        main_window.existing_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        main_window.existing_mode_combo.setCurrentIndex(max(idx, 0))
         main_window.existing_mode_combo.currentIndexChanged.connect(main_window._on_existing_mode_changed)  # type: ignore
         mode_row.addWidget(main_window.existing_mode_combo)
 
@@ -581,7 +588,7 @@ class Ui_MainWindow(object):
                 main_window.locale_manager.get_string("MainWindow", label_key), key)
         _tm_current = str(main_window.settings.behavior.target_mode).upper()
         _tm_idx = main_window.target_mode_combo.findData(_tm_current)
-        main_window.target_mode_combo.setCurrentIndex(_tm_idx if _tm_idx >= 0 else 0)
+        main_window.target_mode_combo.setCurrentIndex(max(_tm_idx, 0))
         main_window.target_mode_combo.currentIndexChanged.connect(main_window._on_target_mode_changed)  # type: ignore
         mode_row.addWidget(main_window.target_mode_combo)
 

@@ -64,15 +64,17 @@ class StartupPrompts:
             import onnx_providers
 
             # 振り分け: 明示指定を優先し、自動では NVIDIA 実機確認を先に見る
-            # （既存のCUDA誘導とモック互換を保つ）。それ以外はDXGI列挙で決める。
+            # （既存のCUDA誘導とモック互換を保つ）。それ以外は列挙で決める。
+            # 明示directmlでは列挙に依らず提案する（判定失敗時もDirectML側）。
             if beh.onnx_device == "directml":
                 kind = "directml"
-            elif beh.onnx_device == "cuda":
-                kind = "cuda"
-            elif onnx_providers.has_nvidia_gpu():
+            elif beh.onnx_device == "cuda" or onnx_providers.has_nvidia_gpu():
                 kind = "cuda"
             else:
-                kind = onnx_providers.resolve_runtime_route("auto")
+                kind = onnx_providers.prompt_kind_for_device(
+                    "auto", onnx_providers.enumerate_gpu_vendor_ids(), has_nvidia=False)
+                if kind is None:
+                    return
             if kind == "cuda":
                 if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
                     return  # this build has no CUDA support -> nothing to offer
@@ -83,9 +85,10 @@ class StartupPrompts:
             else:
                 if onnx_providers.gpu_runtime_ready(provider_name="DmlExecutionProvider"):
                     return  # components already installed
-                _vendor_ids = onnx_providers.enumerate_gpu_vendor_ids()
-                if not _vendor_ids:
-                    return  # GPUアダプタの証拠なし（列挙失敗含む）-> 提案しない
+                if beh.onnx_device != "directml":
+                    _vendor_ids = onnx_providers.enumerate_gpu_vendor_ids()
+                    if not _vendor_ids:
+                        return  # GPUアダプタの証拠なし（列挙失敗含む）-> 提案しない
             # dismissed suppresses the prompt, except when a partly-installed gpu_runtime/
             # is sitting there broken (crashed download etc.) - offer to repair it once.
             partial = onnx_providers.gpu_runtime_dir().exists()

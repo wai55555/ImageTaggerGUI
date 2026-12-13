@@ -34,12 +34,8 @@ else:
     except (ImportError, OSError):
         Image = None  # type: ignore
         ImageOps = None  # type: ignore
-    try:
-        import onnxruntime as ort  # type: ignore
-    except (ImportError, OSError):
-        ort = None  # type: ignore
 
-from .providers import make_session
+from .providers import _load_ort, make_session
 from .registry import (
     DEFAULT_CHARACTER_THRESHOLD,
     config_mapping,
@@ -556,9 +552,10 @@ def make_cpu_session_options(intra_op_num_threads: int):
         n = int(intra_op_num_threads)
     except (TypeError, ValueError):
         return None
-    if n <= 0 or ort is None:
+    ort_mod = _load_ort()
+    if n <= 0 or ort_mod is None:
         return None
-    so = ort.SessionOptions()
+    so = ort_mod.SessionOptions()
     so.intra_op_num_threads = n
     return so
 
@@ -728,7 +725,7 @@ class OnnxTagger:
         if not model_path.is_file():
             log_dbg(self.get_string("TaggerCore", "Model_File_Not_Found", model_path=str(model_path)))
             raise FileNotFoundError(self.get_string("TaggerCore", "Model_File_Not_Found", model_path=str(model_path)))
-        if ort is None:
+        if _load_ort() is None:
             log_dbg(self.get_string("TaggerCore", "Onnxruntime_Not_Installed"))
             raise ImportError(self.get_string("TaggerCore", "Onnxruntime_Not_Installed"))
         log_dbg(self.get_string("TaggerCore", "Info_ONNX_Session_Creation_Start", model_path=model_path.name))

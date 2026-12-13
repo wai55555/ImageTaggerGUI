@@ -20,12 +20,13 @@ import json
 import os
 import shutil
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from utils import calculate_sha256, log_dbg
 from onnx_providers import capi_dir, gpu_runtime_dir
+from utils import calculate_sha256, log_dbg
 
 SCHEMA = 1
 COMPONENT_SPEC_NAME = "gpu_components.json"
@@ -236,33 +237,47 @@ class GpuRuntimeInstaller:
                 key="Runtime_Install_Failed", args={"detail": repr(exc)})
             return False
 
-    def uninstall(self) -> None:
-        """gpu_runtime/ と capi に置いた provider DLL を消す（破損時の作り直し用）。"""
+    def uninstall(self, kind: str | None = None) -> None:
+        """gpu_runtime/ と capi に置いた provider DLL を消す（破損時の作り直し用）。
+
+        kind を渡した場合はその種別のファイルだけを消し、他種別の
+        コンポーネントとmanifestエントリを残す。kind=None は従来どおり全体を消す。
+        """
         capi_names: list[str] = []
         manifest = self._root / _MANIFEST_NAME
+        data: dict = {}
         try:
-            data = json.loads(manifest.read_text(encoding="utf-8"))
-            capi_names = [e["name"] for e in data.get("files", [])
-                          if isinstance(e, dict) and e.get("location") == "capi" and e.get("name")]
-        except (OSError, ValueError, KeyError, TypeError):
-            # Deliberately empty, NOT ["onnxruntime_providers_cuda.dll"] (cubic +
-            # CodeRabbit review, PR #21, confidence 8-9): in a packaged build that
-            # file only exists in capi/ because we mirrored it there, so guessing
-            # its name would be safe - but in a *source* run, pip's onnxruntime-gpu
-            # wheel ships its own onnxruntime_providers_cuda.dll in capi/ already
-            # (confirmed: it's what makes CUDAExecutionProvider available before we
-            # ever download anything). With no readable manifest we can't tell "ours"
-            # from "the package's own", so when in doubt we touch nothing in capi/
-            # and only clean up gpu_runtime/ - deleting the pip package's own file
-            # would break CUDA until a `pip install --force-reinstall`.
-            capi_names = []
+            loaded = json.loads(manifest.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            data = {}
+        kinds_data: dict = data.get("kinds") if isinstance(data.get("kinds"), dict) else {}
+        target_files: list[dict] = []
+        if kind is None:
+            seen_names: set[str] = set()
+            pool = list(data.get("files", []))
+            for entry in kinds_data.values():
+                if isinstance(entry, dict):
+                    pool.extend(entry.get("files", []))
+            for e_item in pool:
+                if isinstance(e_item, dict) and isinstance(e_item.get("name"), str) \
+                        and e_item["name"] not in seen_names:
+                    seen_names.add(e_item["name"])
+                    target_files.append(e_item)
+        else:
+            entry = kinds_data.get(kind)
+            if isinstance(entry, dict):
+                target_files = [e for e in entry.get("files", []) if isinstance(e, dict)]
+            elif (data.get("kind") or "cuda") == kind:
+                target_files = [e for e in data.get("files", []) if isinstance(e, dict)]
+            else:
+                log_dbg(f"gpu_runtime: uninstall({kind}) skipped; no such component installed")
+                return
+        capi_names = [e["name"] for e in target_files
+                      if e.get("location") == "capi" and e.get("name")]
         if self._capi is not None:
             for name in capi_names:
-                # CodeRabbit/cubic review (PR #21): a tampered or corrupted manifest
-                # could otherwise carry a "../../..." name and unlink() outside capi/.
-                # install() already rejects unsafe names before they ever reach a
-                # manifest we wrote ourselves, but uninstall() must not trust an
-                # on-disk manifest it didn't just validate.
                 if not _is_safe_filename(name):
                     log_dbg(f"gpu_runtime: uninstall skipping unsafe capi entry {name!r}")
                     continue
@@ -270,17 +285,12 @@ class GpuRuntimeInstaller:
                 backup = dst.with_name(dst.name + ".bak")
                 own_copy = self._root / name
                 try:
-                    # REQ-9.5 / U-10: 所有を証明できるときだけ操作する。own_copy が
-                    # 無い（壊れた gpu_runtime/ から復旧中など）場合は照合できないため、
-                    # 他者が置いた DLL を消さないように何もしない。
                     if dst.is_file():
                         if not own_copy.is_file():
                             log_dbg(f"gpu_runtime: cannot prove ownership of {name}; leaving it")
                             continue
                         dst_hash = calculate_sha256(dst, 65536)
                         own_hash = calculate_sha256(own_copy, 65536)
-                        # calculate_sha256() は読み取り失敗で "" を返す。空同士を
-                        # 「一致」とみなすと、内容を確認できないファイルを消してしまう。
                         ours = (dst.stat().st_size == own_copy.stat().st_size
                                 and bool(dst_hash) and dst_hash == own_hash)
                         if not ours:
@@ -292,7 +302,39 @@ class GpuRuntimeInstaller:
                         log_dbg(f"gpu_runtime: restored the pre-existing {name} from backup")
                 except OSError as exc:
                     log_dbg(f"gpu_runtime: could not restore {name} ({exc!r})")
-        shutil.rmtree(self._root, ignore_errors=True)
+        if kind is None:
+            shutil.rmtree(self._root, ignore_errors=True)
+            return
+        # 種別を限定した場合はその種別のファイルとエントリだけを落とす。
+        for e_item in target_files:
+            name = e_item.get("name")
+            if name and _is_safe_filename(name):
+                try:
+                    (self._root / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        remaining = {k: v for k, v in kinds_data.items() if k != kind}
+        if not remaining:
+            try:
+                manifest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        first_kind = next(iter(remaining))
+        first_entry = remaining[first_kind]
+        payload = {
+            "schema": SCHEMA,
+            "kind": first_kind,
+            "ort_version": first_entry.get("ort_version", data.get("ort_version", "")),
+            "files": first_entry.get("files", []),
+            "kinds": remaining,
+        }
+        try:
+            tmp = self._root / (_MANIFEST_NAME + ".part")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp, manifest)
+        except OSError:
+            pass
 
     # -- internals ------------------------------------------------------
 
@@ -478,11 +520,23 @@ class GpuRuntimeInstaller:
             args={"count": len(planned)})
 
     def _write_manifest(self, spec: dict, planned: list[_Planned], kind: str = "cuda") -> None:
+        # 種別ごとに保持する: 既存manifestの他種別エントリを消さずに統合する。
+        files = [{"name": p.name, "location": p.location, "sha256": p.sha256} for p in planned]
+        kinds: dict = {}
+        manifest_path = self._root / _MANIFEST_NAME
+        try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and isinstance(existing.get("kinds"), dict):
+                kinds = {k: v for k, v in existing["kinds"].items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            kinds = {}
+        kinds[kind] = {"ort_version": spec.get("ort_version", ""), "files": files}
         payload = {
             "schema": SCHEMA,
             "kind": kind,
             "ort_version": spec.get("ort_version", ""),
-            "files": [{"name": p.name, "location": p.location, "sha256": p.sha256} for p in planned],
+            "files": files,
+            "kinds": kinds,
         }
         self._root.mkdir(parents=True, exist_ok=True)
         tmp = self._root / (_MANIFEST_NAME + ".part")

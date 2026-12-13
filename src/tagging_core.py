@@ -91,7 +91,6 @@ from tagger_engine.registry import config_mapping
 from tagger_engine.text_io import long_path_str
 
 # 旧来のモジュール属性互換（tests / workers が参照する）。
-ort = _engine_core.ort
 np = _engine_core.np
 Image = _engine_core.Image
 ImageOps = _engine_core.ImageOps
@@ -169,7 +168,6 @@ __all__ = [
     "model_default_threshold",
     "normalize_hidden_onnx_value",
     "np",
-    "ort",
     "parse_existing_file_mode",
     "parse_target_mode",
     "process_image_loop",
@@ -182,6 +180,13 @@ __all__ = [
 
 
 from utils import GetString
+
+
+def __getattr__(name: str):
+    # ort は遅延ロード（DirectMLコア差し替えが import 前に済むようにする）。
+    if name == "ort":
+        return _engine_core._load_ort()
+    raise AttributeError(name)
 from utils import log_dbg as _app_log_dbg
 
 tagger_engine.set_log_fn(_app_log_dbg)
