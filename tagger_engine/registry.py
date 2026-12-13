@@ -32,6 +32,31 @@ def config_mapping(config, *keys: str) -> dict:
 
 # character しきい値の既定（正本はエンジン側。アプリ側はここから再輸出する）。
 DEFAULT_CHARACTER_THRESHOLD: float = 0.85
+def normalize_hidden_onnx_value(value, maximum: int) -> int:
+    """隠し設定（バッチサイズ／前処理ワーカー数）の共通正規化。
+
+    config.ini の文字列、settings_dict の数値、計測スクリプトの引数の全経路で
+    同じ規則を使う: 不正値・負値・小数は 0（自動）へフォールバックし、bool も
+    不正値として扱う。正の値は上限へクランプする。
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, float):
+        if not float(value).is_integer():
+            return 0
+        n = int(value)
+    elif isinstance(value, int):
+        n = value
+    elif isinstance(value, str):
+        try:
+            n = int(value.strip())
+        except (TypeError, ValueError):
+            return 0
+    else:
+        return 0
+    if n <= 0:
+        return 0
+    return min(n, int(maximum))
 
 ModelType = Literal["tagger", "captioner"]
 

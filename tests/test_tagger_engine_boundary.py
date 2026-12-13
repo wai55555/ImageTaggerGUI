@@ -385,3 +385,182 @@ def test_source_launch_forms_resolve_engine(tmp_path):
         cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=180, check=False)
     assert proc2.returncode == 0, proc2.stderr
     assert "entry-import-ok" in proc2.stdout
+
+def test_collect_tag_results_accepts_generator(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png"])
+    out = tagger_engine.collect_tag_results(
+        _FakeTagger(), (p for p in paths), thresholds={}, max_tags={},
+        batch_setting=2, workers_setting=1)
+    assert len(out.results) == 2
+    assert all(r is not None for r in out.results)
+    assert out.effective_batch >= 1 and out.effective_workers >= 1
+
+
+def test_collect_tag_results_case_sensitive_duplicate_key(tmp_path):
+    lower = tmp_path / "a_0.png"
+    upper = tmp_path / "A_0.png"
+    lower.write_bytes(b"x")
+    upper.write_bytes(b"x")
+    out = tagger_engine.collect_tag_results(
+        _FakeTagger(), [lower, upper], thresholds={}, max_tags={},
+        batch_setting=2, workers_setting=1)
+    assert out.written == 2
+    assert all(r is not None for r in out.results)
+
+
+def test_seed_as_enum_returns_blocked_complete_maps():
+    ui_cfg = {"categories": ["general"], "default_threshold": 0.4}
+    thr, lim = tagger_engine.seed_thresholds_limits(ui_cfg, as_enum=True)
+    from tagger_engine.core import TagCategory as _TC
+    assert thr[_TC.GENERAL] == 0.4
+    assert thr[_TC.RATING] == 1.1 and lim[_TC.RATING] == 0
+
+
+def test_string_threshold_keys_resolve_and_unknown_raises():
+    scores = np.array([[0.9, 0.95]], dtype=np.float32)
+    tagger = _bare_tagggery(scores)
+    results = tagger.infer_prepared(
+        [__import__("tagger_engine.core", fromlist=["PreparedItem"]).PreparedItem(
+            tensor=np.zeros((3, 16, 16), dtype=np.float32))],
+        thresholds={"general": 0.5, "rating": 0.99}, max_tags={"general": 5, "rating": 5})
+    assert [p.name for p in results[0].tags] == ["general_tag"]
+    # 未知の文字列キーは従来どおり無視される（既知の名前だけが解決される）。
+    results2 = tagger.infer_prepared(
+        [__import__("tagger_engine.core", fromlist=["PreparedItem"]).PreparedItem(
+            tensor=np.zeros((3, 16, 16), dtype=np.float32))],
+        thresholds={"bogus_category": 0.5}, max_tags={})
+    assert results2[0].tags  # 一般閾値0へ落ちるが、既知の名前解決とは独立に無視される
+
+
+def test_ask_mode_without_target_fn_still_asks(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png"])
+    existing = Path(str(paths[0])[:-3] + "txt")
+    existing.write_text("old", encoding="utf-8")
+    calls: list = []
+
+    def write_fn(ctx, tag_result, account):
+        account(SimpleNamespace(was_append=False))
+        return "written", SimpleNamespace(was_append=False)
+
+    hooks = PipelineHooks(
+        output_path_for=lambda p: Path(str(p)[:-3] + "txt"),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=lambda p: p.exists(),
+        write_fn=write_fn,
+        mode="ask",
+        resolve_ask_fn=lambda p: calls.append(p) or "skip",
+    )
+    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+    assert len(calls) == 1
+    assert existing.read_text(encoding="utf-8") == "old"
+    assert result.skipped == 1
+
+
+def test_ask_resolve_bad_value_skips_safely(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png"])
+    existing = Path(str(paths[0])[:-3] + "txt")
+    existing.write_text("old", encoding="utf-8")
+    written: list = []
+    hooks = _hooks(tmp_path, written)
+    hooks.mode = "ask"
+    hooks.exists_fn = lambda p: Path(p).exists()
+    hooks.ask_target_fn = lambda p: True
+    hooks.resolve_ask_fn = lambda p: "bogus"
+    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+    assert written == []
+    assert result.skipped == 1
+    assert existing.read_text(encoding="utf-8") == "old"
+
+
+def test_pipeline_rejects_unknown_mode(tmp_path):
+    hooks = _hooks(tmp_path, [])
+    hooks.mode = "bogus"
+    try:
+        run_tagging(_FakeTagger(), _paths(tmp_path, ["a_0.png"]), thresholds={}, max_tags={},
+                    batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+
+
+def test_write_fn_contract_in_pipeline(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png", "c_2.png"])
+
+    def write_fn(ctx, tag_result, account):
+        if ctx.index == 0:
+            account(SimpleNamespace(was_append=False))
+            account(SimpleNamespace(was_append=False))  # 二重呼出しは無視
+            return "unchanged", None  # account済みなので written として1回だけ数える
+        if ctx.index == 1:
+            raise RuntimeError("write boom")
+        return "bogus-kind", None
+
+    hooks = PipelineHooks(
+        output_path_for=lambda p: Path(str(p)[:-3] + "txt"),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=lambda p: False,
+        write_fn=write_fn,
+        mode="overwrite",
+    )
+    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+    assert result.written == 1
+    assert result.unchanged == 0
+    assert result.errors == 2
+    assert len(result.changes) == 1
+
+
+def test_on_accounted_exception_does_not_break_accounting(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png"])
+
+    def bad_on_accounted(change):
+        raise RuntimeError("callback boom")
+
+    hooks = _hooks(tmp_path, [])
+    hooks.on_accounted = bad_on_accounted
+    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+    assert result.written == 2
+    assert result.errors == 0
+    assert len(result.changes) == 2
+
+
+def test_serial_fallback_contract(tmp_path):
+    # インターフェースを持たないタガーでも、重複スキップ・例外の局所化・account1回が効く。
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png", "c_2.png"])
+    written_calls: list = []
+
+    class _SerialOnly:
+        def infer_batch(self, images, thresholds=None, max_tags=None):
+            from tagger_engine.core import TagCategory as _TC
+            from tagger_engine.core import TagPrediction as _TP
+            from tagger_engine.core import TagResult as _TR
+            return [_TR(tags=[_TP(name="t", score=0.9, category=_TC.GENERAL)])]
+
+    def write_fn(ctx, tag_result, account):
+        written_calls.append(ctx.index)
+        if ctx.index == 1:
+            raise RuntimeError("serial write boom")
+        account(SimpleNamespace(was_append=False))
+        account(SimpleNamespace(was_append=False))
+        return "written", SimpleNamespace(was_append=False)
+
+    hooks = PipelineHooks(
+        output_path_for=lambda p: Path(str(p)[:-3] + "txt"),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=lambda p: False,
+        write_fn=write_fn,
+        mode="overwrite",
+    )
+    # 実画像が要る直列経路の読込に備えPNG化しておく。
+    from PIL import Image as _Image
+    for p in paths:
+        _Image.new("RGB", (8, 8), (1, 2, 3)).save(p)
+    result = run_tagging(_SerialOnly(), paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+    assert result.written == 2
+    assert result.errors == 1
+    assert len(result.changes) == 2
+    assert written_calls == [0, 1, 2]

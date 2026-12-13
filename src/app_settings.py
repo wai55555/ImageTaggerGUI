@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
-from tagger_engine.core import normalize_hidden_onnx_value  # noqa: F401  (正本はエンジン側、互換再輸出)
+from tagger_engine.registry import normalize_hidden_onnx_value  # noqa: F401  (正本はエンジン側、互換再輸出)
 from tagger_engine.registry import DEFAULT_CHARACTER_THRESHOLD
 from text_io import atomic_write_text
 from utils import GetString, default_get_string_fallback, write_debug_log

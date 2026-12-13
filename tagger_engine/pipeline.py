@@ -105,13 +105,18 @@ class PipelineHooks:
     log_fn: Callable[[str, str], None] | None = None
     localize: Callable[..., str] | None = None
     on_accounted: Callable[[Any], None] | None = None
+    # 重複判定のキー比較を大文字小文字無視にするか（txt衝突対策の既定は True）。
+    # 結果列API（collect_tag_results）は入力キーそのもので判定するため False を渡す。
+    duplicate_casefold: bool = True
 
 
-def _duplicate_indices(image_paths, output_path_for) -> dict[int, int]:
+def _duplicate_indices(image_paths, output_path_for, *, casefold: bool = True) -> dict[int, int]:
     first_seen: dict[str, int] = {}
     duplicates: dict[int, int] = {}
     for index, image_path in enumerate(image_paths):
-        key = str(output_path_for(image_path)).casefold()
+        key = str(output_path_for(image_path))
+        if casefold:
+            key = key.casefold()
         first = first_seen.setdefault(key, index)
         if first != index:
             duplicates[index] = first
@@ -216,11 +221,14 @@ class _TaggingPipeline:
         self.failed_paths = failed_paths
         self.changes_out = None  # 外部リストへの追記は on_accounted フック経由で行う
         self.stats = stats
+        if hooks.mode not in ("ask", "overwrite", "skip", "append"):
+            raise ValueError(f"unknown pipeline mode: {hooks.mode!r}")
         self.mode: str = hooks.mode
         self.total = len(self.image_paths)
         self.step = _progress_step_for(self.total) if self.total else 1
         self.result = PipelineResult(total=self.total)
-        self.duplicates = _duplicate_indices(self.image_paths, self._output_for)
+        self.duplicates = _duplicate_indices(self.image_paths, self._output_for,
+                                             casefold=hooks.duplicate_casefold)
         self.seen_failed: set[Path] = set(failed_paths or ())
 
         self.contexts: dict[int, EngineItemContext] = {}
@@ -414,14 +422,14 @@ class _TaggingPipeline:
     def _finalize_write_outcome(self, idx: int, outcome: _WriteOutcome, *, emit_progress: bool = True) -> None:
         self.answered_single.discard(idx)
         ctx = self.contexts[idx]
-        if outcome.kind == "written" and idx not in self._accounted_written:
+        if idx in self._accounted_written:
+            self._record_status(idx, "written")
+        elif outcome.kind == "written":
             self.result.written += 1
             self.result.changes.append(outcome.change)
             if self.hooks.on_accounted is not None:
                 self.hooks.on_accounted(outcome.change)
             self._accounted_written.add(idx)
-            self._record_status(idx, "written")
-        elif outcome.kind == "written":
             self._record_status(idx, "written")
         elif outcome.kind == "unchanged":
             self.result.unchanged += 1
@@ -443,9 +451,12 @@ class _TaggingPipeline:
             return
         self.result.written += 1
         self.result.changes.append(change)
-        if self.hooks.on_accounted is not None:
-            self.hooks.on_accounted(change)
         self._accounted_written.add(idx)
+        if self.hooks.on_accounted is not None:
+            try:
+                self.hooks.on_accounted(change)
+            except Exception as cb_error:
+                log_dbg(f"onnx pipeline: on_accounted callback failed for index {idx}: {cb_error!r}")
 
     def _write_item(self, idx: int, tag_result) -> _WriteOutcome:
         ctx = self.contexts[idx]
@@ -494,9 +505,9 @@ class _TaggingPipeline:
                 if self.inference_disabled:
                     self.dispositions[idx] = ("error", ctx, {"cause": RuntimeError(str(self.inference_disabled_reason)), "prep": None})
                     return "error"
-                if (self.hooks.resolve_ask_fn is not None
-                        and self.hooks.ask_target_fn is not None
-                        and self.hooks.ask_target_fn(ctx.output_path)):
+                if self.hooks.resolve_ask_fn is not None and (
+                        self.hooks.ask_target_fn is None
+                        or self.hooks.ask_target_fn(ctx.output_path)):
                     return "ask"
             ctx.decision = (
                 "overwrite" if self.mode == "overwrite"
@@ -720,6 +731,9 @@ class _TaggingPipeline:
             self.pending_submit.append(idx)
             return
         decision = self.hooks.resolve_ask_fn(ctx.output_path)  # 例外は致命的として伝播
+        if decision not in ("skip", "overwrite", "append"):
+            log_dbg(f"onnx pipeline: resolve_ask_fn returned {decision!r}; treating as skip")
+            decision = "skip"
         if decision == "skip":
             self.dispositions[idx] = ("existing_skip", ctx, None)
             return
@@ -1035,13 +1049,19 @@ def run_tagging(
 
 def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                 progress_cb, stop_checker, failed_paths, stats) -> PipelineResult:
-    """インターフェースを持たないタガー向けの直列フォールバック（外部利用者向け）。"""
+    """インターフェースを持たないタガー向けの直列フォールバック（外部利用者向け）。
+
+    パイプライン経路と同じフック契約に揃える: 重複はスキップ、既存ファイルの
+    モード判定とASK解決、write_fnの例外はその1件のerror（MemoryErrorは伝播）、
+    未知kindはerror、account/on_accountedは1件1回まで。
+    """
     from PIL import Image as _PILImage
     from PIL import ImageOps as _PILImageOps
 
     from .text_io import long_path_str as _lps
 
-    total = len(image_paths)
+    paths = list(image_paths)
+    total = len(paths)
     result = PipelineResult(total=total, effective_batch=1, effective_workers=1)
     seen: set[Path] = set(failed_paths or ())
 
@@ -1053,22 +1073,32 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
         if failed_paths is not None:
             failed_paths.append(path)
 
+    duplicates = _duplicate_indices(paths, hooks.output_path_for,
+                                    casefold=hooks.duplicate_casefold)
     step = _progress_step_for(total) if total else 1
-    for idx, path in enumerate(image_paths):
+    for idx, path in enumerate(paths):
         ctx = EngineItemContext(
             index=idx, total=total, image_path=path,
             output_path=hooks.output_path_for(path), mode=hooks.mode,
         )
         if stop_checker and stop_checker():
             result.errors += 1
-            result.items.append(ItemStatus(index=idx, path=path, status="cancelled"))
+            result.items.append(ItemStatus(index=idx, path=path, status="cancelled", reason="stopped"))
             _mark_failed(path)
             for rest in range(idx + 1, total):
                 result.errors += 1
-                result.items.append(ItemStatus(index=rest, path=image_paths[rest], status="cancelled"))
-                _mark_failed(image_paths[rest])
+                result.items.append(ItemStatus(index=rest, path=paths[rest], status="cancelled", reason="stopped"))
+                _mark_failed(paths[rest])
             result.stopped_at = idx
             break
+        if idx in duplicates:
+            result.skipped += 1
+            result.items.append(ItemStatus(
+                index=idx, path=path, status="skipped_duplicate",
+                reason=f"duplicate of index {duplicates[idx]}"))
+            if progress_cb and ((idx + 1) % step == 0 or idx == total - 1):
+                progress_cb(idx + 1, total)
+            continue
         try:
             ctx.relative_path = hooks.relative_path_for(path)
         except Exception:
@@ -1077,6 +1107,28 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
             _mark_failed(path)
             continue
         ctx.existed = bool(hooks.exists_fn(ctx.output_path)) if hooks.exists_fn else False
+        if ctx.existed:
+            if hooks.mode == "skip":
+                result.skipped += 1
+                result.items.append(ItemStatus(index=idx, path=path, status="skipped_existing", reason="existing txt"))
+                continue
+            if hooks.mode == "ask":
+                if hooks.resolve_ask_fn is None:
+                    result.skipped += 1
+                    result.items.append(ItemStatus(index=idx, path=path, status="skipped_existing", reason="existing txt"))
+                    continue
+                _is_target = hooks.ask_target_fn(ctx.output_path) if hooks.ask_target_fn else True
+                if _is_target:
+                    _decision = hooks.resolve_ask_fn(ctx.output_path)
+                    if _decision == "skip" or _decision not in ("overwrite", "append"):
+                        result.skipped += 1
+                        result.items.append(ItemStatus(index=idx, path=path, status="skipped_existing", reason="existing txt"))
+                        continue
+                    ctx.decision = _decision
+            elif hooks.mode == "overwrite":
+                ctx.decision = "overwrite"
+            elif hooks.mode == "append":
+                ctx.decision = "append"
         try:
             with _PILImage.open(_lps(path)) as opened:
                 image = _PILImageOps.exif_transpose(opened)
@@ -1096,17 +1148,34 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                 result.items.append(ItemStatus(index=idx, path=path, status="error"))
                 _mark_failed(path)
             else:
-                accounted: list = []
+                _accounted: list = []
 
-                def _account(change, _acc=accounted):
-                    _acc.append(change)
+                def _account(change, _acc=_accounted, _idx=idx):
+                    if _idx in _acc:
+                        return
+                    _acc.append(_idx)
                     result.changes.append(change)
                     if hooks.on_accounted is not None:
-                        hooks.on_accounted(change)
+                        try:
+                            hooks.on_accounted(change)
+                        except Exception as _cb_error:
+                            log_dbg(f"onnx serial: on_accounted callback failed for index {_idx}: {_cb_error!r}")
 
-                kind, _change = hooks.write_fn(ctx, tag_result, _account)
-                if kind == "written":
+                try:
+                    kind, _change = hooks.write_fn(ctx, tag_result, _account)
+                except MemoryError:
+                    raise
+                except Exception as _write_error:
+                    log_dbg(f"onnx serial: write_fn failed for index {idx}: {_write_error!r}")
+                    kind, _change = "error", None
+                if kind not in ("written", "unchanged", "error"):
+                    kind = "error"
+                if idx in _accounted:
                     result.written += 1
+                    result.items.append(ItemStatus(index=idx, path=path, status="written"))
+                elif kind == "written":
+                    result.written += 1
+                    result.changes.append(_change)
                     result.items.append(ItemStatus(index=idx, path=path, status="written"))
                 elif kind == "unchanged":
                     result.unchanged += 1
@@ -1152,10 +1221,13 @@ def collect_tag_results(
     """txt 書出しを前提としない一括タグ付け（結果列を返す入口）。
 
     入力順の TagResult 列（失敗・スキップ・キャンセルは None）と
-    ページ単位の状態を返す。重複判定は入力キー（パス自体）基準のため、
-    同名で拡張子違いの入力も欠落しない。既存ファイルの扱いは行わない
+    ページ単位の状態を返す。入力は一度だけ list 化して使い回す
+    （ジェネレータ入力でも結果列が空にならない）。重複判定は入力キー
+    そのもの（大文字小文字を区別する）基準のため、同名で拡張子違いの
+    入力も欠落しない。既存ファイルの扱いは行わない
     （mode="overwrite" 固定で exists 判定も行わない）。
     """
+    paths = list(image_paths)
     captured: dict[int, TagResult] = {}
 
     def _write(ctx, tag_result, account):
@@ -1169,16 +1241,17 @@ def collect_tag_results(
         exists_fn=lambda p: False,
         write_fn=_write,
         mode="overwrite",
+        duplicate_casefold=False,
     )
     result = run_tagging(
-        tagger, list(image_paths), thresholds=thresholds, max_tags=max_tags,
+        tagger, paths, thresholds=thresholds, max_tags=max_tags,
         batch_setting=batch_setting, workers_setting=workers_setting,
         onnx_threads_setting=onnx_threads_setting, hooks=hooks,
         progress_cb=progress_cb, stop_checker=stop_checker,
         failed_paths=failed_paths, stats=stats,
     )
     return TaggingResults(
-        results=[captured.get(i) for i in range(len(list(image_paths)))],
+        results=[captured.get(i) for i in range(len(paths))],
         statuses=list(result.items),
         failed=list(result.failed),
         written=result.written, skipped=result.skipped,

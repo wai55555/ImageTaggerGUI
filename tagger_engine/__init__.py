@@ -50,11 +50,11 @@ from .core import (
 )
 from .pipeline import (
     EngineItemContext,
-    TaggingResults,
-    collect_tag_results,
     ItemStatus,
     PipelineHooks,
     PipelineResult,
+    TaggingResults,
+    collect_tag_results,
     run_tagging,
 )
 from .providers import (
@@ -118,15 +118,14 @@ __all__ = [
     "TagMeta",
     "TagPrediction",
     "TagResult",
+    "TaggingResults",
     "__version__",
     "auto_batch_value",
     "auto_workers_value",
     "build_inference_config",
     "build_tagger",
-    "thresholds_limits_for_tagger",
-    "set_log_fn",
-    "set_default_base_dir",
     "classify_provider",
+    "collect_tag_results",
     "discover_labels_csv",
     "discover_models",
     "engine_version",
@@ -148,10 +147,11 @@ __all__ = [
     "resolve_batch_workers",
     "resolve_providers",
     "run_tagging",
-    "collect_tag_results",
-    "TaggingResults",
     "seed_thresholds_limits",
+    "set_default_base_dir",
+    "set_log_fn",
     "tagger_identity",
+    "thresholds_limits_for_tagger",
 ]
 
 

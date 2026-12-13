@@ -40,7 +40,11 @@ else:
         ort = None  # type: ignore
 
 from .providers import make_session
-from .registry import DEFAULT_CHARACTER_THRESHOLD, config_mapping
+from .registry import (
+    DEFAULT_CHARACTER_THRESHOLD,
+    config_mapping,
+    normalize_hidden_onnx_value,
+)
 from .text_io import long_path_str
 
 
@@ -71,31 +75,6 @@ DEFAULT_TAG_OUTPUT_CAP = 100
 DEFAULT_ALPHA_BACKGROUND_RGB = (255, 255, 255)
 
 
-def normalize_hidden_onnx_value(value, maximum: int) -> int:
-    """隠し設定（バッチサイズ／前処理ワーカー数）の共通正規化。
-
-    config.ini の文字列、settings_dict の数値、計測スクリプトの引数の全経路で
-    同じ規則を使う: 不正値・負値・小数は 0（自動）へフォールバックし、bool も
-    不正値として扱う。正の値は上限へクランプする。
-    """
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, float):
-        if not float(value).is_integer():
-            return 0
-        n = int(value)
-    elif isinstance(value, int):
-        n = value
-    elif isinstance(value, str):
-        try:
-            n = int(value.strip())
-        except (TypeError, ValueError):
-            return 0
-    else:
-        return 0
-    if n <= 0:
-        return 0
-    return min(n, int(maximum))
 
 
 class TagCategory(IntEnum):
@@ -187,6 +166,10 @@ def _category_slot(category_key: Any) -> int | None:
     `TagCategory` は IntEnum なので int キーでも同じスロットを指す。解釈できない
     キーは呼び出し側で「使われないキー」として無視する（改修前の辞書引きと同じ挙動）。
     """
+    if isinstance(category_key, str):
+        # 文字列キー（カテゴリ名）は解決して使う。未知の名前は従来どおり無視する。
+        cat = CATEGORY_NAME_TO_ENUM.get(category_key)
+        return int(cat) if cat is not None else None
     try:
         return int(category_key)
     except (TypeError, ValueError):
@@ -700,8 +683,8 @@ class OnnxTagger:
     # Kept as class constants (matching InferenceConfig's own defaults) purely so any
     # external code that still references OnnxTagger.INPUT_SIZE etc. keeps working.
     INPUT_SIZE = 448
-    MODEL_MEAN: NDArray[np.float64] = np.array([0.485, 0.456, 0.406])
-    MODEL_STD: NDArray[np.float64] = np.array([0.229, 0.224, 0.225])
+    MODEL_MEAN: NDArray[np.float64] = np.array([0.485, 0.456, 0.406]) if np is not None else None  # type: ignore[assignment]
+    MODEL_STD: NDArray[np.float64] = np.array([0.229, 0.224, 0.225]) if np is not None else None  # type: ignore[assignment]
     input_name: str
     output_name: str
     tags: list[TagMeta]
@@ -1558,12 +1541,17 @@ def model_default_limit(ui_cfg: dict, category: str) -> int:
 def seed_thresholds_limits(ui_cfg: dict, categories=None, *, as_enum: bool = False):
     """モデルの宣言カテゴリについて、カテゴリ別 thresholds/limits のシード値を返す。
 
-    未宣言カテゴリは返さず、遮断は thresholds_limits_for_tagger 側に委ねる。
-    as_enum=True の場合は TagCategory キーで返す（そのまま推論へ渡せる形）。
+    as_enum=True の場合は TagCategory キーで返す。戻り値は遮断済み
+    （全カテゴリ1.1/上限0を基に宣言分だけシード）で、そのまま推論へ
+    渡せる形にする。as_enum=False（文字列キー）はアプリ設定への反映用で、
+    推論へそのまま渡す用途には使わないこと（未宣言カテゴリが漏れる）。
     """
     cats = list(ui_cfg.get("categories", ["general", "character"])) if categories is None else list(categories)
     thresholds: dict = {}
     limits: dict = {}
+    if as_enum:
+        thresholds = {cat: 1.1 for cat in TagCategory}
+        limits = {cat: 0 for cat in TagCategory}
     for category in cats:
         if not isinstance(category, str):
             continue
