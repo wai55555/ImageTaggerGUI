@@ -1,0 +1,145 @@
+"""計測スクリプト bench_onnx_pipeline の判定ロジックの単体テスト（合成JSON）。"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+
+import bench_onnx_pipeline as bench
+
+
+def test_representative_seconds_rules():
+    assert bench.representative_seconds([3.0]) == 3.0
+    assert bench.representative_seconds([2.0, 5.0]) == 5.0  # 2回は大きい方
+    assert bench.representative_seconds([1.0, 5.0, 3.0]) == 3.0  # 3回は中央値
+    assert bench.representative_seconds([]) is None
+
+
+def test_txt_agreement_counts_extra_and_missing():
+    legacy = {"a.txt": "1", "b.txt": "2", "c.txt": "3"}
+    cond = {"a.txt": "1", "b.txt": "X", "d.txt": "9"}
+    rate, matched, extra = bench.txt_agreement(legacy, cond)
+    assert matched == 1
+    assert extra == 1
+    assert rate == 1 / 3
+
+
+def test_legacy_self_agreement_minimum():
+    reps = [{"a": "1", "b": "2"}, {"a": "1", "b": "2"}, {"a": "1", "b": "X", "c": "3"}]
+    # 1反復目対3反復目: 分母は大きい方3、一致1。
+    assert bench.legacy_self_agreement(reps) == 1 / 3
+    assert bench.legacy_self_agreement([{"a": "1"}]) == 1.0
+
+
+def _cand(batch, workers, thr):
+    return {"batch": batch, "workers": workers, "throughput": thr}
+
+
+def test_select_condition_picks_smallest_within_97_percent():
+    cands = [_cand(16, 4, 100.0), _cand(4, 2, 98.0), _cand(2, 1, 96.0), _cand(1, 1, 50.0)]
+    chosen = bench.select_condition(cands, legacy_throughput=90.0)
+    assert (chosen["batch"], chosen["workers"]) == (4, 2)
+
+
+def test_select_condition_none_when_below_legacy_ratio():
+    cands = [_cand(4, 2, 80.0)]
+    assert bench.select_condition(cands, legacy_throughput=100.0) is None
+
+
+def test_plan_reductions_drops_invalid_legacy_keys():
+    legacy = {("m1", "cuda"): 10.0, ("m2", "cpu"): None}
+    conditions = [
+        {"model_id": "m1", "provider": "cuda", "batch": 1, "workers": 1, "input_size": 448},
+        {"model_id": "m2", "provider": "cpu", "batch": 1, "workers": 1, "input_size": 448},
+    ]
+    plan = bench.plan_reductions(legacy, 3, conditions)
+    assert [c["model_id"] for c in plan["conditions"]] == ["m1"]
+    assert len(plan["unmeasured_conditions"]) == 1
+
+
+def test_plan_reductions_reduces_repeat_first():
+    legacy = {("m1", "cuda"): 1000.0}
+    conditions = [
+        {"model_id": "m1", "provider": "cuda", "batch": b, "workers": w, "input_size": 448}
+        for b in (1, 2, 4, 8, 16) for w in (1, 2, 4)
+    ]
+    plan = bench.plan_reductions(legacy, 3, conditions)
+    assert plan["repeat"] == 2
+    assert any("反復を2へ" in r for r in plan["reductions"])
+    assert 0 < len(plan["conditions"]) <= 15
+
+
+def _group_record(model, provider, batch, workers, seconds, agreement=1.0, valid=True, size=448):
+    return {
+        "model_id": model, "provider_requested": provider,
+        "provider_effective": "CUDAExecutionProvider" if provider == "cuda" else "CPUExecutionProvider",
+        "batch": batch, "workers": workers,
+        "representative_s": seconds, "seconds": seconds,
+        "image_count": 100, "agreement": agreement, "extra_txt": 0,
+        "valid": valid, "input_size": size,
+    }
+
+
+def _legacy(throughput=10.0, self_agreement=1.0, valid=True, size=448, provider="cuda"):
+    return {
+        "valid": valid, "throughput": throughput, "self_agreement": self_agreement,
+        "input_size": size,
+        "provider_effective": "CUDAExecutionProvider" if provider == "cuda" else "CPUExecutionProvider",
+        "fixed_dim": None,
+    }
+
+
+def test_build_selection_picks_and_maps_minimum():
+    groups = {
+        ("pixai-tagger-v1.0", "cuda"): [
+            _group_record("pixai-tagger-v1.0", "cuda", 1, 1, 20.0, size=1008),
+            _group_record("pixai-tagger-v1.0", "cuda", 4, 2, 10.0, size=1008),
+            _group_record("pixai-tagger-v1.0", "cuda", 16, 4, 9.8, size=1008),
+        ],
+    }
+    legacy = {("pixai-tagger-v1.0", "cuda"): _legacy(throughput=5.0, size=1008)}
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    chosen = sel["selections"]["pixai-tagger-v1.0|cuda"]
+    assert (chosen["batch"], chosen["workers"]) == (4, 2)
+    assert sel["batch_table"]["gpu"]["large"] == 4
+
+
+def test_build_selection_agreement_gate_excludes_condition():
+    groups = {
+        ("m", "cuda"): [
+            _group_record("m", "cuda", 4, 2, 10.0, agreement=0.90),   # ゲート99%未満
+            _group_record("m", "cuda", 1, 1, 12.0, agreement=1.0),
+        ],
+    }
+    legacy = {("m", "cuda"): _legacy(throughput=5.0, self_agreement=1.0)}
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    chosen = sel["selections"]["m|cuda"]
+    assert (chosen["batch"], chosen["workers"]) == (1, 1)
+
+
+def test_build_selection_legacy_unstable_freezes_shared_cells():
+    groups = {
+        ("m1", "cuda"): [_group_record("m1", "cuda", 4, 2, 10.0)],
+        ("m2", "cuda"): [_group_record("m2", "cuda", 4, 2, 10.0)],
+    }
+    legacy = {
+        ("m1", "cuda"): _legacy(throughput=5.0, self_agreement=0.90),  # 95%未満で凍結
+        ("m2", "cuda"): _legacy(throughput=5.0, self_agreement=1.0),
+    }
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    assert "gpu" in sel["frozen_worker_classes"]
+    assert sel["selections"] == {}
+    # 凍結中は初期値のまま。
+    assert sel["batch_table"]["gpu"]["small"] == 16
+    assert sel["worker_table"]["gpu"] == 4
+
+
+def test_build_selection_no_candidate_falls_back_to_1_1():
+    groups = {
+        ("m", "cpu"): [_group_record("m", "cpu", 4, 2, 50.0)],
+    }
+    legacy = {("m", "cpu"): _legacy(throughput=10.0, provider="cpu")}
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    # legacy比97%未満のため後退。
+    assert sel["selections"]["m|cpu"]["fallback"] is True
+    assert sel["batch_table"]["cpu"]["small"] == 1

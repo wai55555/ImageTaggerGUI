@@ -57,6 +57,7 @@ Double-clicking, wheel, and dragging are also effective when displaying 3x3. Ctr
 -   **ONNX Runtime**: Supports CPU inference. Processing speed depends on the selected model and hardware.
 -   **Automatic Model Download**: Download the selected model and its required metadata from the configured source with one click. No tedious manual setup is required.
 -   **GPU Acceleration (NVIDIA, optional)**: With an NVIDIA GPU, a one-time download of the GPU components (~2GB) from the startup prompt, followed by a restart, lets the tagger run on CUDA from then on (~28x faster, measured on an RTX 4070). Skip the download - or run on a non-NVIDIA machine - and it keeps working on the CPU exactly as before. Captioning (Florence-2) always runs on the CPU due to its quantized model. Toggle with `[Behavior] onnx_device` in `config.ini` (`auto` / `cpu` / `cuda`).
+-   **Hidden ONNX tuning settings**: Tagging overlaps preprocessing (image decode/resize) on a worker pool with batched inference on a single session. Two hidden keys in `config.ini` `[Behavior]` tune it (not shown in the GUI): `onnx_batch_size` (0 = auto, clamped to 1–64) sets the inference batch size, and `onnx_preprocess_workers` (0 = auto, clamped to 1–16) sets the preprocessing worker count. Invalid values fall back to 0 (auto). Large values raise RAM/VRAM use: roughly up to 4× the batch size worth of input tensors (in-flight window + batch + stacking copy) can be alive at once, so very large batches are at your own risk on memory.
 
 ### 3. Flexible and Advanced Tag Editing
 -   **Individual Editing**:
