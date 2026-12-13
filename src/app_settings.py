@@ -115,6 +115,11 @@ class Behavior:
     # 正の N を指定すると N に制限し、大量枚数のタグ付けでマシンが張り付くのを避けられる。
     # GUI には出さない隠し設定（config.ini を手で編集する人向け）。
     onnx_threads: int = 0
+    # ONNX タグ付けパイプラインの隠し設定（GUI には出さない）。
+    # onnx_batch_size: 0 = 自動、1〜64 にクランプ。
+    # onnx_preprocess_workers: 0 = 自動、1〜16 にクランプ。
+    onnx_batch_size: int = 0
+    onnx_preprocess_workers: int = 0
     # 一括処理の対象選択。既定 ALL によりこのキーを持たない旧 config.ini でも
     # 従来どおり全画像を処理する（260903_vlm-gap-fix.md todo 5）。
     target_mode: str = "ALL"
@@ -210,6 +215,33 @@ def parse_update_check(raw: str) -> str:
     if value in _OFF_ALIASES:
         return "dismissed"
     return value if value in UPDATE_CHECK_STATES else "ask"
+
+
+def normalize_hidden_onnx_value(value, maximum: int) -> int:
+    """隠し設定（バッチサイズ／前処理ワーカー数）の共通正規化。
+
+    config.ini の文字列、settings_dict の数値、計測スクリプトの引数の全経路で
+    同じ規則を使う: 不正値・負値・小数は 0（自動）へフォールバックし、bool も
+    不正値として扱う。正の値は上限へクランプする。
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, float):
+        if not float(value).is_integer():
+            return 0
+        n = int(value)
+    elif isinstance(value, int):
+        n = value
+    elif isinstance(value, str):
+        try:
+            n = int(value.strip())
+        except (TypeError, ValueError):
+            return 0
+    else:
+        return 0
+    if n <= 0:
+        return 0
+    return min(n, int(maximum))
 
 
 def _parse_onnx_threads(raw: str) -> int:
@@ -374,7 +406,7 @@ def get_default_config() -> configparser.ConfigParser:
         'Paths': {'input_dir': str(BASE_DIR / "inputs"), 'model_dir': MODEL_DIR_NAME, 'model_filename': 'model.onnx'},
         'Thresholds': {'general': '0.40', 'character': str(DEFAULT_CHARACTER_THRESHOLD), 'rating': '0.50', 'copyright': '0.50', 'style': '0.50', 'artist': '0.50', 'meta': '0.50', 'model': '0.50', 'quality': '0.50', 'year': '0.50', 'touched': ''},
         'Limits': {'general': '55', 'character': '1', 'rating': '0', 'copyright': '0', 'style': '0', 'artist': '0', 'meta': '0', 'model': '0', 'quality': '0', 'year': '0', 'touched': ''},
-        'Behavior': {'enable_solo_character_limit': 'True', 'convert_underscore_to_space': 'True', 'existing_file_mode': 'ASK', 'onnx_threads': '0', 'target_mode': 'ALL', 'onnx_device': 'auto', 'gpu_setup_prompt': 'ask', 'update_check': 'ask', 'update_check_last': '', 'update_skip_version': ''},
+        'Behavior': {'enable_solo_character_limit': 'True', 'convert_underscore_to_space': 'True', 'existing_file_mode': 'ASK', 'onnx_threads': '0', 'onnx_batch_size': '0', 'onnx_preprocess_workers': '0', 'target_mode': 'ALL', 'onnx_device': 'auto', 'gpu_setup_prompt': 'ask', 'update_check': 'ask', 'update_check_last': '', 'update_skip_version': ''},
         'Window': {'geometry': DEFAULT_WINDOW_GEOMETRY, 'tag_display_rows': '6', 'tag_display_cols': '5'},
         'Model': {'model_id': 'pixai-tagger-v1.0', 'verified_models': ''},
         'Caption': {'task': 'MORE_DETAILED_CAPTION', 'placement': 'OVERWRITE'},
@@ -651,6 +683,8 @@ def load_settings(config: configparser.ConfigParser) -> AppSettings:
             convert_underscore_to_space=_get_bool(config, 'Behavior', 'convert_underscore_to_space', True),
             existing_file_mode=config.get('Behavior', 'existing_file_mode', fallback='ASK'),
             onnx_threads=_parse_onnx_threads(config.get('Behavior', 'onnx_threads', fallback='0')),
+            onnx_batch_size=normalize_hidden_onnx_value(config.get('Behavior', 'onnx_batch_size', fallback='0'), 64),
+            onnx_preprocess_workers=normalize_hidden_onnx_value(config.get('Behavior', 'onnx_preprocess_workers', fallback='0'), 16),
             target_mode=parse_target_mode_setting(config.get('Behavior', 'target_mode', fallback='ALL')),
             onnx_device=parse_onnx_device(config.get('Behavior', 'onnx_device', fallback='auto')),
             gpu_setup_prompt=parse_gpu_setup_prompt(config.get('Behavior', 'gpu_setup_prompt', fallback='ask')),

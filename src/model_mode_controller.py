@@ -69,23 +69,13 @@ class ModelModeController:
                         "artist": 0, "meta": 0, "model": 0, "quality": 0, "year": 0}
 
     def _model_default_threshold(self, ui_cfg: dict, category: str) -> float:
-        explicit = ui_cfg.get("default_thresholds", {}).get(category)
-        if explicit is not None:
-            return float(explicit)
-        if category == "general":
-            return float(ui_cfg.get("default_threshold", self._FALLBACK_THRESHOLDS["general"]))
-        if category == "character":
-            return float(ui_cfg.get("default_character_threshold",
-                                    ui_cfg.get("default_threshold", self._FALLBACK_THRESHOLDS["character"])))
-        # rating / copyright / style / artist / meta / model / quality / year: use the model's
-        # own default_threshold so "set the model to X everywhere" is a one-value change.
-        return float(ui_cfg.get("default_threshold", self._FALLBACK_THRESHOLDS.get(category, 0.50)))
+        # シード規則の正本は tagging_core の純粋関数（計測スクリプトと共有する）。
+        import tagging_core
+        return tagging_core.model_default_threshold(ui_cfg, category)
 
     def _model_default_limit(self, ui_cfg: dict, category: str) -> int:
-        explicit = ui_cfg.get("default_limits", {}).get(category)
-        if explicit is not None:
-            return int(explicit)
-        return int(self._FALLBACK_LIMITS.get(category, 0))
+        import tagging_core
+        return tagging_core.model_default_limit(ui_cfg, category)
 
     def _apply_threshold_defaults(self, entry: ModelEntry) -> None:
         """Seed each category this model produces with its recommended threshold / max-tag

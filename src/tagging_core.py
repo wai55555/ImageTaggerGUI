@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import math
 import csv
 import json
 import configparser
@@ -37,8 +38,8 @@ LOG_FILE_PATH = BASE_DIR / "debug_log.txt"
 CONFIG_PATH = BASE_DIR / "config.ini"
 
 from utils import config_mapping, log_dbg, GetString
-from app_settings import AppSettings, load_settings
-from onnx_providers import make_session
+from app_settings import DEFAULT_CHARACTER_THRESHOLD, AppSettings, load_settings, normalize_hidden_onnx_value
+from onnx_providers import classify_provider, make_session
 from text_io import atomic_write_text, long_path_str, read_text
 
 
@@ -610,6 +611,95 @@ class InferenceConfig:
     tags_csv_format: TagsCsvFormat = "pixai6col"
     resampling: str = "lanczos"       # "nearest" | "bilinear" | "bicubic" | "lanczos"
     alpha_background_rgb: tuple[int, int, int] | None = DEFAULT_ALPHA_BACKGROUND_RGB
+    # 設定構築時に検出した非対応理由（None は対応）。理由がある設定値は安全な既定値へ
+    # 置き換えて保持する。タガー構築時にタガー属性へ複写され、正本はタガー属性。
+    unsupported_reason: str | None = None
+
+# --- ONNX パイプラインの自動値表と算出式 -----------------------------------
+# バッチ表は provider 分類×入力サイズ帯（512px以下／513px以上）。
+# ワーカー表は provider 分類ごと。初期値は計測で確定するまでの値であり、
+# 未計測セルは初期値のまま使う（計測スクリプトが確定値をここへ書き戻す）。
+AUTO_BATCH_TABLE: dict[str, dict[str, int]] = {
+    "gpu": {"small": 16, "large": 4},
+    "cpu": {"small": 4, "large": 4},
+}
+AUTO_WORKER_TABLE: dict[str, int] = {"gpu": 4, "cpu": 2}
+AUTO_BATCH_GRID = (1, 2, 4, 8, 16)
+AUTO_WORKER_GRID = (1, 2, 4)
+_AUTO_BATCH_MAX = 64
+_AUTO_WORKER_MAX = 16
+_BYTES_PER_BATCH_BUDGET = 48 * 1024 * 1024
+
+
+def _snap_down_to_grid(value: int, grid: Sequence[int]) -> int:
+    candidates = [g for g in grid if g <= value]
+    return max(candidates) if candidates else int(grid[0])
+
+
+def _tensor_bytes_estimate(input_size: int) -> int:
+    """入力テンソル1枚のバイト数（float32、nhwc でも同じ）。"""
+    return 3 * int(input_size) * int(input_size) * 4
+
+
+def _formula_batch(provider_class: str, input_size: int) -> int:
+    per_item = _tensor_bytes_estimate(input_size)
+    cuda_batch = min(16, max(1, _BYTES_PER_BATCH_BUDGET // per_item)) if per_item > 0 else 16
+    if provider_class == "gpu":
+        return cuda_batch
+    return min(4, cuda_batch)
+
+
+def auto_batch_value(provider_class: str, input_size: int) -> int:
+    """表の値と式の値の小さい方を、計測格子 {1,2,4,8,16} へ切り下げる。"""
+    band = "small" if int(input_size) <= 512 else "large"
+    table_value = AUTO_BATCH_TABLE[provider_class][band]
+    return _snap_down_to_grid(min(table_value, _formula_batch(provider_class, int(input_size))), AUTO_BATCH_GRID)
+
+
+def _formula_workers(provider_class: str, logical_cores: int, onnx_threads: int) -> int:
+    cores = max(1, int(logical_cores or 1))
+    if provider_class == "gpu":
+        return min(4, max(1, cores - 1))
+    if onnx_threads and int(onnx_threads) > 0:
+        return min(2, max(1, cores - int(onnx_threads)))
+    return 2 if cores >= 8 else 1
+
+
+def auto_workers_value(provider_class: str, logical_cores: int | None = None, onnx_threads: int = 0) -> int:
+    """表の値と式の値の小さい方を、計測格子 {1,2,4} へ切り下げる。"""
+    cores = logical_cores if logical_cores is not None else (os.cpu_count() or 1)
+    return _snap_down_to_grid(
+        min(AUTO_WORKER_TABLE[provider_class], _formula_workers(provider_class, cores, onnx_threads)),
+        AUTO_WORKER_GRID,
+    )
+
+
+def resolve_batch_workers(
+    *,
+    provider_class: str,
+    input_size: int,
+    batch_setting,
+    workers_setting,
+    onnx_threads: int = 0,
+    logical_cores: int | None = None,
+) -> tuple[int, int]:
+    """隠し設定（0=自動）と自動値から実効バッチ／実効ワーカー数を決める。"""
+    batch = normalize_hidden_onnx_value(batch_setting, _AUTO_BATCH_MAX) or auto_batch_value(provider_class, input_size)
+    workers = normalize_hidden_onnx_value(workers_setting, _AUTO_WORKER_MAX) or auto_workers_value(provider_class, logical_cores, onnx_threads)
+    return batch, workers
+
+
+@dataclass
+class PreparedItem:
+    """前処理ワーカーが1枚分について返す結果（エラー時は種別付きで返す）。"""
+    tensor: Any = None
+    extra_inputs: dict[str, Any] = field(default_factory=dict)
+    nbytes: int = 0
+    error_kind: str | None = None  # "load"（読込失敗）/ "inference"（推論失敗）
+    error: BaseException | None = None
+    load_s: float = 0.0
+    preprocess_s: float = 0.0
+
 
 class OnnxTagger:
     # Kept as class constants (matching InferenceConfig's own defaults) purely so any
@@ -627,6 +717,13 @@ class OnnxTagger:
     _tag_category_ids: NDArray[np.intp]
     _category_slots: int
     session: ort.InferenceSession
+    # パイプライン用の保持属性。effective_provider は実効 provider の先頭値、
+    # input_batch_dim は主入力の固定バッチ次元（動的なら None）、
+    # unsupported_reason は非対応理由（対応時は None）。
+    effective_provider: str
+    session_providers: list[str]
+    input_batch_dim: int | None
+    unsupported_reason: str | None
     get_string: GetString
     inference_config: InferenceConfig
 
@@ -641,6 +738,11 @@ class OnnxTagger:
     ):
         self.get_string = get_string if get_string else _get_string
         self.inference_config = inference_config if inference_config is not None else InferenceConfig()
+        self.unsupported_reason: str | None = self.inference_config.unsupported_reason
+        self.input_batch_dim: int | None = None
+        self.effective_provider: str = ""
+        self.session_providers: list[str] = []
+        self._has_unconfigured_session_inputs: bool = False
 
         if not model_path.is_file():
             log_dbg(self.get_string("TaggerCore", "Model_File_Not_Found", model_path=str(model_path)))
@@ -655,6 +757,15 @@ class OnnxTagger:
         self.session = make_session(model_path, sess_options=sess_options,
                                     prefer=onnx_device, label="OnnxTagger")
         log_dbg(self.get_string("TaggerCore", "Info_ONNX_Session_Created"))
+        try:
+            self.session_providers = list(self.session.get_providers() or [])
+        except Exception:
+            self.session_providers = []
+        self.effective_provider = self.session_providers[0] if self.session_providers else ""
+        # セッション形状等の非対応判定（例外にせず理由だけ保持する）。
+        _session_reason = self._detect_pipeline_shape(list(self.session.get_inputs() or []))
+        if self.unsupported_reason is None:
+            self.unsupported_reason = _session_reason
         model_dir = model_path.parent
         tags_path = discover_labels_csv(model_dir, tags_csv)
         if not tags_path or not tags_path.is_file():
@@ -686,8 +797,23 @@ class OnnxTagger:
                     self.output_name = name
                     break
             else:
+                # 出力を特定できないモデルは例外にせずパイプライン非対応として保持する
+                # （理由の優先順位は設定構築＞セッション形状＞出力列数の順）。
                 log_dbg(self.get_string("TaggerCore", "ONNX_Prediction_Tensor_NotFound", output_names=str(output_names)))
-                raise RuntimeError(self.get_string("TaggerCore", "ONNX_Prediction_Tensor_NotFound", output_names=str(output_names)))
+                self.output_name = ""
+                if self.unsupported_reason is None:
+                    self.unsupported_reason = "出力テンソルを特定できません"
+        if self.output_name and self.unsupported_reason is None:
+            _out_meta = next((o for o in outputs if o.name == self.output_name), None)
+            _oshape = list(getattr(_out_meta, "shape", []) or []) if _out_meta is not None else []
+            if _oshape and len(_oshape) != 2:
+                self.unsupported_reason = "出力テンソルの次元が2次元ではありません"
+            elif (
+                len(_oshape) == 2
+                and isinstance(_oshape[1], int) and not isinstance(_oshape[1], bool)
+                and 0 < _oshape[1] < len(self.tags)
+            ):
+                self.unsupported_reason = "出力列数がタグ数より少ないです"
 
     def prepare_batch_from_rgb_np(self, images: Sequence[NDArray[np.uint8]]) -> tuple[NDArray[np.float32], dict[str, NDArray[Any]]]:
         cfg = self.inference_config
@@ -770,6 +896,15 @@ class OnnxTagger:
             scores_batch = output_array
         else:
             scores_batch = _sigmoid(output_array)
+        return self._postprocess_scores(scores_batch, thresholds, max_tags)
+
+    def _postprocess_scores(
+        self,
+        scores_batch,
+        thresholds: Mapping[TagCategory, float] | None = None,
+        max_tags: Mapping[TagCategory, int] | None = None,
+    ) -> list[TagResult]:
+        """活性化済みスコア行配列から TagResult 列を作る（後処理の共有部）。"""
         cat_thresholds: Mapping[TagCategory, float] = thresholds if thresholds is not None else {}
         cat_limits: Mapping[TagCategory, int] = max_tags if max_tags is not None else {}
 
@@ -1012,6 +1147,196 @@ class OnnxTagger:
         batch, extra_inputs = self.prepare_batch_from_rgb_np(rgb_arrays)
         return self.infer_batch_prepared(batch, extra_inputs, thresholds=thresholds, max_tags=max_tags)
 
+    def _detect_pipeline_shape(self, inputs) -> str | None:
+        """セッション形状等からパイプライン非対応の理由と固定バッチ次元を決める。
+
+        例外は出さない。理由の優先順位は設定構築＞この判定＞出力列数であり、
+        呼び出し側は既に理由がある場合に上書きしない。F は主入力の第0次元の
+        固定値（正の int）で、複数あって一致しない場合は非対応とする。
+        """
+        self.input_batch_dim = None
+        self._has_unconfigured_session_inputs = False
+        cfg = self.inference_config
+
+        def _fixed(value) -> int | None:
+            return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+        if not inputs:
+            return "セッション入力がありません"
+        main = inputs[0]
+        names = [str(getattr(i, "name", "")) for i in inputs]
+        generated = list(cfg.extra_inputs) if isinstance(cfg.extra_inputs, (list, tuple)) else []
+        # セッション側にだけある生成対象外の入力があるか（後追い非対応化の前提）。
+        self._has_unconfigured_session_inputs = any(n not in generated for n in names[1:])
+
+        if str(getattr(main, "name", "")) == "padding_mask":
+            return "主入力名が padding_mask です"
+        shape = list(getattr(main, "shape", []) or [])
+        if len(shape) != 4:
+            return "主入力の次元が4次元ではありません"
+        if isinstance(cfg.input_size, bool) or not isinstance(cfg.input_size, int) or cfg.input_size <= 0:
+            return "inference.input_size が正の整数ではありません"
+        if cfg.layout == "nhwc":
+            channel_dim, spatial_dims = shape[3], (shape[1], shape[2])
+        else:
+            channel_dim, spatial_dims = shape[1], (shape[2], shape[3])
+        fixed_channel = _fixed(channel_dim)
+        if fixed_channel is not None and fixed_channel != 3:
+            return "主入力のチャネル次元が固定値で3ではありません"
+        for dim in spatial_dims:
+            fixed_dim = _fixed(dim)
+            if fixed_dim is not None and fixed_dim != cfg.input_size:
+                return "主入力の空間次元が固定値で input_size と一致しません"
+        dtype = getattr(main, "dtype", None)
+        if dtype is not None and dtype != "tensor(float)":
+            return "主入力の型が tensor(float) ではありません"
+
+        fixed_batch = _fixed(shape[0])
+        if fixed_batch is not None and fixed_batch > 64:
+            return "主入力の固定バッチ次元が64を超えています"
+
+        for name in generated:
+            if name not in names:
+                return "生成する追加入力がセッション入力にありません"
+            extra = inputs[names.index(name)]
+            eshape = list(getattr(extra, "shape", []) or [])
+            extra_fixed = _fixed(eshape[0]) if eshape else None
+            if extra_fixed is not None and extra_fixed != fixed_batch:
+                return "追加入力のバッチ次元が固定バッチと一致しません"
+            if name == "padding_mask":
+                edtype = getattr(extra, "dtype", None)
+                if edtype is not None and edtype != "tensor(bool)":
+                    return "padding_mask の型が tensor(bool) ではありません"
+                if len(eshape) != 3:
+                    return "padding_mask の次元が3次元ではありません"
+                for dim in eshape[1:]:
+                    fixed_dim = _fixed(dim)
+                    if fixed_dim is not None and fixed_dim != cfg.input_size:
+                        return "padding_mask の形状が input_size と一致しません"
+
+        self.input_batch_dim = fixed_batch
+        return None
+
+    def prepare_one(self, image_path) -> PreparedItem:
+        """1枚分の読込〜正規化済みテンソルを返す（前処理ワーカー用の純粋な入口）。
+
+        処理順序は現行の直列経路と同一（長パス変換して open → EXIF transpose →
+        alpha 合成 → resize → 正規化）で、テンソル本体も現行のバッチ前処理を
+        1枚分だけ通すため、直列経路の対応行と一致する。エラーは種別付きで
+        値として返し、ログ・会計はコーディネータが行う。
+        """
+        item = PreparedItem()
+        load_start = perf_counter()
+        try:
+            with Image.open(long_path_str(image_path)) as opened_image:
+                image = ImageOps.exif_transpose(opened_image)
+                image.load()
+                image = image.copy()
+        except Exception as e:  # 読込・EXIF の失敗は「画像読込失敗」
+            item.load_s = perf_counter() - load_start
+            item.error_kind = "load"
+            item.error = e
+            return item
+        item.load_s = perf_counter() - load_start
+
+        preprocess_start = perf_counter()
+        try:
+            background_rgb = self.inference_config.alpha_background_rgb
+            if background_rgb is None:
+                rgb_image = image.convert("RGB")
+            else:
+                rgb_image = flatten_alpha_to_rgb(image, background_rgb)
+            rgb_array = np.asarray(rgb_image, dtype=np.uint8)
+            batch, extra_inputs = self.prepare_batch_from_rgb_np([rgb_array])
+            item.tensor = batch[0]
+            item.extra_inputs = {name: values[0] for name, values in extra_inputs.items()}
+            item.nbytes = int(item.tensor.nbytes + sum(v.nbytes for v in item.extra_inputs.values()))
+        except Exception as e:  # alpha 合成・resize・正規化の失敗は「推論失敗」
+            item.error_kind = "inference"
+            item.error = e
+        item.preprocess_s = perf_counter() - preprocess_start
+        return item
+
+    def _stack_prepared(self, prepared_list):
+        """準備済みアイテム列をバッチ配列へ束ねる（固定バッチ時は先頭の複製で詰める）。"""
+        items = list(prepared_list)
+        if not items:
+            raise ValueError("prepared list is empty")
+        fixed = getattr(self, "input_batch_dim", None)
+        if isinstance(fixed, int) and fixed > 0:
+            if len(items) > fixed:
+                raise ValueError("prepared batch exceeds the fixed batch dimension")
+            while len(items) < fixed:
+                items.append(items[0])
+        batch = np.stack([item.tensor for item in items], axis=0)
+        extras: dict[str, Any] = {}
+        for name in items[0].extra_inputs:
+            extras[name] = np.stack([item.extra_inputs[name] for item in items], axis=0)
+        return batch, extras
+
+    def _run_scores(self, batch, extra_inputs: Mapping[str, Any]):
+        """stack 済みバッチを1回実行し、活性化前のスコア行配列を返す。"""
+        input_feed: dict[str, Any] = {self.input_name: batch}
+        if extra_inputs:
+            input_feed.update(extra_inputs)
+        outputs = self.session.run([self.output_name], input_feed)  # type: ignore
+        return np.asarray(outputs[0], dtype=np.float_)
+
+    def _activate_scores(self, output_array):
+        if self.inference_config.output_activation == "none":
+            return output_array
+        return _sigmoid(output_array)
+
+    def _validate_score_shape(self, scores, expected_rows: int) -> None:
+        if scores.ndim != 2:
+            raise ValueError(f"expected 2D scores, got shape {scores.shape}")
+        if scores.shape[0] != expected_rows:
+            raise ValueError(f"score rows {scores.shape[0]} != batch rows {expected_rows}")
+        if scores.shape[1] < len(self.tags):
+            raise ValueError(f"score columns {scores.shape[1]} < tag count {len(self.tags)}")
+
+    def infer_prepared_scores(self, prepared_list) -> Any:
+        """準備済み列の生スコア行（活性化後・閾値前）を float64 配列で返す。
+
+        `infer_prepared` と同じ stack・feed・活性化経路を使い、ダミー詰め行は
+        破棄する。余分な列はタグ数まで切り捨てる。形状検証失敗は例外。
+        """
+        items = list(prepared_list)
+        if not items:
+            return np.empty((0, len(self.tags)), dtype=np.float64)
+        batch, extras = self._stack_prepared(items)
+        scores = self._activate_scores(self._run_scores(batch, extras))
+        self._validate_score_shape(scores, batch.shape[0])
+        scores = np.asarray(scores[:, :len(self.tags)], dtype=np.float64)
+        return scores[:len(items)]
+
+    def infer_prepared(self, prepared_list, thresholds=None, max_tags=None, stats=None) -> list[TagResult]:
+        """準備済み列を1バッチで推論し、後処理まで終えた結果を返す。
+
+        stats が渡された場合は成功した呼出しに限って、推論時間
+        （stack・feed構築・session.run）と後処理時間（活性化・行整形）を
+        累積する。失敗した呼出しの時間は呼び出し側が測って加える。
+        ダミー詰め行の結果は破棄し、返却件数は入力件数と一致させる。
+        """
+        items = list(prepared_list)
+        if not items:
+            return []
+        infer_start = perf_counter()
+        batch, extras = self._stack_prepared(items)
+        raw_scores = self._run_scores(batch, extras)
+        infer_s = perf_counter() - infer_start
+        self._validate_score_shape(raw_scores, batch.shape[0])
+        scores = raw_scores[:, :len(self.tags)] if raw_scores.shape[1] > len(self.tags) else raw_scores
+
+        post_start = perf_counter()
+        results = self._postprocess_scores(self._activate_scores(scores), thresholds, max_tags)
+        post_s = perf_counter() - post_start
+        if stats is not None:
+            stats['inference_s'] = float(stats.get('inference_s', 0.0)) + infer_s
+            stats['postprocess_s'] = float(stats.get('postprocess_s', 0.0)) + post_s
+        return results[:len(items)]
+
+
 def get_image_paths_recursive(base_dir: Path) -> list[Path]:
     # 拡張子の定義は constants.IMAGE_EXTENSIONS が唯一。ここでローカルに
     # 再定義すると、対応拡張子を増やしたときに走査側だけ取り残される。
@@ -1092,40 +1417,156 @@ def build_inference_config(model_config: dict[str, Any]) -> InferenceConfig:
     Builds an InferenceConfig from a model_config.json dict's "inference"/"tags_csv"
     blocks. Any key missing from the dict falls back to InferenceConfig's own
     (PixAI-matching) default, so a partially-specified model_config.json is safe.
+
+    パイプライン対応の検証は tuple() 変換前に行う。対象項目
+    （input_size / extra_inputs / pad_color_rgb / alpha_background_rgb /
+    normalize_mean / normalize_std / rescale_to_unit / output_name_hint）が
+    不正な場合は例外にせず、安全な既定値へ置き換えて unsupported_reason へ
+    最初の理由だけを保持する（非対応モデルとして扱う）。要素数不正や
+    型・bool 不正など現行どおり例外にする項目は従来の検証をそのまま通す。
     """
     inference = config_mapping(model_config, "inference")
     tags_csv = config_mapping(model_config, "tags_csv")
     defaults = InferenceConfig()
+    reasons: list[str] = []
 
-    pad_color = inference.get("pad_color_rgb")
-    alpha_background = inference.get("alpha_background_rgb", defaults.alpha_background_rgb)
-    normalize_mean = inference.get("normalize_mean", defaults.normalize_mean)
-    normalize_std = inference.get("normalize_std", defaults.normalize_std)
-    extra_inputs = inference.get("extra_inputs", list(defaults.extra_inputs))
+    def _color_or_none(value, valid_default):
+        """None はそのまま（呼び出し側で意味を決める）、不正な色は既定値＋理由。"""
+        if value is None:
+            return None
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) == 3
+            and all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in value)
+        ):
+            return tuple(value)
+        reasons.append("inference の色指定が不正です")
+        return valid_default
+
+    raw_input_size = inference.get("input_size", defaults.input_size)
+    if isinstance(raw_input_size, bool) or not isinstance(raw_input_size, int) or raw_input_size <= 0:
+        input_size = defaults.input_size
+        reasons.append("inference.input_size が正の整数ではありません")
+    else:
+        input_size = raw_input_size
+
+    raw_extra = inference.get("extra_inputs", list(defaults.extra_inputs))
+    if not isinstance(raw_extra, (list, tuple)) or not all(isinstance(x, str) for x in raw_extra):
+        extra_inputs = defaults.extra_inputs
+        reasons.append("inference.extra_inputs が文字列の一覧ではありません")
+    else:
+        extra_inputs = tuple(raw_extra)
+
+    pad_color = _color_or_none(inference.get("pad_color_rgb"), (0, 0, 0))
+    if pad_color is None:
+        pad_color = defaults.pad_color_rgb
+
+    alpha_background = _color_or_none(
+        inference.get("alpha_background_rgb", defaults.alpha_background_rgb), (255, 255, 255)
+    )
+
+    # 正規化ベクトルの型・要素数の不正は現行どおり例外。非有限・std 非正だけを
+    # 非対応として保持し、正規化なし（両方 None）へ倒す。片方だけ None は許容する。
+    normalize_mean = _validated_normalize_vector(
+        inference.get("normalize_mean", defaults.normalize_mean), key="normalize_mean")
+    normalize_std = _validated_normalize_vector(
+        inference.get("normalize_std", defaults.normalize_std), key="normalize_std")
+    if (
+        (normalize_mean is not None and not all(math.isfinite(float(x)) for x in normalize_mean))
+        or (normalize_std is not None
+            and (not all(math.isfinite(float(x)) for x in normalize_std) or any(float(x) <= 0 for x in normalize_std)))
+    ):
+        reasons.append("inference.normalize_mean/normalize_std が不正です")
+        normalize_mean = None
+        normalize_std = None
+
+    raw_rescale = inference.get("rescale_to_unit", defaults.rescale_to_unit)
+    if not isinstance(raw_rescale, bool):
+        rescale_to_unit = True
+        reasons.append("inference.rescale_to_unit が真偽値ではありません")
+    else:
+        rescale_to_unit = raw_rescale
+
+    raw_hint = inference.get("output_name", defaults.output_name_hint)
+    if raw_hint is not None and not isinstance(raw_hint, str):
+        output_name_hint = None
+        reasons.append("inference.output_name が文字列ではありません")
+    else:
+        output_name_hint = raw_hint
 
     return InferenceConfig(
-        input_size=inference.get("input_size", defaults.input_size),
+        input_size=input_size,
         layout=_validated_choice(inference.get("layout", defaults.layout), _INFERENCE_LAYOUTS, key="layout"),
         channel_order=_validated_choice(
             inference.get("channel_order", defaults.channel_order),
             _INFERENCE_CHANNEL_ORDERS,
             key="channel_order",
         ),
-        rescale_to_unit=inference.get("rescale_to_unit", defaults.rescale_to_unit),
-        pad_color_rgb=tuple(pad_color) if pad_color is not None else defaults.pad_color_rgb,  # type: ignore[arg-type]
+        rescale_to_unit=rescale_to_unit,
+        pad_color_rgb=pad_color,  # type: ignore[arg-type]
         resampling=inference.get("resampling", defaults.resampling),
-        alpha_background_rgb=tuple(alpha_background) if alpha_background is not None else None,  # type: ignore[arg-type]
-        normalize_mean=_validated_normalize_vector(normalize_mean, key="normalize_mean"),
-        normalize_std=_validated_normalize_vector(normalize_std, key="normalize_std"),
-        extra_inputs=tuple(extra_inputs),
-        output_name_hint=inference.get("output_name", defaults.output_name_hint),
+        alpha_background_rgb=alpha_background,  # type: ignore[arg-type]
+        normalize_mean=normalize_mean,
+        normalize_std=normalize_std,
+        extra_inputs=extra_inputs,
+        output_name_hint=output_name_hint,
         output_activation=_validated_choice(
             inference.get("output_activation", defaults.output_activation),
             _INFERENCE_ACTIVATIONS,
             key="output_activation",
         ),
         tags_csv_format=tags_csv.get("format", defaults.tags_csv_format),
+        unsupported_reason=reasons[0] if reasons else None,
     )
+
+# モデル切替時のカテゴリ別シード規則（旧 ModelModeController の純粋部）。
+# GUI コントローラと計測スクリプトで共有するため、Qt や設定オブジェクトに
+# 依存しない純粋関数としてここに置く。計測時は全カテゴリ未 touched の前提で使う。
+_FALLBACK_THRESHOLDS = {"general": 0.40,
+                        "character": DEFAULT_CHARACTER_THRESHOLD,
+                        "rating": 0.50,
+                        "copyright": 0.50, "style": 0.50, "artist": 0.50, "meta": 0.50,
+                        "model": 0.50, "quality": 0.50, "year": 0.50}
+_FALLBACK_LIMITS = {"general": 55, "character": 1, "rating": 0, "copyright": 0, "style": 0,
+                    "artist": 0, "meta": 0, "model": 0, "quality": 0, "year": 0}
+
+
+def model_default_threshold(ui_cfg: dict, category: str) -> float:
+    explicit = ui_cfg.get("default_thresholds", {}).get(category)
+    if explicit is not None:
+        return float(explicit)
+    if category == "general":
+        return float(ui_cfg.get("default_threshold", _FALLBACK_THRESHOLDS["general"]))
+    if category == "character":
+        return float(ui_cfg.get("default_character_threshold",
+                                ui_cfg.get("default_threshold", _FALLBACK_THRESHOLDS["character"])))
+    return float(ui_cfg.get("default_threshold", _FALLBACK_THRESHOLDS.get(category, 0.50)))
+
+
+def model_default_limit(ui_cfg: dict, category: str) -> int:
+    explicit = ui_cfg.get("default_limits", {}).get(category)
+    if explicit is not None:
+        return int(explicit)
+    return int(_FALLBACK_LIMITS.get(category, 0))
+
+
+def seed_thresholds_limits(ui_cfg: dict, categories=None) -> tuple[dict[str, float], dict[str, int]]:
+    """モデルの宣言カテゴリについて、カテゴリ別 thresholds/limits のシード値を返す。
+
+    未宣言カテゴリは返さない。categories を省略した場合は ui_cfg の
+    "categories"（欠落時は general/character）を使う。値の遮断は呼び出し側
+    （setup_tagger_from_settings）の責務。
+    """
+    cats = list(ui_cfg.get("categories", ["general", "character"])) if categories is None else list(categories)
+    thresholds: dict[str, float] = {}
+    limits: dict[str, int] = {}
+    for category in cats:
+        if not isinstance(category, str):
+            continue
+        thresholds[category] = model_default_threshold(ui_cfg, category)
+        limits[category] = model_default_limit(ui_cfg, category)
+    return thresholds, limits
+
 
 def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString | None) -> tuple[OnnxTagger | None, dict[str, Any]]:
     """Initializes the tagger and extracts settings from the AppSettings object."""
@@ -1193,6 +1634,11 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
             'ENABLE_SOLO_LIMIT': app_settings.behavior.enable_solo_character_limit,
             'CONVERT_UNDERSCORE': app_settings.behavior.convert_underscore_to_space,
             'EXISTING_FILE_MODE': parse_existing_file_mode(app_settings.behavior.existing_file_mode, _get_string_internal),
+            # パイプライン用の隠し設定。共通の正規化関数を通し、旧形式の
+            # settings_dict（キー欠落）はループ側で 0（自動）として読む。
+            'ONNX_BATCH_SIZE': normalize_hidden_onnx_value(getattr(app_settings.behavior, "onnx_batch_size", 0), 64),
+            'ONNX_PREPROCESS_WORKERS': normalize_hidden_onnx_value(getattr(app_settings.behavior, "onnx_preprocess_workers", 0), 16),
+            'ONNX_THREADS': int(getattr(app_settings.behavior, "onnx_threads", 0) or 0),
         }
         tagger = OnnxTagger(model_path=settings_dict['MODEL_PATH'], tags_csv=tags_csv_path, get_string=_get_string_internal, inference_config=inference_config, intra_op_num_threads=app_settings.behavior.onnx_threads, onnx_device=app_settings.behavior.onnx_device)
 
