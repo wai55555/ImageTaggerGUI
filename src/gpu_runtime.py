@@ -156,6 +156,17 @@ class _Planned:
     sha256: str
 
 
+def _kind_for_component_name(name: str) -> str | None:
+    """ファイル名から種別を推定する（manifest不在時の合成掃除の帰属判定用）。"""
+    lower = name.lower()
+    if lower in ("onnxruntime.dll", "directml.dll"):
+        return "directml"
+    if lower.startswith("onnxruntime_providers_"):
+        return "cuda"
+    if lower.startswith(("cudnn", "cublas", "cudart", "cufft", "curand", "nvrtc", "nvjitlink")):
+        return "cuda"
+    return None
+
 @dataclass
 class GpuRuntimeInstaller:
     base_dir: Path | None = None
@@ -329,14 +340,17 @@ class GpuRuntimeInstaller:
         target_files: list[dict] = []
         _synthesized = False
         if not data:
-            # manifest不在/破損でも掃除できるようにする: root直下の実ファイルを
-            # 種別を問わず対象にする（manifestが無いので帰属は特定できない）。
+            # manifest不在/破損でも掃除できるようにする。ただし種別限定のuninstallでは
+            # その種別に帰属するファイルだけを対象にし、他種別を巻き込まない
+            # （帰属不明ファイルは触らない。全体uninstallのときだけ全件を対象にする）。
             try:
                 _root_names = [p_.name for p_ in self._root.iterdir()
                                if p_.is_file() and p_.name not in (_MANIFEST_NAME, _PENDING_UNINSTALL_NAME)
                                and _is_safe_filename(p_.name)]
             except OSError:
                 _root_names = []
+            if kind is not None:
+                _root_names = [n for n in _root_names if _kind_for_component_name(n) == kind]
             if _root_names:
                 _synthesized = True
                 data = {"files": [{"name": n,

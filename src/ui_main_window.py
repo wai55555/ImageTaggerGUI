@@ -256,18 +256,22 @@ class Ui_MainWindow:
             # 列挙証拠が無いときだけ usable な種別へフォールバックする。
             # 表示条件も route 種別に結び付け、他種別だけusableな状態で
             # 「チェック済み表示なのに実効CPU」の食い違いを作らない。
-            if _device_pref in ("cuda", "directml"):
-                gpu_kind = _device_pref
+            # 証拠階層はセッション・提案側と一本化する: resolve_runtime_route が
+            # 明示指定→nvidia-smi→列挙ベンダーの順で判定する（列挙がNVIDIAを
+            # 取りこぼす環境でも実効routeと種別が食い違わない）。cpu設定時は
+            # 再有効化先の種別としてauto判定を使う。
+            _route_pref = _device_pref if _device_pref in ("cuda", "directml") else "auto"
+            _vendor_ids = _op_for_route.enumerate_gpu_vendor_ids()
+            _evidence_kind = _op_for_route.prompt_kind_for_device(
+                _route_pref, _vendor_ids, has_nvidia=_op_for_route.has_nvidia_gpu())
+            if _evidence_kind in ("cuda", "directml"):
+                gpu_kind = _evidence_kind
+            elif _cuda_usable:
+                gpu_kind = "cuda"
+            elif _dml_usable:
+                gpu_kind = "directml"
             else:
-                _vendor_ids = _op_for_route.enumerate_gpu_vendor_ids()
-                if _vendor_ids:
-                    gpu_kind = _op_for_route.route_from_vendor_ids(_vendor_ids)
-                elif _cuda_usable:
-                    gpu_kind = "cuda"
-                elif _dml_usable:
-                    gpu_kind = "directml"
-                else:
-                    gpu_kind = _op_for_route.resolve_runtime_route(_device_pref, _vendor_ids)
+                gpu_kind = "directml"
             gpu_usable = _cuda_usable if gpu_kind == "cuda" else _dml_usable
             main_window.use_gpu_check.setToolTip(
                 main_window.use_gpu_check.toolTip() + f" ({gpu_kind})")

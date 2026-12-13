@@ -567,3 +567,22 @@ def test_gpu_toggle_on_after_cpu_launch_shows_restart_notice(monkeypatch, tmp_pa
     assert w.settings.behavior.onnx_device == "directml"
     assert "directml" in w.log_output.toPlainText()
     w.close()
+
+
+def test_gpu_checkbox_kind_prefers_nvidia_smi_over_vendor(monkeypatch, tmp_path):
+    """トグル種別もnvidia-smi優先で一本化する（#3）。"""
+    import onnxruntime
+
+    import onnx_providers as OP
+
+    monkeypatch.setattr(onnxruntime, "get_available_providers",
+                        lambda: ["CUDAExecutionProvider", "DmlExecutionProvider",
+                                 "CPUExecutionProvider"])
+    monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: True)
+    # 列挙はAMDのみを取りこぼすが、nvidia-smiは成功する環境を模す。
+    monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: [0x1002])
+    monkeypatch.setattr(OP, "has_nvidia_gpu", lambda *a, **k: True)
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = auto\n", encoding="utf-8")
+    w = _mw_ready()
+    assert w.use_gpu_check.property("gpu_kind") == "cuda"
+    w.close()

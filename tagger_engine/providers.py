@@ -899,6 +899,7 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
                 # 他者のファイルなら古い .bak 残骸だけ捨てる。
                 _drop_backup(backup)
                 if ours:
+                    _record_leftover_core(dst)
                     degraded_reason = (
                         f"pending uninstall finished but the swapped {name} was left in "
                         "place because no usable backup exists; reinstall "
@@ -958,7 +959,8 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
     except OSError as exc:
         return f"cannot inspect the onnxruntime core files ({exc!r})"
     ours = bool(dst_exists and (_same_file(dst, root / "onnxruntime.dll")
-                                or _is_known_component_copy(root, dst, "onnxruntime.dll")))
+                                or _is_known_component_copy(root, dst, "onnxruntime.dll")
+                                or _is_leftover_core_copy(dst)))
     if not backup_exists:
         if ours:
             return ("a swapped onnxruntime core is in place but no backup exists to "
@@ -974,6 +976,7 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
     try:
         os.replace(backup, dst)
         _drop_backup(backup)
+        _drop_leftover_record(dst)
     except OSError as exc:
         return f"could not restore the original onnxruntime core ({exc!r})"
     log_dbg("prepare_runtime: restored the original onnxruntime core from backup")
@@ -1235,6 +1238,51 @@ def _is_known_component_copy(root: Path, path: Path, name: str) -> bool:
         return False
 
 
+def _leftover_record_path(dst: Path) -> Path:
+    return dst.with_name(dst.name + ".leftover.json")
+
+
+def _record_leftover_core(dst: Path) -> None:
+    """後始末で残置した差し替えコアの素性（sha）を記録する。
+
+    rootコピーとmanifest種別を消した後では、残置コアが「我々の差し替えコア」か
+    「原本」かを後から判定できなくなる。記録が無いと、版更新後の再導入時に
+    旧コアを現行版スタンプ付きの .bak（原本）として退避してしまうため、
+    shaで素性を残し、再退避と復元判定の両方で参照する。
+    """
+    try:
+        payload = {"sha256": _file_sha256(dst), "file": dst.name}
+        record = _leftover_record_path(dst)
+        tmp = record.with_name(record.name + ".part")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, record)
+    except OSError:
+        pass
+
+
+def _is_leftover_core_copy(dst: Path) -> bool:
+    """dst が保留後始末で残置された差し替えコアの記録と一致するか。"""
+    try:
+        data = json.loads(_leftover_record_path(dst).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or not dst.is_file():
+        return False
+    sha = data.get("sha256")
+    if not isinstance(sha, str) or not sha:
+        return False
+    try:
+        return _file_sha256(dst).lower() == sha.lower()
+    except OSError:
+        return False
+
+
+def _drop_leftover_record(dst: Path) -> None:
+    try:
+        _leftover_record_path(dst).unlink(missing_ok=True)
+    except OSError:
+        pass
+
 def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> bool:
     """gpu_runtime/ 内の location="capi" ファイルを onnxruntime の capi/ に複製する。
 
@@ -1287,7 +1335,8 @@ def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> bool:
             # それが原本として復活してしまうため、manifest登録shaに一致する
             # dst は退避しない（古い .bak も上書きしない）。
             backup = dst.with_name(dst.name + ".bak")
-            need_backup = dst.is_file() and not _is_known_component_copy(root, dst, name)
+            need_backup = (dst.is_file() and not _is_known_component_copy(root, dst, name)
+                           and not _is_leftover_core_copy(dst))
             if need_backup and (not backup.exists()
                                 or not _backup_usable(backup, ort_module)):
                 # 途中で失敗した .bak を次回「退避済み」と誤認しないよう完コピーから
@@ -1318,6 +1367,8 @@ def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> bool:
             if not _same_file(dst, src):
                 log_dbg(f"preload_gpu_dlls: mirrored {name} does not match its source")
                 ok = False
+            else:
+                _drop_leftover_record(dst)
         except OSError as exc:
             log_dbg(f"preload_gpu_dlls: could not mirror {name} into capi/ ({exc!r})")
             ok = False

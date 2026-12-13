@@ -451,7 +451,9 @@ def test_uninstall_defers_when_backup_stale_and_next_launch_finishes(tmp_path, m
     assert set(data["kinds"]) == {"cuda"}
 
     # 次の起動では marker が無いので通常どおり進む（回復路が開いている）。
-    assert prov.prepare_runtime(tmp_path, device="cpu") is True
+    # 残置コアの素性記録により、cpu起動でも「.bak無し」として理由が残り続ける（#1）。
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False
+    assert "no backup" in (prov.prepare_failure_reason() or "")
 
 
 def test_preload_default_directml_prepares_without_importing_ort(tmp_path, monkeypatch):
@@ -848,4 +850,55 @@ def test_pending_finish_core_without_backup_keeps_core_and_recovers(tmp_path, mo
     assert prov.prepare_runtime(tmp_path, device="cpu") is False  # degraded（1回だけ）
     assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"  # コアは残置
     assert not (root / "uninstall_pending.json").exists()
-    assert prov.prepare_runtime(tmp_path, device="cpu") is True  # 次回は詰まらない
+    # 素性記録があるため次回以降も理由は残る（marker自体で詰まることはない）。
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False
+    assert "no backup" in (prov.prepare_failure_reason() or "")
+
+
+def test_leftover_core_provenance_prevents_rebackup_as_original(tmp_path, monkeypatch):
+    """残置コアの素性を記録し、再導入時に原本として再退避しない（#1）。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")  # rootコピー一致＝差し替え済み
+    root = tmp_path / "gpu_runtime"
+    (root / "uninstall_pending.json").write_text(json.dumps(
+        {"kinds": ["directml"], "files": ["onnxruntime.dll", "DirectML.dll"],
+         "capi": ["onnxruntime.dll"]}), encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False  # degraded（1回だけ）
+    record = capi / "onnxruntime.dll.leftover.json"
+    assert record.is_file(), "残置コアの素性が記録される"
+
+    # 版更新後の再導入を模す: 新しいコアとDirectML一式を置き直す。
+    (root / "onnxruntime.dll").write_bytes(b"new-core")
+    (root / "DirectML.dll").write_bytes(b"dml")
+    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    data["kinds"]["directml"] = {"ort_version": "1.23.0", "files": [
+        {"name": "onnxruntime.dll", "location": "capi"},
+        {"name": "DirectML.dll", "location": "gpu_runtime"}]}
+    data["kind"] = "directml"
+    data["files"] = data["kinds"]["directml"]["files"]
+    (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="directml") is True
+    assert (capi / "onnxruntime.dll").read_bytes() == b"new-core"
+    # 旧コアは現行版スタンプ付き .bak（原本）として退避されていない。
+    assert not (capi / "onnxruntime.dll.bak").exists()
+    assert not record.exists()
+
+
+def test_manifest_less_uninstall_only_cleans_requested_kind(tmp_path):
+    """manifest不在の合成掃除は要求種別だけに限定する（#2）。"""
+    import gpu_runtime
+
+    root = tmp_path / "gpu_runtime"
+    root.mkdir(parents=True)
+    (root / "onnxruntime_providers_cuda.dll").write_bytes(b"cuda")
+    (root / "cudnn64_9.dll").write_bytes(b"cudnn")
+    (root / "DirectML.dll").write_bytes(b"dml")
+    (root / "onnxruntime.dll").write_bytes(b"core")
+    gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path).uninstall(kind="cuda")
+    assert not (root / "onnxruntime_providers_cuda.dll").exists()
+    assert not (root / "cudnn64_9.dll").exists()
+    assert (root / "DirectML.dll").is_file()
+    assert (root / "onnxruntime.dll").is_file()
