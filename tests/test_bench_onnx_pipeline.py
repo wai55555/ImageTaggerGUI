@@ -254,6 +254,7 @@ def test_build_selection_mapping_copies_selection_above_initial():
 
 def test_warmup_uses_at_least_two_batches(tmp_path):
     import bench_onnx_pipeline as bench_mod
+
     from tagging_core import PreparedItem
 
     for i in range(4):

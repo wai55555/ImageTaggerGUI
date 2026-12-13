@@ -958,7 +958,7 @@ def test_provider_classification_includes_tensorrt_real_name():
 
 def test_fixed_batch_model_also_emits_effective_debug_log(tmp_path, monkeypatch):
     lines: list[str] = []
-    monkeypatch.setattr(tagging_core, "log_dbg", lambda msg: lines.append(str(msg)))
+    monkeypatch.setattr("tagger_engine.core._log_fn", lambda msg: lines.append(str(msg)))
     paths = _images(tmp_path, 1)
     tagger = _FakePipelineTagger(fixed_dim=2)
     out = _run(tagger, _settings(tmp_path, batch=16, workers=2), paths)
@@ -990,12 +990,18 @@ def test_pipeline_accepts_string_onnx_threads(tmp_path):
 
 def test_unsupported_pipeline_uses_base_batch_one(tmp_path):
     tagger = _FakePipelineTagger()
-    settings = _settings(tmp_path, batch=16, workers=4)
+    from tagger_engine.pipeline import PipelineHooks
+    hooks = PipelineHooks(
+        output_path_for=lambda path: path.with_suffix(".txt"),
+        relative_path_for=lambda path: path.name,
+        exists_fn=lambda path: False,
+        write_fn=lambda ctx, result, account: ("written", None),
+    )
     pipeline = tagging_core._TaggingPipeline(
-        tagger=tagger, settings=settings, image_paths=[],
-        decision_resolver=None, log_gui=None, stop_checker=None, get_string=None,
-        progress_cb=None, failed_paths=[], changes_out=[], stats={},
-        unsupported_reason="some reason",
+        tagger=tagger, image_paths=[], thresholds=None, max_tags=None,
+        batch_setting=16, workers_setting=4, onnx_threads_setting=0,
+        hooks=hooks, progress_cb=None, stop_checker=None,
+        failed_paths=[], stats={}, unsupported_reason="some reason",
     )
     assert pipeline.base_batch == 1
     assert pipeline.gap_cap == 3
