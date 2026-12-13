@@ -402,6 +402,9 @@ def _working_set_mb() -> float | None:
 
             pmc = _PMC()
             pmc.cb = ctypes.sizeof(_PMC)
+            ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            ctypes.windll.psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            ctypes.windll.psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
             handle = ctypes.windll.kernel32.GetCurrentProcess()
             if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
                 return pmc.WorkingSetSize / (1024.0 * 1024.0)
@@ -437,13 +440,13 @@ def _is_number(text: str) -> bool:
 class _Sampler(threading.Thread):
     def __init__(self, vram_baseline):
         super().__init__(daemon=True)
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self.peak_ram = 0.0
         self.peak_vram_delta = None
         self._vram_baseline = vram_baseline
 
     def run(self):
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             ram = _working_set_mb()
             if ram is not None:
                 self.peak_ram = max(self.peak_ram, ram)
@@ -452,10 +455,10 @@ class _Sampler(threading.Thread):
                 if used is not None:
                     delta = used - self._vram_baseline
                     self.peak_vram_delta = delta if self.peak_vram_delta is None else max(self.peak_vram_delta, delta)
-            self._stop.wait(0.1)
+            self._stop_event.wait(0.1)
 
     def stop(self):
-        self._stop.set()
+        self._stop_event.set()
         if self.is_alive():
             self.join(timeout=2)
 
