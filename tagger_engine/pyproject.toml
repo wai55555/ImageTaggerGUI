@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tagger-engine"
+version = "0.1.0"
+description = "ONNX tagger engine: model registry, preprocessing, batched inference pipeline"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "Pillow",
+    "onnxruntime",
+]
+
+[tool.setuptools]
+packages = ["tagger_engine"]
+package-dir = { "tagger_engine" = "." }
