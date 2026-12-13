@@ -11,6 +11,9 @@ Qt 非依存。利用側が触るのはこのモジュールの公開名だけ�
 - ``load_selected_tags`` / ``discover_labels_csv`` / ``filter_tags_by_solo_rule``
 - ``resolve_batch_workers`` / ``seed_thresholds_limits`` / ``auto_batch_value`` / ``auto_workers_value``
 - ``classify_provider`` / ``make_session`` / ``resolve_providers`` / ``preload_gpu_dlls``
+- ``prepare_runtime`` / ``prepare_failure_reason``: ORT を import する前に呼ぶ
+  差し替えブートストラップ（DirectML コア含む）。``make_session`` / ``build_tagger``
+  は未ロード時に内部でこれを呼ぶため、通常は意識しなくてよい
 - ``discover_models`` / ``get_model_entry`` / ``primary_onnx_file_name`` / ``ModelEntry``
 - 版情報: ``__version__`` / ``engine_version()`` / ``ort_version()`` / ``preprocess_version()``
 - 実効値: タガー属性 ``effective_provider`` / ``input_batch_dim`` / ``unsupported_reason``
@@ -60,8 +63,11 @@ from .pipeline import (
 from .providers import (
     GPU_PROVIDER_NAMES,
     classify_provider,
+    last_runtime_fallback_reason,
     make_session,
     preload_gpu_dlls,
+    prepare_failure_reason,
+    prepare_runtime,
     resolve_providers,
     set_default_base_dir,
 )
@@ -93,11 +99,10 @@ def preprocess_version() -> str:
 
 
 def ort_version() -> str:
-    try:
-        import onnxruntime
-        return str(getattr(onnxruntime, "__version__", "unknown"))
-    except Exception:
-        return "unknown"
+    """インストール済み onnxruntime の版。import せずに引く（差し替え前の公開APIでも安全）。"""
+    from .providers import _installed_ort_version
+
+    return _installed_ort_version() or "unknown"
 
 
 __all__ = [
@@ -132,6 +137,7 @@ __all__ = [
     "filter_tags_by_solo_rule",
     "flatten_alpha_to_rgb",
     "get_model_entry",
+    "last_runtime_fallback_reason",
     "load_selected_tags",
     "make_cpu_session_options",
     "make_session",
@@ -141,6 +147,8 @@ __all__ = [
     "ort_version",
     "pixai_fallback_entry",
     "preload_gpu_dlls",
+    "prepare_failure_reason",
+    "prepare_runtime",
     "preprocess_version",
     "primary_onnx_file_name",
     "resampling_filter",

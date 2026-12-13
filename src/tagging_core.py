@@ -200,7 +200,6 @@ __all__ = [
     "model_default_threshold",
     "normalize_hidden_onnx_value",
     "np",
-    "ort",
     "parse_existing_file_mode",
     "parse_target_mode",
     "process_image_loop",
@@ -213,6 +212,8 @@ __all__ = [
 
 
 from utils import GetString
+
+
 from utils import log_dbg as _app_log_dbg
 
 tagger_engine.set_log_fn(_app_log_dbg)

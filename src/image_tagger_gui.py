@@ -1,3 +1,4 @@
+import contextlib
 import sys
 from pathlib import Path as _Path
 
@@ -7,10 +8,53 @@ _ROOT = str(_Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+# onnxruntime を import する前に、DirectML コア差し替えを含む
+# ランタイム準備（capi/ へのミラー）だけを先に済ませる。
+# 基底パスはインストール先と同じ解決順（exe隣が書けなければ %LOCALAPPDATA% 等の
+# 退避先）で明示注入する。引数なしの既定（cwd）だとショートカットの作業フォルダ
+# 違いで gpu_runtime/ を見失う。設定値もここで読み、差し替え対象を振り分けと連動させる。
+_PREPARE_FAILURE_REASON: str | None = None
+try:
+    import configparser as _configparser
+
+    _SRC_DIR = str(_Path(__file__).resolve().parent)
+    if _SRC_DIR not in sys.path:
+        sys.path.insert(0, _SRC_DIR)
+    from constants import WRITABLE_BASE_DIR as _WRITABLE_BASE_DIR
+
+    _prepare_device = "auto"
+    _raw_device = "auto"
+    try:
+        _cp = _configparser.ConfigParser()
+        if _cp.read(_WRITABLE_BASE_DIR / "config.ini", encoding="utf-8"):
+            _raw_device = _cp.get("Behavior", "onnx_device", fallback="auto")
+    except (OSError, _configparser.Error):
+        _raw_device = "auto"
+    if _raw_device.strip().lower() in ("auto", "cpu", "cuda", "directml"):
+        _prepare_device = _raw_device.strip().lower()
+    from tagger_engine.providers import (
+        prepare_failure_reason as _prepare_failure_reason_fn,
+    )
+    from tagger_engine.providers import prepare_runtime as _prepare_runtime
+    from tagger_engine.providers import (
+        record_prepare_failure as _record_prepare_failure,
+    )
+    from tagger_engine.providers import set_default_base_dir as _set_default_base_dir
+
+    _set_default_base_dir(lambda: _WRITABLE_BASE_DIR)
+    _prepare_runtime(_WRITABLE_BASE_DIR, device=_prepare_device)
+    _PREPARE_FAILURE_REASON = _prepare_failure_reason_fn()
+except Exception as _prepare_error:  # noqa: BLE001 - 起動は止めない（CPUへ落ちる）
+    _PREPARE_FAILURE_REASON = f"prepare_runtime unavailable: {_prepare_error!r}"
+    with contextlib.suppress(Exception):
+        _record_prepare_failure(_PREPARE_FAILURE_REASON)
+    if sys.stderr is not None:
+        print(f"prepare_runtime unavailable: {_prepare_error!r}", file=sys.stderr)
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
-from constants import APP_VERSION as __version__
+
 from main_window import MainWindow
 
 
