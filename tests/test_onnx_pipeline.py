@@ -270,6 +270,42 @@ def test_pipeline_skip_mode_existing_txt(tmp_path):
     assert out.failed == []
 
 
+def test_pipeline_write_rechecks_file_created_during_inference_skip(tmp_path):
+    # 先読み後に作られた.txtは、SKIPモードでは書込直前に再確認して残す。
+    paths = _images(tmp_path, 2)
+    created = Path(str(paths[1])[:-3] + "txt")
+    tagger = _FakePipelineTagger()
+    orig_infer = tagger.infer_prepared
+
+    def infer_creating_txt(prepared_list, **kw):
+        created.write_text("external", encoding="utf-8")
+        return orig_infer(prepared_list, **kw)
+
+    tagger.infer_prepared = infer_creating_txt
+    out = _run(tagger, _settings(tmp_path, mode=ExistingFileMode.SKIP, batch=2), paths)
+    assert created.read_text(encoding="utf-8") == "external"
+    assert len(out.changes) == 1
+    assert out.failed == []
+
+
+def test_pipeline_write_rechecks_file_created_during_inference_append(tmp_path):
+    # APPENDでも、先読み後に作られた.txtへは置き換えず追記する。
+    paths = _images(tmp_path, 1)
+    created = Path(str(paths[0])[:-3] + "txt")
+    tagger = _FakePipelineTagger()
+    orig_infer = tagger.infer_prepared
+
+    def infer_creating_txt(prepared_list, **kw):
+        created.write_text("external", encoding="utf-8")
+        return orig_infer(prepared_list, **kw)
+
+    tagger.infer_prepared = infer_creating_txt
+    out = _run(tagger, _settings(tmp_path, mode=ExistingFileMode.APPEND, batch=2), paths)
+    assert created.read_text(encoding="utf-8") == "external, tag0"
+    assert out.changes[0].was_append is True
+    assert out.failed == []
+
+
 def test_pipeline_append_merges_and_marks_append(tmp_path):
     paths = _images(tmp_path, 1)
     txt = Path(str(paths[0])[:-3] + "txt")
@@ -966,17 +1002,32 @@ def test_fixed_batch_model_also_emits_effective_debug_log(tmp_path, monkeypatch)
     assert any("onnx pipeline: effective provider=" in line and "batch=2" in line for line in lines)
 
 
-def test_onnx_threads_normalization():
+def test_onnx_threads_normalization(monkeypatch):
+    # CPU数に依存しない形で上限を検証する（実行環境の論理コア数に左右されない）。
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
     norm = tagging_core._normalize_onnx_threads
-    assert norm("4") == 4
-    assert norm(4) == 4
+    assert norm("4") == 2
+    assert norm(4) == 2
+    assert norm("1") == 1
     assert norm("bad") == 0
     assert norm("1.5") == 0
     assert norm(2.5) == 0
     assert norm(True) == 0
     assert norm(-3) == 0
     assert norm(0) == 0
-    assert norm(10 ** 9) == (os.cpu_count() or 32)
+    assert norm(10 ** 9) == 2
+
+
+def test_pipeline_compatible_rejects_positional_only_infer_prepared():
+    # パイプラインは thresholds/max_tags/stats をキーワードで渡すため、
+    # 位置専用引数の実装は束縛できず不対応（直列経路へ落ちる）。
+    class _PositionalOnlyTagger(_FakePipelineTagger):
+        def infer_prepared(self, prepared_list, thresholds=None, max_tags=None, stats=None, /):
+            return super().infer_prepared(
+                prepared_list, thresholds=thresholds, max_tags=max_tags, stats=stats)
+
+    assert tagging_core._pipeline_compatible(_FakePipelineTagger())
+    assert not tagging_core._pipeline_compatible(_PositionalOnlyTagger())
 
 
 def test_pipeline_accepts_string_onnx_threads(tmp_path):

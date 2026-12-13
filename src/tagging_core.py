@@ -1863,21 +1863,21 @@ def _pipeline_compatible(tagger) -> bool:
                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
                                  inspect.Parameter.POSITIONAL_OR_KEYWORD))
 
-    # prepare_one / infer_prepared_scores は引数1つ、infer_prepared は最低3つを取る形であること。
+    # prepare_one / infer_prepared_scores は引数1つであること。
     if _positional_count(tagger.prepare_one) != 1:
         return False
     if _positional_count(tagger.infer_prepared_scores) != 1:
         return False
-    infer_params = _positional_count(tagger.infer_prepared)
-    if infer_params is None or infer_params < 3:
-        return False
+    # infer_prepared はパイプラインと同じ呼び出し形式（items は位置引数、
+    # thresholds/max_tags/stats はキーワード引数）で束縛できること。
+    # 引数数だけでは位置専用引数の実装を弾けないため bind で検証する。
+    # **kwargs を受ける実装と現行 OnnxTagger はこの形式で束縛できる。
     try:
-        params = inspect.signature(tagger.infer_prepared).parameters
+        inspect.signature(tagger.infer_prepared).bind(
+            [], thresholds=None, max_tags=None, stats=None)
     except (TypeError, ValueError):
         return False
-    if "stats" in params:
-        return True
-    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return True
 
 
 class _PipelineStop(Exception):
@@ -2094,6 +2094,11 @@ class _TaggingPipeline:
             self._emit_progress(self.head)
 
     def _finalize_write_outcome(self, idx: int, outcome: ItemOutcome, *, emit_progress: bool = True) -> None:
+        # 書込直前の再確認（_write_item）で既存SKIPへ回された場合は、
+        # 書込結果ではなく既存側の処分として数える。
+        if idx in self.dispositions:
+            self._finalize_disposition(idx, emit_progress=emit_progress)
+            return
         self.answered_single.discard(idx)
         ctx = self.contexts[idx]
         if outcome.kind == _OUTCOME_WRITTEN and idx not in self._accounted_written:
@@ -2123,6 +2128,28 @@ class _TaggingPipeline:
         ctx = self.contexts[idx]
         write_start = perf_counter()
         try:
+            # 先読み時に不在だった出力先が、推論完了までに作られている場合がある。
+            # 先読み時の existed/decision のまま書くと、SKIP は既存ファイルを
+            # 上書きし、ASK は確認せず、APPEND は追記せず置き換えてしまう。
+            # 書込直前に再確認し、現在の状態へモード規則を適用し直す。
+            if not ctx.existed and text_is_file(ctx.output_path):
+                if self.mode is ExistingFileMode.SKIP:
+                    self.dispositions[idx] = ("existing_skip", ctx, None)
+                    return ItemOutcome.unchanged()
+                if self.mode is ExistingFileMode.ASK:
+                    if self.decision_resolver is None:
+                        self.dispositions[idx] = ("existing_skip", ctx, None)
+                        return ItemOutcome.unchanged()
+                    if self._stopped():
+                        raise _PipelineStop()
+                    decision = self.decision_resolver(ctx.output_path)
+                    if decision is OverwriteDecision.SKIP:
+                        self.dispositions[idx] = ("existing_skip", ctx, None)
+                        return ItemOutcome.unchanged()
+                    ctx.decision = decision
+                elif self.mode is ExistingFileMode.APPEND:
+                    ctx.decision = OverwriteDecision.APPEND
+                ctx.existed = True
             return _write_tag_outcome(
                 results=[tag_result], tagger=self.tagger, settings=self.settings,
                 output_path=ctx.output_path, existed=ctx.existed, decision=ctx.decision,
@@ -2222,6 +2249,26 @@ class _TaggingPipeline:
             _futures_wait(list(self.futures.values()), timeout=0.05, return_when=FIRST_COMPLETED)
             self._collect_done()
 
+    def _cancel_if_stopped(self) -> None:
+        """停止中なら未開始の前処理futureを取り消す（実行中は完了を待つ）。
+
+        窓が満杯だと投入フェーズの停止チェックを通らないまま _wait_some を
+        繰り返し、キュー済みの前処理が開始されてしまう。ここで止める。
+        ASK回答済みの1件（answered_single）は取り消さず完了させる。
+        """
+        if not self._stopped():
+            return
+        for idx, fut in list(self.futures.items()):
+            if idx not in self.answered_single:
+                fut.cancel()
+        if not self.answered_single:
+            raise _PipelineStop()
+
+    def _wait_some_checked(self) -> None:
+        self._cancel_if_stopped()
+        self._wait_some()
+        self._cancel_if_stopped()
+
     # --- バッチ形成 -------------------------------------------------------
     def _collect_batch(self) -> list[int]:
         batch: list[int] = []
@@ -2289,6 +2336,10 @@ class _TaggingPipeline:
         for idx in batch:
             self._release_reservation(idx)
         infer_start = perf_counter()
+        # 分割再試行はexcept節を抜けてから行う。節の中で再帰すると例外の
+        # トレースバックがこのフレーム（items配列を保持）を保持し続ける。
+        retry: tuple[list[int], bool] | None = None
+        retry_discard_memory = False
         try:
             results = self.tagger.infer_prepared(
                 items,
@@ -2335,7 +2386,8 @@ class _TaggingPipeline:
                 self.dispositions[idx] = ("error", self.contexts[idx], {"cause": e, "prep": items[0]})
                 return
             # 分割して再試行するため、準備済みアイテムを戻す（前処理統計は
-            # 成功した消費時・最終処分時にだけ数える）。
+            # 成功した消費時・最終処分時にだけ数える）。再試行自体はexcept
+            # 節を抜けてから行う（上記コメント参照）。
             for pos, idx in enumerate(batch):
                 self.prepared[idx] = items[pos]
             if len(batch) >= self.cap:
@@ -2344,12 +2396,16 @@ class _TaggingPipeline:
                     self.stats['halved'] = True
                     self.stats['final_cap'] = self.cap
                 log_dbg("onnx pipeline: inference failed at full batch; halving the effective cap")
-                if isinstance(e, MemoryError):
-                    self._discard_next_window(set(batch))
-            mid = (len(batch) + 1) // 2
-            self._attempt_infer(batch[:mid])
+                retry_discard_memory = isinstance(e, MemoryError)
+            retry = (batch, retry_discard_memory)
+        if retry is not None:
+            retry_batch, retry_memory_error = retry
+            if retry_memory_error:
+                self._discard_next_window(set(retry_batch))
+            mid = (len(retry_batch) + 1) // 2
+            self._attempt_infer(retry_batch[:mid])
             # 半減後の後半も、書き切る前に停止が入れば残りは未推論として止まる。
-            self._attempt_infer(batch[mid:])
+            self._attempt_infer(retry_batch[mid:])
             return
 
         # 成功: 書込と最終処分を入力順に行う。途中の保持分も順に処分する。
@@ -2545,7 +2601,7 @@ class _TaggingPipeline:
                 self._attempt_infer(batch, force=batch[0] in self.answered_single)
                 continue
             if self.futures:
-                self._wait_some()
+                self._wait_some_checked()
                 continue
             if self.pending_submit and self._window_allows():
                 continue  # 次周の投入フェーズへ（停止チェックを経由する）
@@ -2560,7 +2616,7 @@ class _TaggingPipeline:
                     continue
                 raise RuntimeError("onnx pipeline made no progress")
             if self.futures:
-                self._wait_some()
+                self._wait_some_checked()
                 continue
             # 残りは保持分だけのはず。先頭から処分する。
             if self.head in self.dispositions:
@@ -2951,7 +3007,8 @@ def main(decision_resolver: Callable[[Path], OverwriteDecision] | None = None, l
         core_log_gui(str(_unsupported_reason), "orange")
         try:
             from app_settings import update_model_verification_status
-            update_model_verification_status(app_settings.model.model_id, False, _get_string_internal)
+            if not update_model_verification_status(app_settings.model.model_id, False, _get_string_internal):
+                log_dbg("main: model unverified update failed: save_config returned False")
         except Exception as e:
             log_dbg(f"main: model unverified update failed: {e}")
 
@@ -2973,7 +3030,8 @@ def main(decision_resolver: Callable[[Path], OverwriteDecision] | None = None, l
             core_log_gui(str(_late_reason), "orange")
             try:
                 from app_settings import update_model_verification_status
-                update_model_verification_status(app_settings.model.model_id, False, _get_string_internal)
+                if not update_model_verification_status(app_settings.model.model_id, False, _get_string_internal):
+                    log_dbg("main: late unsupported unverified update failed: save_config returned False")
             except Exception as e:
                 log_dbg(f"main: late unsupported unverified update failed: {e}")
 

@@ -219,9 +219,11 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
             frozen_worker_classes.add(pc)
 
     # 凍結判定: legacy 無効・タイムアウト・self agreement 95%未満。
+    # 凍結先は要求側providerで決める。実効providerがCPUへ落ちたCUDA要求の
+    # 失敗でCPU帯を凍結すると、正常なCPU計測の自動値反映を妨げるため。
     for key, leg in legacy.items():
         model, provider = key
-        provider_class = tagging_core.classify_provider(str(leg.get("provider_effective") or ("CUDAExecutionProvider" if provider == "cuda" else "CPUExecutionProvider")))
+        provider_class = "gpu" if provider == "cuda" else "cpu"
         if not leg.get("valid") or float(leg.get("self_agreement", 1.0)) < 0.95:
             if not leg.get("input_size"):
                 # サイズ不明時は帯を推定せず、その分類の全帯を凍結する。
@@ -354,13 +356,24 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
             if pc in frozen_worker_classes or (pc, band) in frozen_bands:
                 continue
             raised = False
-            # ワーカーを一段上げる（共有セル）。
+            # ワーカーを一段上げる（共有セル）。ただし同一provider分類に
+            # 1/1後退モデルがある場合は共有表を上げない（後退＞引上げ）。
+            # 本体はモデル別ではなく共有表で決まるため、上げると後退モデルの
+            # 実効値も1でなくなる。
+            _pc_has_fallback = any(
+                s.get("fallback") and s["provider_class"] == pc
+                for s in selections.values())
             wgrid = list(tagging_core.AUTO_WORKER_GRID)
-            wi = wgrid.index(eff_w) if eff_w in wgrid else -1
-            if wi >= 0 and wi + 1 < len(wgrid):
+            # 候補は現在の共有表の一段上（実効値基準では表を下げてしまう）。
+            _cur_w = worker_table[pc]
+            wi = wgrid.index(_cur_w) if _cur_w in wgrid else -1
+            if not _pc_has_fallback and wi >= 0 and wi + 1 < len(wgrid):
                 new_w_table = dict(worker_table)
                 new_w_table[pc] = wgrid[wi + 1]
-                ok = True
+                # 候補表で対象モデルの実効ワーカー数が実際に増えなければ
+                # 受理しない（式制限で頭打ちの引上げを繰り返さない）。
+                _target_new_w = _effective(key, batch_table, new_w_table)[1]
+                ok = _target_new_w > eff_w
                 for other, osel in selections.items():
                     # 対象自身は段階引上げの途中経過でも止めない。他モデルが
                     # 97%を割らないことだけを制約とする。
@@ -376,15 +389,18 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
                 if ok:
                     worker_table = new_w_table
                     raised = True
-                    revalidation.append(f"{key}: ワーカーを{eff_w}→{wgrid[wi+1]}へ引上げて再検証")
+                    revalidation.append(f"{key}: ワーカーを{eff_w}→{_target_new_w}へ引上げて再検証")
             _fallback_bands = {(s["provider_class"], s["band"]) for s in selections.values() if s.get("fallback")}
             if not raised and (pc, band) not in _fallback_bands:
                 bgrid = list(tagging_core.AUTO_BATCH_GRID)
-                bi = bgrid.index(eff_b) if eff_b in bgrid else -1
+                _cur_b = batch_table[pc][band]
+                bi = bgrid.index(_cur_b) if _cur_b in bgrid else -1
                 if bi >= 0 and bi + 1 < len(bgrid):
                     new_b_table = {k: dict(v) for k, v in batch_table.items()}
                     new_b_table[pc][band] = bgrid[bi + 1]
-                    ok = True
+                    # ワーカー側と同様、実効バッチが実際に増える候補だけ受理する。
+                    _target_new_b = _effective(key, new_b_table, worker_table)[0]
+                    ok = _target_new_b > eff_b
                     for other, osel in selections.items():
                         if other == key or osel["provider_class"] != pc or osel["band"] != band:
                             continue
@@ -398,7 +414,7 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
                     if ok:
                         batch_table = new_b_table
                         raised = True
-                        revalidation.append(f"{key}: バッチを{eff_b}→{bgrid[bi+1]}へ引上げて再検証")
+                        revalidation.append(f"{key}: バッチを{eff_b}→{_target_new_b}へ引上げて再検証")
             if raised:
                 changed = True
                 for other in selections:
@@ -411,7 +427,10 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
 
     for _k, _sel in selections.items():
         if _sel.get("fallback"):
-            effective[_k] = (1, 1)
+            # selections の1/1（後退の記録）と、共有表から本体が実際に使う
+            # 実効値は分けて扱う。上の引上げ抑制により共有表由来でも1/1になる。
+            _fb, _fw, _, _ = _effective(_k, batch_table, worker_table)
+            effective[_k] = (_fb, _fw)
 
     unreached: list[str] = []
     formula_limited: list[str] = []
@@ -544,6 +563,11 @@ class _Sampler(threading.Thread):
         self._stop_event.set()
         if self.is_alive():
             self.join(timeout=2)
+
+
+# 計測用fixtureであることを示す印。親が作ったfixture（の複製）でなければ
+# _clear_txts でユーザーの画像フォルダの.txtを消さないためのガード。
+_FIXTURE_MARKER = ".onnx-bench-fixture"
 
 
 def _clear_txts(images_dir: Path) -> None:
@@ -704,6 +728,18 @@ def _child_record(args, mode: str) -> dict:
         if mode == "score":
             return _child_score(args, record, tagger, settings_dict, image_paths, sampler)
 
+        # legacy/pipeline は出力txtを消して書き直すため、親が用意した計測用
+        # fixture（印付き）以外では実行しない。ユーザーの画像フォルダを
+        # --images に直接渡されてもタグやメモを消さない。
+        if not (images_dir / _FIXTURE_MARKER).is_file():
+            record["valid"] = False
+            record["invalid_reasons"].append(
+                "images dir is not a bench fixture (missing marker); refusing to clear txts")
+            sampler.stop()
+            record["peak_ram_mb"] = sampler.peak_ram
+            record["peak_vram_delta_mb"] = sampler.peak_vram_delta if sampler.peak_vram_delta is not None else "取得不可"
+            return record
+
         _clear_txts(images_dir)
         batch_eff, workers_eff = tagging_core.resolve_batch_workers(
             provider_class=provider_class,
@@ -735,11 +771,12 @@ def _child_record(args, mode: str) -> dict:
 
         _clear_txts(images_dir)
         stats: dict = {}
+        failed_paths: list = []
         start = time.perf_counter()
         tagging_core.process_image_loop(
             tagger, settings_dict, image_paths,
             decision_resolver=None, log_gui=None, stop_checker=None, get_string=None,
-            progress_cb=None, failed_paths=[], changes_out=[],
+            progress_cb=None, failed_paths=failed_paths, changes_out=[],
             stats=stats, force_legacy=(mode == "legacy"),
         )
         seconds = time.perf_counter() - start
@@ -759,6 +796,11 @@ def _child_record(args, mode: str) -> dict:
     record["hashes"] = _hash_txts(images_dir)
     record["peak_ram_mb"] = sampler.peak_ram
     record["peak_vram_delta_mb"] = sampler.peak_vram_delta if sampler.peak_vram_delta is not None else "取得不可"
+    record["failed_paths"] = [str(p) for p in failed_paths]
+    record["failed_count"] = len(failed_paths)
+    if failed_paths:
+        record["valid"] = False
+        record["invalid_reasons"].append(f"image processing failed for {len(failed_paths)} image(s)")
     if record["halved"] or record["inference_errors"]:
         record["valid"] = False
         record["invalid_reasons"].append("halved or inference errors occurred")
@@ -891,10 +933,15 @@ def _child_score(args, record, tagger, settings_dict, image_paths, sampler):
         record["skipped"] = True
         return record
     successes = []
+    decoded_count = 0
     for path in image_paths:
         item = tagger.prepare_one(path)
         if item.error_kind is None:
-            successes.append(item)
+            decoded_count += 1
+            # スコア比較に必要なのは先頭n件だけ。残りは件数だけ数え、
+            # 準備済みテンソルを全件保持してメモリを圧迫しない。
+            if len(successes) < n:
+                successes.append(item)
     if not successes:
         record["valid"] = False
         record["invalid_reasons"].append("score compare: no decoded images")
@@ -923,7 +970,7 @@ def _child_score(args, record, tagger, settings_dict, image_paths, sampler):
     while len(batch) < n:
         batch.append(batch[0])
     results["full"] = _compare(batch)
-    total_success = len(successes)
+    total_success = decoded_count
     tail = total_success % n or (n - 1)
     if tail and tail != n:
         tail_batch = list(successes[:tail])
@@ -1050,6 +1097,7 @@ def _prepare_fixture(images_dir: Path, target_images: int, work_root: Path) -> t
             variant.save(target, format="JPEG", quality=90)
             copied.append(target)
             augmented += 1
+    (dest_root / _FIXTURE_MARKER).write_text("onnx-bench fixture\n", encoding="utf-8")
     meta = {
         "source_count": len(source_paths),
         "final_count": len(copied),
@@ -1073,7 +1121,7 @@ def _run_child(args_list: list[str], timeout_s: float | None) -> dict | None:
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     proc = subprocess.Popen(
         [sys.executable, *args_list],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, **popen_kwargs,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **popen_kwargs,
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
@@ -1108,13 +1156,33 @@ def _run_child(args_list: list[str], timeout_s: float | None) -> dict | None:
     return record
 
 
+def _write_json_atomic(out_path, payload, indent=None) -> None:
+    """同じディレクトリの一時ファイルへ書き切ってから置き換える。
+
+    置き換えに失敗した場合は既存ファイルを保持したまま例外を送出する。
+    """
+    path = Path(out_path)
+    text = json.dumps(payload, ensure_ascii=False, indent=indent, default=str)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            Path(tmp_name).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _write_checkpoint(out_path, payload) -> None:
     if not out_path:
         return
     try:
-        Path(out_path).write_text(json.dumps(payload, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
-    except OSError:
-        pass
+        _write_json_atomic(out_path, payload, indent=1)
+    except OSError as e:
+        print(f"bench: checkpoint write failed: {e}", file=sys.stderr)
 
 
 def _child_argv(mode, model_id, images_dir, provider, batch, workers, onnx_threads, warmup_images, repeat=1):
@@ -1247,9 +1315,10 @@ def run_matrix(args) -> dict:
             rec.setdefault("batch_requested", cond["batch"])
             rec.setdefault("workers_requested", cond["workers"])
             rec.setdefault("input_size", cond["input_size"])
-            groups.setdefault(key, {}).setdefault((cond["batch"], cond["workers"]), {"reps": [], "hashes": []})
+            groups.setdefault(key, {}).setdefault((cond["batch"], cond["workers"]), {"reps": [], "hashes": [], "hashes_by_rep": []})
             slot = groups[key][(cond["batch"], cond["workers"])]
             slot["reps"].append(rec)
+            slot["hashes_by_rep"].append(rec.get("hashes") or {})
             raw_records.append({"cond": {**cond, "rep": rep_index}, "record": rec})
             _write_checkpoint(getattr(args, "out", None), {
                 "stage": "matrix_partial", "raw_records": raw_records,
@@ -1267,7 +1336,13 @@ def run_matrix(args) -> dict:
             reps = slot["reps"]
             rep_s = representative_seconds([r.get("seconds") for r in reps])
             valid = all(r.get("valid") for r in reps) and rep_s is not None
-            agreement, _matched, extra = txt_agreement(leg.get("hashes_rep1") or {}, slot["hashes"])
+            # 反復ごとにlegacyと比較し、時間代表値に使う全反復の最低一致率と
+            # 最大の余分出力で判定する（初回反復だけでは不安定な出力を見逃す）。
+            _per_rep = [txt_agreement(leg.get("hashes_rep1") or {}, h) for h in slot["hashes_by_rep"]]
+            if not _per_rep:
+                _per_rep = [txt_agreement(leg.get("hashes_rep1") or {}, slot["hashes"])]
+            agreement = min(a for a, _, _ in _per_rep)
+            extra = max(e for _, _, e in _per_rep)
             if extra >= 1:
                 valid = False
             base = dict(reps[0]) if reps else {}
@@ -1368,6 +1443,14 @@ def run_single(args) -> dict:
             "legacy": legacy_rec, "agreement": None, "extra_txt": None,
             "concurrent": None, "score_diff": None, "unmeasured": True,
         }
+    if getattr(args, "legacy", False):
+        # --legacy 指定時はlegacyのみ計測して終了する（単一条件モード用）。
+        return {
+            "env": env, "fixture": fixture_meta, "work_root": str(work_root),
+            "condition": legacy_rec, "legacy": legacy_rec,
+            "agreement": None, "extra_txt": None,
+            "concurrent": None, "score_diff": None, "unmeasured": False,
+        }
     # legacy を先に測ってタイムアウトを決める（単一条件でも legacy を含む場合は先行）。
     per_image = None
     if legacy_rec and legacy_rec.get("seconds") and image_count:
@@ -1433,7 +1516,7 @@ def main(argv=None) -> int:
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--warmup-images", type=int, default=20)
     parser.add_argument("--target-images", type=int, default=100)
-    parser.add_argument("--legacy", action="store_true")
+    parser.add_argument("--legacy", action="store_true", help="単一条件モードでlegacyのみを計測する")
     parser.add_argument("--concurrent-compare", action="store_true")
     parser.add_argument("--matrix", action="store_true")
     parser.add_argument("--out", default=None)
@@ -1457,7 +1540,7 @@ def main(argv=None) -> int:
     result = run_matrix(args) if args.matrix else run_single(args)
     print("BENCH_JSON " + json.dumps(result, ensure_ascii=False))
     if args.out:
-        Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+        _write_json_atomic(args.out, result, indent=1)
     return 0
 
 

@@ -352,6 +352,20 @@ def test_child_value_discards_invalid_child_results():
     assert bench._child_value(None, "concurrent")["valid"] is False
 
 
+def test_run_child_launches_real_subprocess(tmp_path):
+    # _child_valueへの直接入力だけでは子プロセス起動（Popen引数）や
+    # BENCH_JSONの受け渡しは検証できない。モデル/GPUなしで実子を起動する。
+    script = tmp_path / "child_stub.py"
+    script.write_text(
+        "import json\n"
+        "print('BENCH_JSON ' + json.dumps({'valid': True, 'value': 42}))\n",
+        encoding="utf-8")
+    record = bench._run_child([str(script)], timeout_s=30)
+    assert record is not None
+    assert record["valid"] is True
+    assert record["value"] == 42
+
+
 def test_build_selection_gated_out_combo_not_accepted_as_effective():
     # (16,4) は速いが一致率ゲート未満。再検証でも実効組合せとして受理しない。
     fast_ungated = _group_record("m", "cuda", 16, 4, 10.0, agreement=0.50)

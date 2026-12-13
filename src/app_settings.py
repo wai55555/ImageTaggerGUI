@@ -961,11 +961,14 @@ def save_config(settings: AppSettings, *, allow_broken: bool = False) -> bool:
     except Exception as e:
         write_debug_log(_get_string("ConfigUtils", "Config_File_Save_Failed", e=e), _get_string)
         return False
-def update_model_verification_status(model_id: str, is_verified: bool, get_string: GetString):
+def update_model_verification_status(model_id: str, is_verified: bool, get_string: GetString) -> bool:
     """
     Loads config, sets the verification status for a single model_id, and saves it.
     Used by worker threads to update model status without clobbering settings the
     GUI thread may have changed concurrently (config is reloaded fresh from disk).
+
+    戻り値は保存できたか（変更不要を含め成功とみなす）。保存に失敗した場合は
+    成功を記録せず False を返し、呼び出し側が成功通知を出さないようにする。
     """
     try:
         # REQ-B6(a): 「読む→変える→書く」全体を config.ini 単位のロックで守る。
@@ -977,10 +980,14 @@ def update_model_verification_status(model_id: str, is_verified: bool, get_strin
             settings = load_settings(config)
             if settings.model.verified_models.get(model_id) != is_verified:
                 settings.model.verified_models[model_id] = is_verified
-                save_config(settings)
+                if not save_config(settings):
+                    write_debug_log(get_string("ConfigUtils", "ModelVerification_Update_Failed_Debug", e="save_config returned False"), get_string)
+                    return False
                 if is_verified:
                     write_debug_log(get_string("ConfigUtils", "ModelVerified_Success_Debug"), get_string)
                 else:
                     write_debug_log(get_string("ConfigUtils", "ModelUnverified_Debug"), get_string)
+            return True
     except Exception as e:
         write_debug_log(get_string("ConfigUtils", "ModelVerification_Update_Failed_Debug", e=e), get_string)
+        return False

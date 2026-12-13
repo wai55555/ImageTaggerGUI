@@ -457,6 +457,20 @@ def test_gui_save_does_not_roll_back_worker_verification(config_path: Path):
         "other": False, "pixai-tagger-v0.9": True}
 
 
+def test_update_model_verification_status_reports_save_failure(config_path: Path, monkeypatch):
+    """save_configの失敗を成功として捨てず、Falseで呼び出し元へ返す。"""
+    _write_config(config_path, verified="other:False")
+    monkeypatch.setattr(app_settings, "save_config", lambda settings: False)
+    assert app_settings.update_model_verification_status(
+        "pixai-tagger-v0.9", True, lambda section, key, **kwargs: key) is False
+    # ディスク上の状態は変わっていない（成功通知を出してはいけない状態）。
+    reloaded = app_settings.load_settings(app_settings.load_config())
+    assert "pixai-tagger-v0.9" not in reloaded.model.verified_models
+    # 変更不要は成功として扱う。
+    assert app_settings.update_model_verification_status(
+        "other", False, lambda section, key, **kwargs: key) is True
+
+
 def test_worker_verification_update_is_not_clobbered(config_path: Path):
     """(b) のディスク優先で、ワーカー自身の検証更新が潰れないこと。"""
     _write_config(config_path, verified="other:False")
