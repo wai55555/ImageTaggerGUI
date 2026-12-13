@@ -93,8 +93,11 @@ from tagger_engine.text_io import long_path_str
 # Attribute compatibility goes through module __getattr__/__setattr__ below:
 # a patch on this shim's ``ort``/``np``/``Image``/``log_dbg`` must reach the engine.
 _COMPAT_ATTRS = ("ort", "np", "Image", "ImageOps", "log_dbg")
+ort = _engine_core.ort
+np = _engine_core.np
 Image = _engine_core.Image
 ImageOps = _engine_core.ImageOps
+log_dbg = _engine_core.log_dbg
 
 
 def __getattr__(self_or_name, name=None):
@@ -108,6 +111,7 @@ def __getattr__(self_or_name, name=None):
 def __setattr__(self, name, value):
     if name in _COMPAT_ATTRS:
         setattr(_engine_core, name, value)
+        globals()[name] = value
     else:
         object.__setattr__(self, name, value)
 
