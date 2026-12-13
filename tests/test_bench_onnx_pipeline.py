@@ -169,7 +169,6 @@ def test_plan_reductions_never_increases_repeat_one():
 
 def test_build_selection_partial_cell_is_unmeasured():
     # 計画の全組合せのうち1つが欠落している -> セルは未計測で初期値のまま。
-    planned = [("m", "cuda", 4, 2), ("m", "cuda", 16, 4)]
     groups = {
         ("m", "cuda"): [_group_record("m", "cuda", 4, 2, 10.0)],
     }
@@ -280,3 +279,85 @@ def test_warmup_uses_at_least_two_batches(tmp_path):
     # 最低2バッチ分(16枚分)の準備を試みる。
     assert fake.prepare_calls >= 16
     assert fake.infer_shapes[0] == 8
+
+
+def test_build_selection_multistep_worker_raise():
+    # 対象モデルはワーカーを2段上げないと97%に届かない。1段目で止めないこと。
+    def rec(model, workers, sec):
+        return _group_record(model, "cuda", 16, workers, sec)
+
+    groups = {
+        ("a", "cuda"): [rec("a", 1, 10.0), rec("a", 2, 10.0), rec("a", 4, 9.8)],
+        ("b", "cuda"): [rec("b", 1, 20.0), rec("b", 2, 16.0), rec("b", 4, 9.8)],
+    }
+    legacy = {
+        ("a", "cuda"): _legacy(throughput=5.0),
+        ("b", "cuda"): _legacy(throughput=5.0),
+    }
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    assert sel["worker_table"]["gpu"] == 4
+    raises = [r for r in sel["revalidation"] if "ワーカー" in r]
+    assert len(raises) >= 2
+
+
+def test_build_selection_fallback_model_stays_1_1():
+    def rec(model, batch, workers, sec):
+        return _group_record(model, "cpu", batch, workers, sec)
+
+    groups = {
+        # a は legacy 比97%未満しか出せず後退。b はワーカー引上げで届く。
+        ("a", "cpu"): [rec("a", 4, 2, 50.0)],
+        ("b", "cpu"): [rec("b", 4, 1, 20.0), rec("b", 4, 2, 12.0), rec("b", 4, 4, 10.0)],
+    }
+    legacy = {
+        ("a", "cpu"): _legacy(throughput=10.0, provider="cpu"),
+        ("b", "cpu"): _legacy(throughput=5.0, provider="cpu"),
+    }
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    assert sel["selections"]["a|cpu"]["fallback"] is True
+    assert sel["effective"]["a|cpu"] == [1, 1]
+
+
+def test_build_selection_provider_mismatch_excluded():
+    bad = _group_record("m", "cuda", 16, 4, 10.0)
+    bad["provider_effective"] = "CPUExecutionProvider"  # 要求は cuda
+    good = _group_record("m", "cuda", 1, 1, 12.0)
+    groups = {("m", "cuda"): [bad, good]}
+    legacy = {("m", "cuda"): _legacy(throughput=5.0)}
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    chosen = sel["selections"]["m|cuda"]
+    assert (chosen["batch"], chosen["workers"]) == (1, 1)
+
+
+def test_build_selection_unknown_size_freezes_all_bands():
+    groups = {
+        ("m", "cuda"): [_group_record("m", "cuda", 4, 2, 10.0)],
+    }
+    legacy = {("m", "cuda"): {"valid": False, "throughput": None, "self_agreement": 1.0,
+                              "input_size": None, "provider_effective": "CUDAExecutionProvider",
+                              "fixed_dim": None}}
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    assert set(sel["frozen_bands"]) == {"gpu|large", "gpu|small"}
+    assert sel["selections"] == {}
+
+
+def test_child_value_discards_invalid_child_results():
+    bad = {"valid": False, "invalid_reasons": ["provider mismatch"],
+           "concurrent": {"single_s": 1.0, "split_s": 0.5}}
+    value = bench._child_value(bad, "concurrent")
+    assert value["valid"] is False
+    assert "single_s" not in value
+    good = {"valid": True, "concurrent": {"single_s": 1.0}}
+    assert bench._child_value(good, "concurrent") == {"single_s": 1.0}
+    assert bench._child_value(None, "concurrent")["valid"] is False
+
+
+def test_build_selection_gated_out_combo_not_accepted_as_effective():
+    # (16,4) は速いが一致率ゲート未満。再検証でも実効組合せとして受理しない。
+    fast_ungated = _group_record("m", "cuda", 16, 4, 10.0, agreement=0.50)
+    gated = _group_record("m", "cuda", 16, 2, 10.2, agreement=1.0)
+    gated1 = _group_record("m", "cuda", 16, 1, 10.4, agreement=1.0)
+    groups = {("m", "cuda"): [fast_ungated, gated, gated1]}
+    legacy = {("m", "cuda"): _legacy(throughput=5.0)}
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    assert sel["effective"]["m|cuda"] != [16, 4]

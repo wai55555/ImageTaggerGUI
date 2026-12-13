@@ -222,11 +222,18 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
     for key, leg in legacy.items():
         model, provider = key
         provider_class = tagging_core.classify_provider(str(leg.get("provider_effective") or ("CUDAExecutionProvider" if provider == "cuda" else "CPUExecutionProvider")))
-        band = "small" if int(leg.get("input_size") or 448) <= 512 else "large"
         if not leg.get("valid") or float(leg.get("self_agreement", 1.0)) < 0.95:
-            frozen_bands.add((provider_class, band))
-            frozen_worker_classes.add(provider_class)
-            unmeasured.append(f"{model}/{provider}: legacy無効または不安定のため共有セルを凍結")
+            if not leg.get("input_size"):
+                # サイズ不明時は帯を推定せず、その分類の全帯を凍結する。
+                frozen_bands.add((provider_class, "small"))
+                frozen_bands.add((provider_class, "large"))
+                frozen_worker_classes.add(provider_class)
+                unmeasured.append(f"{model}/{provider}: legacy無効かつ入力サイズ不明のため全帯を凍結")
+            else:
+                band = "small" if int(leg["input_size"]) <= 512 else "large"
+                frozen_bands.add((provider_class, band))
+                frozen_worker_classes.add(provider_class)
+                unmeasured.append(f"{model}/{provider}: legacy無効または不安定のため共有セルを凍結")
 
     selections: dict = {}
     for key, records in groups.items():
@@ -239,9 +246,13 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
         if (provider_class, band) in frozen_bands:
             continue
         gate = min(0.99, float(leg.get("self_agreement", 1.0)))
+        expected_provider = "CUDAExecutionProvider" if provider == "cuda" else "CPUExecutionProvider"
         candidates = []
         for r in records:
             if not r.get("valid"):
+                continue
+            # 実効providerが要求と一致しない条件は候補にしない（分類一致では足りない）。
+            if r.get("provider_effective") and r["provider_effective"] != expected_provider:
                 continue
             if r.get("agreement") is not None and r["agreement"] < gate:
                 continue
@@ -291,7 +302,6 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
             worker_table[pc] = min(chosen_workers)
 
     def _effective(model_key, bt, wt):
-        model, provider = model_key
         leg = legacy.get(model_key, {})
         pc = tagging_core.classify_provider(str(leg.get("provider_effective") or ""))
         size = int(leg.get("input_size") or 448)
@@ -302,12 +312,23 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
         eff_w = tagging_core._snap_down_to_grid(min(wt[pc], formula_w), tagging_core.AUTO_WORKER_GRID)
         return eff_b, eff_w, pc, band
 
+    _gates = {
+        k: min(0.99, float(legacy.get(k, {}).get("self_agreement", 1.0)))
+        for k in groups
+    }
+
     def _throughput_at(model_key, batch, workers):
+        gate = _gates.get(model_key, 1.0)
         for r in groups.get(model_key, []):
-            if r.get("batch") == batch and r.get("workers") == workers and r.get("valid"):
-                thr = record_throughput(r)
-                if thr:
-                    return thr
+            if r.get("batch") != batch or r.get("workers") != workers or not r.get("valid"):
+                continue
+            if r.get("agreement") is not None and r["agreement"] < gate:
+                continue
+            if r.get("extra_txt", 0) >= 1:
+                continue
+            thr = record_throughput(r)
+            if thr:
+                return thr
         return None
 
     revalidation: list[str] = []
@@ -316,9 +337,11 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
         eff_b, eff_w, pc, band = _effective(key, batch_table, worker_table)
         effective[key] = (eff_b, eff_w)
     # 再検証ループ（共有セルを上げる。優先順位は凍結＞後退＞再検証引上げ）。
-    for _ in range(8):
+    for _ in range(16):
         changed = False
         for key in list(selections):
+            if selections[key].get("fallback"):
+                continue  # 1/1後退は再検証引上げの対象にしない（凍結＞後退＞引上げ）
             if key not in per_model_fastest:
                 continue
             eff_b, eff_w = effective[key]
@@ -338,8 +361,12 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
                 new_w_table = dict(worker_table)
                 new_w_table[pc] = wgrid[wi + 1]
                 ok = True
-                for other in selections:
-                    if selections[other]["provider_class"] != pc or other not in per_model_fastest:
+                for other, osel in selections.items():
+                    # 対象自身は段階引上げの途中経過でも止めない。他モデルが
+                    # 97%を割らないことだけを制約とする。
+                    if other == key or osel["provider_class"] != pc or other not in per_model_fastest:
+                        continue
+                    if osel.get("fallback"):
                         continue
                     ob, ow, _, _ = _effective(other, batch_table, new_w_table)
                     othr = _throughput_at(other, ob, ow)
@@ -350,17 +377,18 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
                     worker_table = new_w_table
                     raised = True
                     revalidation.append(f"{key}: ワーカーを{eff_w}→{wgrid[wi+1]}へ引上げて再検証")
-            if not raised:
+            _fallback_bands = {(s["provider_class"], s["band"]) for s in selections.values() if s.get("fallback")}
+            if not raised and (pc, band) not in _fallback_bands:
                 bgrid = list(tagging_core.AUTO_BATCH_GRID)
                 bi = bgrid.index(eff_b) if eff_b in bgrid else -1
                 if bi >= 0 and bi + 1 < len(bgrid):
                     new_b_table = {k: dict(v) for k, v in batch_table.items()}
                     new_b_table[pc][band] = bgrid[bi + 1]
                     ok = True
-                    for other in selections:
-                        if selections[other]["provider_class"] != pc or selections[other]["band"] != band:
+                    for other, osel in selections.items():
+                        if other == key or osel["provider_class"] != pc or osel["band"] != band:
                             continue
-                        if other not in per_model_fastest:
+                        if other not in per_model_fastest or osel.get("fallback"):
                             continue
                         ob, ow, _, _ = _effective(other, new_b_table, worker_table)
                         othr = _throughput_at(other, ob, ow)
@@ -381,6 +409,10 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
         if not changed:
             break
 
+    for _k, _sel in selections.items():
+        if _sel.get("fallback"):
+            effective[_k] = (1, 1)
+
     unreached: list[str] = []
     formula_limited: list[str] = []
     for key, fastest in per_model_fastest.items():
@@ -396,15 +428,21 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
         bgrid = list(tagging_core.AUTO_BATCH_GRID)
         wgrid = list(tagging_core.AUTO_WORKER_GRID)
         at_grid_max = eff_b >= bgrid[-1] and eff_w >= wgrid[-1]
-        formula_capped = (eff_b >= formula_b and batch_table[pc][band] >= formula_b) or \
-            (eff_w >= formula_w and worker_table[pc] >= formula_w)
-        if at_grid_max:
+        batch_capped = eff_b >= formula_b and batch_table[pc][band] >= formula_b
+        worker_capped = eff_w >= formula_w and worker_table[pc] >= formula_w
+        _limited_axes = []
+        if batch_capped:
+            _limited_axes.append("バッチ軸")
+        if worker_capped:
+            _limited_axes.append("ワーカー軸")
+        formula_capped = bool(_limited_axes)
+        if at_grid_max and not formula_capped:
             # 格子上限まで上げても満たさなければ、そのモデルで最速の組合せを採る。
             best = max(groups[key], key=lambda r: record_throughput(r) or 0.0)
             effective[key] = (int(best["batch"]), int(best["workers"]))
             unreached.append(f"{key}: 共有セルでは未達のためモデル別最速組合せ {effective[key]} を採用")
         elif formula_capped:
-            formula_limited.append(f"{key}: 式の上限で実効値が変わらないため現在の実効組合せ {effective[key]} を受入（式制限）")
+            formula_limited.append(f"{key}: {'/'.join(_limited_axes)}の式制限のため現在の実効組合せ {effective[key]} を受入（式制限）")
         else:
             unreached.append(f"{key}: 共有セルを上げられず現在の実効組合せ {effective[key]} を受入")
 
@@ -1021,6 +1059,14 @@ def _prepare_fixture(images_dir: Path, target_images: int, work_root: Path) -> t
     return dest_root, meta
 
 
+def _child_value(rec, key):
+    """子の結果を採用するか。無効な子からは値を取らない。"""
+    if not rec or not rec.get("valid"):
+        reasons = (rec or {}).get("invalid_reasons") or ["child invalid"]
+        return {"valid": False, "invalid_reasons": list(reasons)}
+    return rec.get(key)
+
+
 def _run_child(args_list: list[str], timeout_s: float | None) -> dict | None:
     popen_kwargs = {}
     if sys.platform.startswith("win"):
@@ -1264,14 +1310,14 @@ def run_matrix(args) -> dict:
                 timeout_s=1800,
             )
             if rec:
-                concurrent[key] = rec.get("concurrent") or {"error": rec.get("invalid_reasons")}
+                concurrent[key] = _child_value(rec, "concurrent")
         if n_val >= 2 and not legacy_agg.get((model_id, provider), {}).get("fixed_dim"):
             rec = _run_child(
                 _child_argv("score", model_id, fixture_dir, provider, n_val, int(eff[1]), int(args.onnx_threads or 0), warmup, repeat=1),
                 timeout_s=1800,
             )
             if rec:
-                score_diff[key] = rec.get("score_diff") or {"error": rec.get("invalid_reasons")}
+                score_diff[key] = _child_value(rec, "score_diff")
 
     result = {
         "env": env,
@@ -1351,7 +1397,7 @@ def run_single(args) -> dict:
             _child_argv("concurrent", args.model_id, fixture_dir, args.provider, effective_n, args.workers, int(args.onnx_threads or 0), int(args.warmup_images or 20), repeat=1),
             timeout_s=1800,
         )
-        concurrent = (conc or {}).get("concurrent")
+        concurrent = _child_value(conc, "concurrent")
 
     score = None
     if effective_n >= 2 and not rec.get("fixed_dim") and not rec.get("unsupported_reason"):
@@ -1359,7 +1405,7 @@ def run_single(args) -> dict:
             _child_argv("score", args.model_id, fixture_dir, args.provider, effective_n, args.workers, int(args.onnx_threads or 0), int(args.warmup_images or 20), repeat=1),
             timeout_s=1800,
         )
-        score = (sc or {}).get("score_diff")
+        score = _child_value(sc, "score_diff")
 
     return {
         "env": env,
