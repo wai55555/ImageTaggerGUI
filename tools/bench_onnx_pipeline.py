@@ -139,13 +139,14 @@ def plan_reductions(legacy_rep_by_key: dict, repeats: int, conditions: list[dict
             if not rep_s:
                 continue
             total += float(rep_s) * reps * per_key.get(key, 0)
-        children = len(conds) * reps
+        # 子プロセス数: 条件×反復 + legacy反復 + スコア差/並行比較（キー毎に最大2個）
+        children = len(conds) * reps + len(valid_keys) * reps + len(valid_keys) * 2
         return total + children * 5.0
 
     if _estimate(active, current_repeats) <= TIME_BUDGET_S:
         return {"repeat": current_repeats, "conditions": active, "reductions": reductions,
                 "unmeasured_conditions": dropped_invalid, "estimate_s": _estimate(active, current_repeats)}
-    if current_repeats != 2:
+    if current_repeats > 2:
         reductions.append("反復を2へ削減")
         current_repeats = 2
     if _estimate(active, current_repeats) <= TIME_BUDGET_S:
@@ -158,6 +159,7 @@ def plan_reductions(legacy_rep_by_key: dict, repeats: int, conditions: list[dict
     step = [c for c in active if not (_is_cpu_large(c) and c["workers"] == 4)]
     if len(step) != len(active):
         reductions.append("CPU・1008px帯のワーカー4条件を除外")
+        dropped_invalid.extend(c for c in active if c not in step)
         active = step
     if _estimate(active, current_repeats) <= TIME_BUDGET_S:
         return {"repeat": current_repeats, "conditions": active, "reductions": reductions,
@@ -166,6 +168,7 @@ def plan_reductions(legacy_rep_by_key: dict, repeats: int, conditions: list[dict
     step = [c for c in active if not (_is_cpu_large(c) and c["batch"] in (16, 8))]
     if len(step) != len(active):
         reductions.append("CPU・1008px帯のバッチ16/8条件を除外")
+        dropped_invalid.extend(c for c in active if c not in step)
         active = step
     while active and _estimate(active, current_repeats) > TIME_BUDGET_S:
         dropped_invalid.append(active.pop())
@@ -187,6 +190,30 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
     frozen_worker_classes: set[str] = set()
     unmeasured: list[str] = []
     per_model_fastest: dict = {}
+
+    # 削減で落とした条件（meta["dropped_conditions"]）と、計画条件の一部が
+    # 欠落・無効なセルは未計測として初期値を残し、残条件だけで選択・写像しない。
+    def _class_band(provider_name, size):
+        pc = "gpu" if provider_name == "cuda" else "cpu"
+        return pc, ("small" if int(size or 448) <= 512 else "large")
+
+    for dropped in meta.get("dropped_conditions") or []:
+        pc, band = _class_band(dropped.get("provider"), dropped.get("input_size"))
+        frozen_bands.add((pc, band))
+        frozen_worker_classes.add(pc)
+    planned_map = meta.get("planned") or {}
+    for key, records in groups.items():
+        expected = planned_map.get(key)
+        if not expected:
+            continue
+        observed = {(r.get("batch"), r.get("workers")) for r in records}
+        any_invalid = any(not r.get("valid") for r in records)
+        if observed != set(expected) or any_invalid:
+            pc, band = _class_band(key[1], (records[0].get("input_size") if records else 448))
+            if (pc, band) not in frozen_bands:
+                unmeasured.append(f"{key[0]}|{key[1]}: 計画条件の一部が欠落・無効のためセルを未計測")
+            frozen_bands.add((pc, band))
+            frozen_worker_classes.add(pc)
 
     # 凍結判定: legacy 無効・タイムアウト・self agreement 95%未満。
     for key, leg in legacy.items():
@@ -326,14 +353,15 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
                     new_b_table[pc][band] = bgrid[bi + 1]
                     ok = True
                     for other in selections:
+                        if selections[other]["provider_class"] != pc or selections[other]["band"] != band:
+                            continue
                         if other not in per_model_fastest:
                             continue
-                        ob, ow, opc, oband = _effective(other, new_b_table, worker_table)
-                        if opc != pc or (oband == band and opc == pc):
-                            othr = _throughput_at(other, ob, ow)
-                            if othr is None or othr < 0.97 * per_model_fastest[other]:
-                                ok = False
-                                break
+                        ob, ow, _, _ = _effective(other, new_b_table, worker_table)
+                        othr = _throughput_at(other, ob, ow)
+                        if othr is None or othr < 0.97 * per_model_fastest[other]:
+                            ok = False
+                            break
                     if ok:
                         batch_table = new_b_table
                         raised = True
@@ -603,10 +631,10 @@ def _child_record(args, mode: str) -> dict:
     record["onnx_threads_effective"] = min(int(args.onnx_threads or 0), cores) if args.onnx_threads else 0
 
     provider_class = classify_provider(record["provider_effective"])
-    requested_class = "gpu" if args.provider == "cuda" else "cpu"
-    if provider_class != requested_class:
+    expected_provider = "CUDAExecutionProvider" if args.provider == "cuda" else "CPUExecutionProvider"
+    if record["provider_effective"] != expected_provider:
         record["valid"] = False
-        record["invalid_reasons"].append(f"provider mismatch: requested {args.provider}, effective {record['provider_effective']!r}")
+        record["invalid_reasons"].append(f"provider mismatch: requested {args.provider} ({expected_provider}), effective {record['provider_effective']!r}")
     if record["unsupported_reason"]:
         record["valid"] = False
         record["invalid_reasons"].append(f"unsupported: {record['unsupported_reason']}")
@@ -682,6 +710,12 @@ def _child_record(args, mode: str) -> dict:
     if mode == "legacy" and not record["hashes"]:
         record["valid"] = False
         record["invalid_reasons"].append("legacy wrote no txt files")
+    if int(args.workers or 0) > 0:
+        from app_settings import normalize_hidden_onnx_value
+        if record.get("workers_effective") != normalize_hidden_onnx_value(int(args.workers), 16):
+            record["valid"] = False
+            record["invalid_reasons"].append(
+                f"workers mismatch: requested {args.workers}, effective {record.get('workers_effective')}")
     if int(args.batch or 0) > 0 and not record["fixed_dim"] and stats.get('final_cap') not in (None, int(args.batch)):
         # 明示バッチに対する実効値のずれは自動値選択の根拠から外す（記録専用）。
         record["invalid_reasons"].append(f"effective batch {stats.get('final_cap')} != requested {args.batch}")
@@ -733,6 +767,14 @@ def _child_concurrent(args, record, tagger, settings_dict, image_paths, sampler)
     feed_b = _feed(prepared[half:n])
     out_name = tagger.output_name
     repeats = max(1, int(args.repeat or 1))
+    # ウォームアップ: 満杯形状と分割形状を計測区間外で各1回流す。
+    tagger.session.run([out_name], full_feed)
+    _warm_threads = [threading.Thread(target=lambda f=feed_a: tagger.session.run([out_name], f)),
+                     threading.Thread(target=lambda f=feed_b: tagger.session.run([out_name], f))]
+    for _th in _warm_threads:
+        _th.start()
+    for _th in _warm_threads:
+        _th.join()
     times_single: list[float] = []
     times_split: list[float] = []
     sampler.start()
@@ -775,8 +817,8 @@ def _child_concurrent(args, record, tagger, settings_dict, image_paths, sampler)
         "split_times": times_split,
     }
     if times_single and times_split:
-        med_single = representative_seconds(times_single)
-        med_split = representative_seconds(times_split)
+        med_single = statistics.median(times_single)
+        med_split = statistics.median(times_split)
         record["concurrent"]["split_gain_pct"] = (1.0 - med_split / med_single) * 100.0 if med_single else None
     record["peak_ram_mb"] = sampler.peak_ram
     record["peak_vram_delta_mb"] = sampler.peak_vram_delta if sampler.peak_vram_delta is not None else "取得不可"
@@ -785,6 +827,10 @@ def _child_concurrent(args, record, tagger, settings_dict, image_paths, sampler)
 
 def _child_score(args, record, tagger, settings_dict, image_paths, sampler):
     import numpy as np
+    if getattr(tagger, "unsupported_reason", None):
+        record["skipped"] = True
+        record["invalid_reasons"] = record.get("invalid_reasons", []) + ["unsupported model: score diff not measured"]
+        return record
     n = int(args.batch or 0)
     if n < 2:
         record["skipped"] = True
@@ -892,6 +938,7 @@ def _prepare_fixture(images_dir: Path, target_images: int, work_root: Path) -> t
         target.write_bytes(src.read_bytes())
         copied.append(target)
     augmented = 0
+    _consecutive_decode_failures = 0
     if len(copied) < target_images:
         from PIL import Image
         index = 0
@@ -908,7 +955,13 @@ def _prepare_fixture(images_dir: Path, target_images: int, work_root: Path) -> t
             except Exception:
                 variant = None
             if variant is None:
+                _consecutive_decode_failures += 1
+                if _consecutive_decode_failures >= len(source_paths):
+                    raise SystemExit(
+                        f"fixture augmentation failed: no source image could be decoded; "
+                        f"have {len(copied)} of {target_images} images")
                 continue
+            _consecutive_decode_failures = 0
             rel_parent = src.relative_to(images_dir).parent
             target_dir = dest_root / rel_parent
             serial += 1
@@ -926,21 +979,44 @@ def _prepare_fixture(images_dir: Path, target_images: int, work_root: Path) -> t
 
 
 def _run_child(args_list: list[str], timeout_s: float | None) -> dict | None:
+    popen_kwargs = {}
+    if sys.platform.startswith("win"):
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(
+        [sys.executable, *args_list],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, **popen_kwargs,
+    )
     try:
-        proc = subprocess.run(
-            [sys.executable, *args_list],
-            capture_output=True, text=True, timeout=timeout_s, check=False,
-        )
+        stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        # タイムアウト時は孫プロセスも含めて終わらせ、終了を待つ。
+        if sys.platform.startswith("win"):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, check=False)
+        else:
+            proc.kill()
+        try:
+            proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
         return {"valid": False, "invalid_reasons": [f"timeout ({timeout_s}s)"], "timed_out": True}
-    for line in (proc.stdout or "").splitlines():
+    record = None
+    for line in (stdout or "").splitlines():
         if line.startswith("BENCH_JSON "):
             try:
-                return json.loads(line[len("BENCH_JSON "):])
-            except json.JSONDecodeError:
+                record = json.loads(line[len("BENCH_JSON "):])
                 break
-    return {"valid": False, "invalid_reasons": [f"no BENCH_JSON line (exit {proc.returncode})"],
-            "stderr_tail": (proc.stderr or "")[-500:]}
+            except json.JSONDecodeError:
+                record = None
+                break
+    if record is None:
+        return {"valid": False, "invalid_reasons": [f"no BENCH_JSON line (exit {proc.returncode})"],
+                "stderr_tail": (stderr or "")[-500:]}
+    if proc.returncode != 0:
+        record["valid"] = False
+        record.setdefault("invalid_reasons", []).append(f"abnormal exit (exit {proc.returncode})")
+    return record
 
 
 def _write_checkpoint(out_path, payload) -> None:
@@ -1036,6 +1112,23 @@ def run_matrix(args) -> dict:
     plan = plan_reductions(legacy_rep_seconds, repeats, conditions)
     planned = plan["conditions"]
     repeats = int(plan["repeat"])
+    if repeats < int(args.repeat or 3):
+        # 削減時は legacy の代表値・自己一致率・段階時間を最初の2反復から再計算する。
+        for _entry in legacy_agg.values():
+            _reps = (_entry.get("reps") or [])[:repeats]
+            if not _reps:
+                continue
+            _times = [(r.get("seconds"), r) for r in _reps if r.get("seconds")]
+            _rep_s = representative_seconds([s for s, _ in _times]) if _times else None
+            _hashes = [r["hashes"] for r in _reps if r.get("hashes")]
+            _entry["representative_s"] = _rep_s
+            _entry["throughput"] = (image_count / _rep_s) if _rep_s else None
+            _entry["self_agreement"] = legacy_self_agreement(_hashes) if _hashes else 0.0
+            _entry["hashes_rep1"] = _hashes[0] if _hashes else {}
+            _entry["valid"] = bool(_reps) and all(r.get("valid") for r in _reps) and _rep_s is not None and bool(_hashes)
+            if _times:
+                _best = min(_times, key=lambda sr: abs(sr[0] - _rep_s))[1] if _rep_s else _times[0][1]
+                _entry["stages"] = _best.get("stages")
     raw_records: list[dict] = []
     _write_checkpoint(getattr(args, "out", None), {
         "stage": "legacy_done", "env": env, "fixture": fixture_meta,
@@ -1103,7 +1196,11 @@ def run_matrix(args) -> dict:
         flat_groups[key] = flat
         condition_records[f"{key[0]}|{key[1]}"] = flat
 
-    meta = {"logical_cores": os.cpu_count() or 1, "onnx_threads": int(args.onnx_threads or 0)}
+    _planned_map: dict = {}
+    for _c in planned:
+        _planned_map.setdefault((_c["model_id"], _c["provider"]), []).append((_c["batch"], _c["workers"]))
+    meta = {"logical_cores": os.cpu_count() or 1, "onnx_threads": int(args.onnx_threads or 0),
+            "planned": _planned_map, "dropped_conditions": plan.get("unmeasured_conditions") or []}
     selection = build_selection(flat_groups, legacy_agg, meta) if not args.onnx_threads else {
         "note": "onnx_threads明示指定のため自動値表へは書き戻さない",
         "batch_table": tagging_core.AUTO_BATCH_TABLE,
@@ -1166,12 +1263,22 @@ def run_single(args) -> dict:
     image_count = len(image_files)
     env = _env_info(fixture_dir, image_files)
 
-    legacy_rec = None
-    if args.legacy:
-        legacy_rec = _run_child(
-            _child_argv("legacy", args.model_id, legacy_dir, args.provider, 0, 0, int(args.onnx_threads or 0), int(args.warmup_images or 20)),
-            timeout_s=1800,
-        )
+    # 単一条件でも legacy を先に測る。無効・タイムアウト時は本条件を測らず、
+    # 未計測として正常終了する（タイムアウト推定の基にもなる）。
+    legacy_rec = _run_child(
+        _child_argv("legacy", args.model_id, legacy_dir, args.provider, 0, 0, int(args.onnx_threads or 0), int(args.warmup_images or 20)),
+        timeout_s=1800,
+    )
+    _legacy_valid = bool(
+        legacy_rec and legacy_rec.get("valid") and legacy_rec.get("hashes") and legacy_rec.get("seconds"))
+    if not _legacy_valid:
+        return {
+            "env": env, "fixture": fixture_meta, "work_root": str(work_root),
+            "condition": {"valid": False, "unmeasured": True,
+                          "invalid_reasons": ["legacy invalid or timed out; condition not measured"]},
+            "legacy": legacy_rec, "agreement": None, "extra_txt": None,
+            "concurrent": None, "score_diff": None, "unmeasured": True,
+        }
     # legacy を先に測ってタイムアウトを決める（単一条件でも legacy を含む場合は先行）。
     per_image = None
     if legacy_rec and legacy_rec.get("seconds") and image_count:
@@ -1196,7 +1303,7 @@ def run_single(args) -> dict:
         rec["extra_txt"] = extra_txt
 
     concurrent = None
-    if args.concurrent_compare and effective_n >= 2 and not rec.get("fixed_dim"):
+    if args.concurrent_compare and effective_n >= 2 and not rec.get("fixed_dim") and not rec.get("unsupported_reason"):
         conc = _run_child(
             _child_argv("concurrent", args.model_id, fixture_dir, args.provider, effective_n, args.workers, int(args.onnx_threads or 0), int(args.warmup_images or 20), repeat=1),
             timeout_s=1800,
@@ -1204,7 +1311,7 @@ def run_single(args) -> dict:
         concurrent = (conc or {}).get("concurrent")
 
     score = None
-    if effective_n >= 2 and not rec.get("fixed_dim"):
+    if effective_n >= 2 and not rec.get("fixed_dim") and not rec.get("unsupported_reason"):
         sc = _run_child(
             _child_argv("score", args.model_id, fixture_dir, args.provider, effective_n, args.workers, int(args.onnx_threads or 0), int(args.warmup_images or 20), repeat=1),
             timeout_s=1800,

@@ -143,3 +143,98 @@ def test_build_selection_no_candidate_falls_back_to_1_1():
     # legacy比97%未満のため後退。
     assert sel["selections"]["m|cpu"]["fallback"] is True
     assert sel["batch_table"]["cpu"]["small"] == 1
+
+
+def test_plan_reductions_cpu_drops_are_recorded_unmeasured():
+    legacy = {("m1", "cpu"): 1000.0}
+    conditions = [
+        {"model_id": "m1", "provider": "cpu", "batch": b, "workers": w,
+         "input_size": 1008}
+        for b in (1, 2, 4, 8, 16) for w in (1, 2, 4)
+    ]
+    plan = bench.plan_reductions(legacy, 3, conditions)
+    dropped = {(c["batch"], c["workers"]) for c in plan["unmeasured_conditions"]}
+    assert (16, 4) in dropped or (8, 4) in dropped or len(dropped) >= 1
+    assert plan["repeat"] == 2
+
+
+def test_plan_reductions_never_increases_repeat_one():
+    legacy = {("m1", "cuda"): 100000.0}
+    conditions = [
+        {"model_id": "m1", "provider": "cuda", "batch": 16, "workers": 4, "input_size": 448},
+    ]
+    plan = bench.plan_reductions(legacy, 1, conditions)
+    assert plan["repeat"] == 1
+
+
+def test_build_selection_partial_cell_is_unmeasured():
+    # 計画の全組合せのうち1つが欠落している -> セルは未計測で初期値のまま。
+    planned = [("m", "cuda", 4, 2), ("m", "cuda", 16, 4)]
+    groups = {
+        ("m", "cuda"): [_group_record("m", "cuda", 4, 2, 10.0)],
+    }
+    legacy = {("m", "cuda"): _legacy(throughput=5.0)}
+    meta = {"logical_cores": 20, "onnx_threads": 0,
+            "planned": {("m", "cuda"): [(4, 2), (16, 4)]}}
+    sel = bench.build_selection(groups, legacy, meta)
+    assert sel["selections"] == {}
+    assert sel["batch_table"]["gpu"]["small"] == 16
+    assert any("未計測" in u for u in sel["unmeasured"])
+
+
+def test_build_selection_dropped_conditions_freeze_cell():
+    groups = {
+        ("m", "cpu"): [_group_record("m", "cpu", 4, 2, 10.0)],
+    }
+    legacy = {("m", "cpu"): _legacy(throughput=5.0, provider="cpu")}
+    meta = {"logical_cores": 20, "onnx_threads": 0,
+            "dropped_conditions": [{"model_id": "m", "provider": "cpu", "batch": 16,
+                                     "workers": 4, "input_size": 1008}]}
+    sel = bench.build_selection(groups, legacy, meta)
+    # CPU大帯セルとCPUワーカー分類は未計測（初期値のまま・選択写像しない）。
+    assert sel["batch_table"]["cpu"]["large"] == 4
+    assert sel["worker_table"]["cpu"] == 2
+    assert ("cpu", "large") not in [(s["provider_class"], s["band"]) for s in sel["selections"].values()]
+
+
+def test_build_selection_revalidation_raises_shared_worker():
+    def rec(model, batch, workers, sec):
+        return _group_record(model, "cuda", batch, workers, sec)
+
+    groups = {
+        ("a", "cuda"): [rec("a", 16, 1, 10.0), rec("a", 16, 2, 10.0), rec("a", 16, 4, 9.8)],
+        ("b", "cuda"): [rec("b", 16, 1, 20.0), rec("b", 16, 2, 10.0), rec("b", 16, 4, 9.8)],
+    }
+    legacy = {
+        ("a", "cuda"): _legacy(throughput=5.0),
+        ("b", "cuda"): _legacy(throughput=5.0),
+    }
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    # 共有ワーカー表が1のままだと b が97%未満になるため、2へ引き上げて再検証する。
+    assert sel["worker_table"]["gpu"] == 2
+    assert any("引上げ" in r for r in sel["revalidation"])
+
+
+def test_build_selection_formula_limit_terminates():
+    groups = {
+        ("m", "cuda"): [
+            _group_record("m", "cuda", 4, 1, 20.0),
+            _group_record("m", "cuda", 4, 4, 10.0),
+        ],
+    }
+    legacy = {("m", "cuda"): _legacy(throughput=5.0)}
+    # 1コア環境では式のワーカー上限が1で、表を上げても実効値は変わらない。
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 1, "onnx_threads": 0})
+    assert sel["formula_limited"], sel
+    assert sel["effective"]["m|cuda"][1] == 1
+
+
+def test_build_selection_frozen_beats_fallback():
+    # legacy不安定で凍結されるセルは 1/1 後退ではなく未計測（初期値）のまま。
+    groups = {
+        ("m", "cuda"): [_group_record("m", "cuda", 4, 2, 50.0)],
+    }
+    legacy = {("m", "cuda"): _legacy(throughput=10.0, self_agreement=0.80)}
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    assert sel["selections"] == {}
+    assert sel["batch_table"]["gpu"]["small"] == 16
