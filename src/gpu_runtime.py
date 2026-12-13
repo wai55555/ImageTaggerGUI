@@ -17,8 +17,8 @@ workers.GpuRuntimeDownloadWorker が薄く包んで呼ぶ。
 from __future__ import annotations
 
 import json
-import re
 import os
+import re
 import shutil
 import zipfile
 from collections.abc import Callable
