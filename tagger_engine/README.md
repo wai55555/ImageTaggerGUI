@@ -86,10 +86,11 @@ print(tagger_engine.tagger_identity(built.tagger))
   including enumeration failure -> DirectML), then the other GPU route,
   then CPU. Explicit `cuda` / `directml` requests try that provider and
   fall back to CPU with a logged reason when unavailable.
-- Call `tagger_engine.providers.prepare_runtime()` (or the app entry's
-  preload) before importing onnxruntime so a downloaded DirectML core
-  library can be mirrored into `capi/` in time. Swapping after import is
-  not possible and is reported as a failure.
+- The app entry calls `tagger_engine.providers.preload_gpu_dlls()` before
+  creating inference sessions so downloaded provider DLLs can be mirrored into
+  `capi/`. `tagger_engine` itself imports onnxruntime at import time; a source
+  launcher cannot guarantee a pre-import step, so treat runtime swapping after
+  import as unsupported and report it as a failure.
 - The `gpu` extra alone is not enough for CUDA: the CUDA provider DLL and
   NVIDIA runtime libraries must also be present (pip `nvidia-*-cu12`
   wheels in a source environment, or the downloadable `gpu_runtime/`

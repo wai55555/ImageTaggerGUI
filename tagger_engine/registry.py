@@ -160,10 +160,17 @@ def _iter_model_config_dirs(models_roots: Sequence[Path]) -> list[Path]:
     for root in models_roots:
         if root is None or not Path(root).is_dir():
             continue
-        for sub_dir in sorted(Path(root).iterdir(), key=lambda p: p.name):
+        try:
+            entries = sorted(Path(root).iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for sub_dir in entries:
             if not sub_dir.is_dir() or sub_dir.name in seen:
                 continue
-            if not (sub_dir / "model_config.json").is_file():
+            try:
+                if not (sub_dir / "model_config.json").is_file():
+                    continue
+            except OSError:
                 continue
             seen.add(sub_dir.name)
             dirs.append(sub_dir)

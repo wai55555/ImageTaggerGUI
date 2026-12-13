@@ -30,7 +30,8 @@ def _run_fresh_python(code: str, cwd: Path) -> subprocess.CompletedProcess:
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     return subprocess.run(
         [sys.executable, "-c", code], cwd=str(cwd), env=env,
-        capture_output=True, text=True, timeout=120, check=False,
+        capture_output=True, text=True, encoding="utf-8", timeout=120,
+        check=False,
     )
 
 
@@ -357,7 +358,8 @@ def test_import_survives_broken_onnxruntime(tmp_path):
         [sys.executable, "-c",
          ("import tagger_engine; print('import-ok'); "
           "print(tagger_engine.build_tagger('nope', '/nonexistent').kind)")],
-        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=120, check=False)
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8",
+        timeout=120, check=False)
     assert proc.returncode == 0, proc.stderr
     assert "import-ok" in proc.stdout
     assert "unknown_model" in proc.stdout
@@ -367,9 +369,11 @@ def test_source_launch_forms_resolve_engine(tmp_path):
     # ベンチスクリプトは cwd がルートでなくても --help が通る。
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
+    env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.run(
         [sys.executable, str(ROOT / "tools" / "bench_onnx_pipeline.py"), "--help"],
-        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=120, check=False)
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8",
+        timeout=120, check=False)
     assert proc.returncode == 0, proc.stderr
     assert "usage" in proc.stdout.lower()
 
@@ -383,7 +387,8 @@ def test_source_launch_forms_resolve_engine(tmp_path):
     )
     proc2 = subprocess.run(
         [sys.executable, "-c", code],
-        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=180, check=False)
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8",
+        timeout=180, check=False)
     assert proc2.returncode == 0, proc2.stderr
     assert "entry-import-ok" in proc2.stdout
 

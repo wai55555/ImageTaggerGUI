@@ -471,6 +471,10 @@ class _TaggingPipeline:
             # 先読み時の existed/decision のまま書くと、SKIP は既存ファイルを
             # 上書きし、ASK は確認せず、APPEND は追記せず置き換えてしまう。
             # 書込直前に再確認し、現在の状態へモード規則を適用し直す。
+            if ctx.existed and not self.hooks.exists_fn(ctx.output_path):
+                # 既存だったファイルが推論中に消えた場合は、新規書込として扱う。
+                ctx.existed = False
+                ctx.decision = None
             if not ctx.existed and self.hooks.exists_fn(ctx.output_path):
                 if self.mode == "skip":
                     self.dispositions[idx] = ("existing_skip", ctx, None)

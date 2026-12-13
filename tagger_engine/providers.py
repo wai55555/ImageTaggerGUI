@@ -184,7 +184,9 @@ def _base_dir(base_dir: Path | None) -> Path:
         return Path(base_dir)
     if _default_base_dir_fn is not None:
         return Path(_default_base_dir_fn())
-    return Path.cwd()
+    # Never fall back to cwd: a source launch from an unrelated directory could
+    # otherwise load DLLs from that directory's gpu_runtime/.
+    return Path(__file__).resolve().parent.parent
 
 def gpu_runtime_dir(base_dir: Path | None = None) -> Path:
     """GPU コンポーネントの設置ディレクトリ（存在は保証しない）。"""
@@ -380,12 +382,12 @@ def resolve_providers(
     vendor_ids = enumerate_gpu_vendor_ids()
     route = route_from_vendor_ids(vendor_ids)
     log_dbg(f"resolve_providers: onnx_device='auto' -> route={route} (vendors={vendor_ids})")
-    candidates = [route] + (["cuda"] if route == "directml" else [])
+    candidates = [route] + (["cuda"] if route == "directml" else ["directml"])
     for cand in candidates:
-        # 主候補は列挙に成功したときだけコンポーネント前提を課す。
-        # 列挙失敗時の副候補（CUDA）は素直に試し、セッション失敗は
-        # make_session が CPU へ落とす。
-        require_ready = cand == route and vendor_ids is not None
+        # Every auto candidate must have its app-managed runtime component.
+        # Otherwise a missing gpu_runtime/ could enable a GPU route merely
+        # because the installed ORT happens to advertise that provider.
+        require_ready = True
         got = _try(cand, require_ready=require_ready, why="auto")
         if got is not None:
             if cand != route:

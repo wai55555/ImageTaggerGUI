@@ -284,11 +284,21 @@ def build_tagger(
             model_path = Path(fallback_model_path)
             inference_config = InferenceConfig()
         else:
-            model_path = entry.model_dir / primary_onnx_file_name(entry)
+            onnx_name = primary_onnx_file_name(entry)
+            from .providers import _is_safe_filename
+            if not _is_safe_filename(onnx_name):
+                return BuildResult(tagger=None, entry=entry,
+                                   reason=f"unsafe model file name: {onnx_name!r}",
+                                   kind="error")
+            model_path = entry.model_dir / onnx_name
             inference_config = build_inference_config(entry.config)
             from .registry import config_mapping as _cm
             tags_file_name = _cm(entry.config, "tags_csv").get("file_name")
             if tags_file_name:
+                if not _is_safe_filename(tags_file_name):
+                    return BuildResult(tagger=None, entry=entry,
+                                       reason=f"unsafe tags file name: {tags_file_name!r}",
+                                       kind="error")
                 tags_csv_path = entry.model_dir / tags_file_name
         if not model_path.is_file():
             return BuildResult(tagger=None, entry=entry,
