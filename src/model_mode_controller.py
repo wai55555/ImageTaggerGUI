@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Qt
 
 import app_settings
+import tagging_core
 from model_registry import ModelEntry, config_mapping
 from utils import write_debug_log
 
@@ -57,24 +58,15 @@ class ModelModeController:
         # retry budget and the UI/grid refresh all live in MainWindow.
         self.mw._refresh_shared_tag_translation_map()
 
-    # Fallback per-category defaults when a model_config.json doesn't spell them out.
-    # character の既定は app_settings.DEFAULT_CHARACTER_THRESHOLD が単一の正本
-    # （REQ-D4 / R18-4）。
-    _FALLBACK_THRESHOLDS = {"general": 0.40,
-                            "character": app_settings.DEFAULT_CHARACTER_THRESHOLD,
-                            "rating": 0.50,
-                            "copyright": 0.50, "style": 0.50, "artist": 0.50, "meta": 0.50,
-                            "model": 0.50, "quality": 0.50, "year": 0.50}
-    _FALLBACK_LIMITS = {"general": 55, "character": 1, "rating": 0, "copyright": 0, "style": 0,
-                        "artist": 0, "meta": 0, "model": 0, "quality": 0, "year": 0}
+    # フォールバック表の正本は tagging_core の純粋関数側に置く（二重保持を解消）。
+    _FALLBACK_THRESHOLDS = tagging_core._FALLBACK_THRESHOLDS
+    _FALLBACK_LIMITS = tagging_core._FALLBACK_LIMITS
 
     def _model_default_threshold(self, ui_cfg: dict, category: str) -> float:
         # シード規則の正本は tagging_core の純粋関数（計測スクリプトと共有する）。
-        import tagging_core
         return tagging_core.model_default_threshold(ui_cfg, category)
 
     def _model_default_limit(self, ui_cfg: dict, category: str) -> int:
-        import tagging_core
         return tagging_core.model_default_limit(ui_cfg, category)
 
     def _apply_threshold_defaults(self, entry: ModelEntry) -> None:

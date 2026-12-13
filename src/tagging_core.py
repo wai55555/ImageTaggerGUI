@@ -698,6 +698,11 @@ def auto_workers_value(provider_class: str, logical_cores: int | None = None, on
     )
 
 
+def _normalize_onnx_threads(value) -> int:
+    """ONNX_THREADS を共通正規化関数に通す（文字列・小数・bool・負値は自動=0）。"""
+    return normalize_hidden_onnx_value(value, os.cpu_count() or 32)
+
+
 def resolve_batch_workers(
     *,
     provider_class: str,
@@ -838,6 +843,8 @@ class OnnxTagger:
                 and 0 < _oshape[1] < len(self.tags)
             ):
                 self.unsupported_reason = "出力列数がタグ数より少ないです"
+            elif self._output_dtype_reason(_out_meta):
+                self.unsupported_reason = self._output_dtype_reason(_out_meta)
 
     def prepare_batch_from_rgb_np(self, images: Sequence[NDArray[np.uint8]]) -> tuple[NDArray[np.float32], dict[str, NDArray[Any]]]:
         cfg = self.inference_config
@@ -1170,6 +1177,23 @@ class OnnxTagger:
             rgb_arrays.append(np.asarray(image, dtype=np.uint8))
         batch, extra_inputs = self.prepare_batch_from_rgb_np(rgb_arrays)
         return self.infer_batch_prepared(batch, extra_inputs, thresholds=thresholds, max_tags=max_tags)
+
+    def _output_dtype_reason(self, out_meta) -> str | None:
+        """選択出力の dtype が確定していて許容集合外の場合に理由を返す。
+
+        許容するのは float32（tensor(float)）・float16・double・整数・bool。
+        メタデータで確定しない場合（属性なし・空文字）は判定しない。
+        """
+        dtype = getattr(out_meta, "dtype", None) or getattr(out_meta, "type", None)
+        if not dtype or not isinstance(dtype, str):
+            return None
+        name = dtype.strip()
+        if name.startswith("tensor(") and name.endswith(")"):
+            name = name[len("tensor("):-1]
+        allowed = {"float", "float16", "double", "bool"}
+        if name in allowed or name.startswith("int") or name.startswith("uint"):
+            return None
+        return "選択出力の型が推論結果として許容できません"
 
     def _detect_pipeline_shape(self, inputs) -> str | None:
         """セッション形状等からパイプライン非対応の理由と固定バッチ次元を決める。
@@ -1667,7 +1691,7 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
             # settings_dict（キー欠落）はループ側で 0（自動）として読む。
             'ONNX_BATCH_SIZE': normalize_hidden_onnx_value(getattr(app_settings.behavior, "onnx_batch_size", 0), 64),
             'ONNX_PREPROCESS_WORKERS': normalize_hidden_onnx_value(getattr(app_settings.behavior, "onnx_preprocess_workers", 0), 16),
-            'ONNX_THREADS': int(getattr(app_settings.behavior, "onnx_threads", 0) or 0),
+            'ONNX_THREADS': _normalize_onnx_threads(getattr(app_settings.behavior, "onnx_threads", 0)),
         }
         tagger = OnnxTagger(model_path=settings_dict['MODEL_PATH'], tags_csv=tags_csv_path, get_string=_get_string_internal, inference_config=inference_config, intra_op_num_threads=app_settings.behavior.onnx_threads, onnx_device=app_settings.behavior.onnx_device)
 
@@ -1827,6 +1851,26 @@ def _pipeline_compatible(tagger) -> bool:
     for method in ("prepare_one", "infer_prepared", "infer_prepared_scores"):
         if not callable(getattr(tagger, method, None)):
             return False
+
+    def _positional_count(fn) -> int | None:
+        try:
+            params = list(inspect.signature(fn).parameters.values())
+        except (TypeError, ValueError):
+            return None
+        if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+            return 999
+        return sum(1 for p in params
+                   if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                 inspect.Parameter.POSITIONAL_OR_KEYWORD))
+
+    # prepare_one / infer_prepared_scores は引数1つ、infer_prepared は最低3つを取る形であること。
+    if _positional_count(tagger.prepare_one) != 1:
+        return False
+    if _positional_count(tagger.infer_prepared_scores) != 1:
+        return False
+    infer_params = _positional_count(tagger.infer_prepared)
+    if infer_params is None or infer_params < 3:
+        return False
     try:
         params = inspect.signature(tagger.infer_prepared).parameters
     except (TypeError, ValueError):
@@ -1923,14 +1967,19 @@ class _TaggingPipeline:
 
         provider_class = classify_provider(str(getattr(tagger, "effective_provider", "") or ""))
         self.provider_class = provider_class
-        onnx_threads = int(settings.get('ONNX_THREADS', 0) or 0)
-        resolved_batch, resolved_workers = resolve_batch_workers(
-            provider_class=provider_class,
-            input_size=size,
-            batch_setting=settings.get('ONNX_BATCH_SIZE', 0),
-            workers_setting=settings.get('ONNX_PREPROCESS_WORKERS', 0),
-            onnx_threads=onnx_threads,
-        )
+        onnx_threads = _normalize_onnx_threads(settings.get('ONNX_THREADS', 0))
+        if unsupported_reason:
+            # 非対応モデルでは自動値計算を行わず、基準バッチは1に固定する
+            # （適格判定差の上限もこの基準で決まる）。
+            resolved_batch, resolved_workers = 1, 1
+        else:
+            resolved_batch, resolved_workers = resolve_batch_workers(
+                provider_class=provider_class,
+                input_size=size,
+                batch_setting=settings.get('ONNX_BATCH_SIZE', 0),
+                workers_setting=settings.get('ONNX_PREPROCESS_WORKERS', 0),
+                onnx_threads=onnx_threads,
+            )
         self.base_batch = self.fixed_dim if self.fixed_dim else resolved_batch
         self.workers = resolved_workers
         self.cap = self.base_batch
@@ -1945,7 +1994,7 @@ class _TaggingPipeline:
                 self.stats['final_cap'] = self.fixed_dim
             else:
                 self.stats['final_cap'] = self.cap
-        if not unsupported_reason and not self.fixed_dim:
+        if not unsupported_reason:
             # 実効値のデバッグログ（GUI には出さない。新規言語キーは追加しない）。
             log_dbg(
                 f"onnx pipeline: effective provider={getattr(tagger, 'effective_provider', '')!r} "
@@ -2213,7 +2262,12 @@ class _TaggingPipeline:
 
     # --- 推論と書込 -------------------------------------------------------
     def _discard_next_window(self, keep: set[int]) -> None:
-        """MemoryError での半減時、次ウィンドウの準備済み分を破棄して再投入待ちへ戻す。"""
+        """MemoryError での半減時、次ウィンドウの準備済み分を破棄して再投入待ちへ戻す。
+
+        既知の制限: 実行中の前処理 future には届かず、完了後に準備済みとして
+        保持される場合がある。また部分バッチ（上限未満）の MemoryError では
+        破棄を行わず、再試行側でそのまま使う。挙動ではなく記録として残す。
+        """
         for idx in list(self.prepared):
             if idx in keep:
                 continue

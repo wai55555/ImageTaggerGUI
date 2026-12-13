@@ -54,6 +54,7 @@ GPU_PROVIDER_NAMES = frozenset({
     "CUDAExecutionProvider",
     "DmlExecutionProvider",
     "TensorRTExecutionProvider",
+    "TensorrtExecutionProvider",
 })
 
 

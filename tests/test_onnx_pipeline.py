@@ -939,3 +939,116 @@ def test_failed_paths_initial_entries_are_deduped(tmp_path):
         progress_cb=None, failed_paths=failed, changes_out=[], stats={},
     )
     assert failed.count(paths[1]) == 1
+
+
+# ---------------------------------------------------------------------------
+# 細部修正: provider分類 / 固定バッチのデバッグログ / ONNX_THREADS正規化 /
+# 非対応時base batch / 出力dtype / 互換判定の引数形状
+# ---------------------------------------------------------------------------
+
+def test_provider_classification_includes_tensorrt_real_name():
+    from onnx_providers import classify_provider
+    assert classify_provider("TensorrtExecutionProvider") == "gpu"
+    assert classify_provider("TensorRTExecutionProvider") == "gpu"
+    assert classify_provider("CUDAExecutionProvider") == "gpu"
+    assert classify_provider("DmlExecutionProvider") == "gpu"
+    assert classify_provider("CPUExecutionProvider") == "cpu"
+    assert classify_provider("") == "cpu"
+
+
+def test_fixed_batch_model_also_emits_effective_debug_log(tmp_path, monkeypatch):
+    lines: list[str] = []
+    monkeypatch.setattr(tagging_core, "log_dbg", lambda msg: lines.append(str(msg)))
+    paths = _images(tmp_path, 1)
+    tagger = _FakePipelineTagger(fixed_dim=2)
+    out = _run(tagger, _settings(tmp_path, batch=16, workers=2), paths)
+    assert len(out.changes) == 1
+    assert any("onnx pipeline: effective provider=" in line and "batch=2" in line for line in lines)
+
+
+def test_onnx_threads_normalization():
+    norm = tagging_core._normalize_onnx_threads
+    assert norm("4") == 4
+    assert norm(4) == 4
+    assert norm("bad") == 0
+    assert norm("1.5") == 0
+    assert norm(2.5) == 0
+    assert norm(True) == 0
+    assert norm(-3) == 0
+    assert norm(0) == 0
+    assert norm(10 ** 9) == (os.cpu_count() or 32)
+
+
+def test_pipeline_accepts_string_onnx_threads(tmp_path):
+    paths = _images(tmp_path, 2)
+    tagger = _FakePipelineTagger()
+    settings = _settings(tmp_path, batch=2)
+    settings['ONNX_THREADS'] = "not-a-number"
+    out = _run(tagger, settings, paths)
+    assert len(out.changes) == 2
+
+
+def test_unsupported_pipeline_uses_base_batch_one(tmp_path):
+    tagger = _FakePipelineTagger()
+    settings = _settings(tmp_path, batch=16, workers=4)
+    pipeline = tagging_core._TaggingPipeline(
+        tagger=tagger, settings=settings, image_paths=[],
+        decision_resolver=None, log_gui=None, stop_checker=None, get_string=None,
+        progress_cb=None, failed_paths=[], changes_out=[], stats={},
+        unsupported_reason="some reason",
+    )
+    assert pipeline.base_batch == 1
+    assert pipeline.gap_cap == 3
+    assert pipeline.window_cap == 2
+
+
+def test_output_dtype_reason():
+    tagger = object.__new__(OnnxTagger)
+
+    def meta(dtype=None, type_=None):
+        return SimpleNamespace(dtype=dtype, type=type_)
+
+    assert tagger._output_dtype_reason(meta(dtype="tensor(float)")) is None
+    assert tagger._output_dtype_reason(meta(dtype="tensor(float16)")) is None
+    assert tagger._output_dtype_reason(meta(dtype="tensor(double)")) is None
+    assert tagger._output_dtype_reason(meta(dtype="tensor(int32)")) is None
+    assert tagger._output_dtype_reason(meta(dtype="tensor(uint8)")) is None
+    assert tagger._output_dtype_reason(meta(dtype="tensor(bool)")) is None
+    assert tagger._output_dtype_reason(meta(type_="tensor(bfloat16)")) is not None
+    assert tagger._output_dtype_reason(meta(type_="tensor(string)")) is not None
+    assert tagger._output_dtype_reason(meta(dtype=None, type_=None)) is None
+
+
+def test_pipeline_compatible_checks_argument_shapes():
+    good = _FakePipelineTagger()
+    assert tagging_core._pipeline_compatible(good) is True
+
+    bad_prepare = _FakePipelineTagger()
+    bad_prepare.prepare_one = lambda: PreparedItem()
+    assert tagging_core._pipeline_compatible(bad_prepare) is False
+
+    bad_scores = _FakePipelineTagger()
+    bad_scores.infer_prepared_scores = lambda a, b: None
+    assert tagging_core._pipeline_compatible(bad_scores) is False
+
+    bad_infer = _FakePipelineTagger()
+    bad_infer.infer_prepared = lambda items: []
+    assert tagging_core._pipeline_compatible(bad_infer) is False
+
+
+def test_wrong_arity_tagger_falls_back_to_serial(tmp_path):
+    paths = _real_images_for_arity(tmp_path, 1)
+    tagger = _FakePipelineTagger()
+    tagger.prepare_one = lambda: PreparedItem()  # 引数形状が合わない
+    tagger.infer_batch = lambda images, thresholds=None, max_tags=None: [_result_for(0)]
+    out = _run(tagger, _settings(tmp_path, batch=2), paths)
+    assert len(out.changes) == 1
+
+
+def _real_images_for_arity(tmp_path: Path, count: int) -> list[Path]:
+    paths = []
+    for i in range(count):
+        path = tmp_path / f"img_{i}.png"
+        Image.new("RGB", (8, 8), (10, 20, 30)).save(path)
+        paths.append(path)
+    return paths
