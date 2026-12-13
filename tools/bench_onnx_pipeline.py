@@ -15,6 +15,9 @@
   ベンチ結果は無効として破棄した。再計測は PC が空いている時間に行う。
 - そのため自動値表は初期値のまま「未計測」として扱う。確定値への
   書き換えは、妥当な条件で再計測できた場合のみ行う。
+- 既知の制限として記録: MemoryError 時の次ウィンドウ破棄は実行中の
+  前処理futureには届かず完了後に準備済みとして保持される場合があり、
+  部分バッチの MemoryError では破棄しない（本体側コード内コメントにも明記）。
 """
 from __future__ import annotations
 
@@ -271,13 +274,15 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
 
     batch_table = {pc: dict(vals) for pc, vals in tagging_core.AUTO_BATCH_TABLE.items()}
     worker_table = dict(tagging_core.AUTO_WORKER_TABLE)
+    _band_values: dict = {}
     for key, sel in selections.items():
         pc, band = sel["provider_class"], sel["band"]
         if (pc, band) in frozen_bands:
             continue
-        batch_table[pc][band] = min(batch_table[pc][band], sel["batch"]) if sel["fallback"] is False else 1
-        if sel["fallback"]:
-            batch_table[pc][band] = 1
+        _band_values.setdefault((pc, band), []).append(1 if sel["fallback"] else int(sel["batch"]))
+    for (pc, band), values in _band_values.items():
+        # 選択値をそのまま写す（初期値との最小値は取らない。帯内では小さい方）。
+        batch_table[pc][band] = min(values)
     for pc in worker_table:
         if pc in frozen_worker_classes:
             continue
@@ -478,6 +483,7 @@ class _Sampler(threading.Thread):
         self.peak_ram = 0.0
         self.peak_vram_delta = None
         self._vram_baseline = vram_baseline
+        self._started_once = False
 
     def run(self):
         while not self._stop_event.is_set():
@@ -490,6 +496,11 @@ class _Sampler(threading.Thread):
                     delta = used - self._vram_baseline
                     self.peak_vram_delta = delta if self.peak_vram_delta is None else max(self.peak_vram_delta, delta)
             self._stop_event.wait(0.1)
+
+    def start_once(self):
+        if not self._started_once:
+            self._started_once = True
+            self.start()
 
     def stop(self):
         self._stop_event.set()
@@ -569,9 +580,13 @@ def _warmup(tagger, settings_dict, images_dir: Path, batch_eff: int, warmup_imag
     paths = _image_paths(images_dir)
     if not paths:
         raise RuntimeError("no images for warmup")
-    # 等間隔抽出。
+    # ウォームアップ画像数は最低2バッチ分へ引き上げる。
+    warmup_images = max(int(warmup_images or 0), 2 * int(batch_eff or 1))
+    # 等間隔抽出（不足分は循環して補う）。
     step = max(1, len(paths) // max(1, warmup_images))
     sample = paths[::step][:warmup_images]
+    while len(sample) < warmup_images:
+        sample.append(paths[len(sample) % len(paths)])
     prepared = []
     for path in sample:
         item = tagger.prepare_one(path)
@@ -614,6 +629,7 @@ def _child_record(args, mode: str) -> dict:
     }
     vram_baseline = _vram_used_mb()
     sampler = _Sampler(vram_baseline)
+    sampler.start_once()  # セッション生成前からピークを取り始める
     try:
         tagger, settings_dict, _entry = _build_tagger(args)
     except BaseException as e:
@@ -628,7 +644,8 @@ def _child_record(args, mode: str) -> dict:
     record["fixed_dim"] = getattr(tagger, "input_batch_dim", None)
     record["unsupported_reason"] = getattr(tagger, "unsupported_reason", None)
     cores = os.cpu_count() or 1
-    record["onnx_threads_effective"] = min(int(args.onnx_threads or 0), cores) if args.onnx_threads else 0
+    from app_settings import normalize_hidden_onnx_value as _norm_threads
+    record["onnx_threads_effective"] = _norm_threads(args.onnx_threads or 0, cores)
 
     provider_class = classify_provider(record["provider_effective"])
     expected_provider = "CUDAExecutionProvider" if args.provider == "cuda" else "CPUExecutionProvider"
@@ -663,7 +680,7 @@ def _child_record(args, mode: str) -> dict:
         record["batch_effective"] = batch_eff
         record["workers_effective"] = workers_eff
 
-        sampler.start()
+        sampler.start_once()
         try:
             if mode == "legacy":
                 _warmup_legacy(tagger, settings_dict, image_paths)
@@ -777,7 +794,7 @@ def _child_concurrent(args, record, tagger, settings_dict, image_paths, sampler)
         _th.join()
     times_single: list[float] = []
     times_split: list[float] = []
-    sampler.start()
+    sampler.start_once()
     try:
         for rep in range(repeats):
             orders = ("single", "split") if rep % 2 == 0 else ("split", "single")
@@ -890,8 +907,34 @@ def run_child(args) -> int:
 # 親プロセス（マトリクス・集約）
 # ---------------------------------------------------------------------------
 
+def _total_ram_mb() -> float | None:
+    try:
+        if sys.platform.startswith("win"):
+            import ctypes
+            from ctypes import wintypes
+
+            class _MS(ctypes.Structure):
+                _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            ms = _MS()
+            ms.dwLength = ctypes.sizeof(_MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return ms.ullTotalPhys / (1024.0 * 1024.0)
+            return None
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1024.0 * 1024.0)
+    except Exception:
+        return None
+
+
 def _env_info(images_dir: Path, image_files: list[Path]) -> dict:
+    import platform as _platform
     info = {
+        "os": _platform.platform(),
+        "ram_total_mb": _total_ram_mb(),
         "platform": sys.platform,
         "python": sys.version.split()[0],
         "cpu_count": os.cpu_count(),

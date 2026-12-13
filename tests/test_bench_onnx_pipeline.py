@@ -238,3 +238,45 @@ def test_build_selection_frozen_beats_fallback():
     sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
     assert sel["selections"] == {}
     assert sel["batch_table"]["gpu"]["small"] == 16
+
+
+def test_build_selection_mapping_copies_selection_above_initial():
+    # CPU小帯の初期値は4だが、選択値16は初期値を上回ってもそのまま写す。
+    groups = {
+        ("m", "cpu"): [
+            _group_record("m", "cpu", 16, 4, 10.0),
+            _group_record("m", "cpu", 1, 1, 20.0),
+        ],
+    }
+    legacy = {("m", "cpu"): _legacy(throughput=5.0, provider="cpu")}
+    sel = bench.build_selection(groups, legacy, {"logical_cores": 20, "onnx_threads": 0})
+    assert sel["batch_table"]["cpu"]["small"] == 16
+
+
+def test_warmup_uses_at_least_two_batches(tmp_path):
+    import bench_onnx_pipeline as bench_mod
+    from tagging_core import PreparedItem
+
+    for i in range(4):
+        (tmp_path / f"w_{i}.png").write_bytes(b"x")
+
+    class _FakeTagger:
+        def __init__(self):
+            self.prepare_calls = 0
+            self.infer_shapes = []
+
+        def prepare_one(self, path):
+            self.prepare_calls += 1
+            item = PreparedItem()
+            item.tensor = __import__("numpy").zeros((3, 2, 2), dtype="float32")
+            return item
+
+        def infer_prepared(self, items, thresholds=None, max_tags=None, stats=None):
+            self.infer_shapes.append(len(items))
+            return [object() for _ in items]
+
+    fake = _FakeTagger()
+    bench_mod._warmup(fake, {}, tmp_path, batch_eff=8, warmup_images=2, fixed_dim=None)
+    # 最低2バッチ分(16枚分)の準備を試みる。
+    assert fake.prepare_calls >= 16
+    assert fake.infer_shapes[0] == 8
