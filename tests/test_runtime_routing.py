@@ -125,6 +125,8 @@ def _fake_pypi_and_download(mod, monkeypatch, *, directml_missing=False):
             data = _wheel_bytes({
                 "onnxruntime/capi/onnxruntime.dll": b"core-dml",
                 "onnxruntime/capi/DirectML.dll": b"dml-dll",
+                "onnxruntime/capi/onnxruntime_providers_shared.dll": b"shared-dml",
+                "onnxruntime/capi/onnxruntime_pybind11_state.pyd": b"pyd-dml",
             })
         elif "onnxruntime_gpu" in url:
             data = _wheel_bytes({
@@ -149,6 +151,8 @@ def test_gen_manifest_both_kinds(monkeypatch):
     members = {m["name"]: m["location"] for m in dml_wheels[0]["members"]}
     assert members["onnxruntime.dll"] == "capi"
     assert members["DirectML.dll"] == "gpu_runtime"
+    assert members["onnxruntime_pybind11_state.pyd"] == "capi"
+    assert members["onnxruntime_providers_shared.dll"] == "capi"
 
 
 def test_gen_manifest_directml_version_missing_is_detected(monkeypatch):
@@ -248,7 +252,12 @@ def test_read_ready_kind_check_without_ort_version(tmp_path):
     assert prov._read_ready_files(tmp_path, kind="directml") is None
     # 版が揃えば kind 不一致だけが弾かれる。
     _write_manifest(tmp_path, {"schema": 1, "kind": "directml", "ort_version": "1.23.0",
-                               "files": [{"name": "onnxruntime.dll", "location": "capi"}]})
+                               "files": [{"name": "onnxruntime.dll", "location": "capi"},
+                                         {"name": "onnxruntime_pybind11_state.pyd", "location": "capi"},
+                                         {"name": "onnxruntime_providers_shared.dll", "location": "capi"},
+                                         {"name": "DirectML.dll", "location": "gpu_runtime"}]})
+    for n in ("onnxruntime_pybind11_state.pyd", "onnxruntime_providers_shared.dll", "DirectML.dll"):
+        (tmp_path / "gpu_runtime" / n).write_bytes(b"x")
 
     class _FakeOrt:
         __version__ = "1.23.0"
@@ -293,14 +302,20 @@ def _prepare_runtime_subprocess(tmp_path: Path, *, preload_ort_first: bool) -> s
     capi.mkdir(parents=True)
     (site / "onnxruntime" / "__init__.py").write_text("", encoding="utf-8")
     (capi / "onnxruntime.dll").write_bytes(b"old-core")
+    (capi / "onnxruntime_pybind11_state.pyd").write_bytes(b"old-pyd")
+    (capi / "onnxruntime_providers_shared.dll").write_bytes(b"old-shared")
     base = tmp_path / "base"
     runtime = base / "gpu_runtime"
     runtime.mkdir(parents=True)
     (runtime / "onnxruntime.dll").write_bytes(b"new-dml-core")
+    (runtime / "onnxruntime_pybind11_state.pyd").write_bytes(b"new-dml-pyd")
+    (runtime / "onnxruntime_providers_shared.dll").write_bytes(b"new-dml-shared")
     (runtime / "DirectML.dll").write_bytes(b"dml")
     (runtime / "manifest.json").write_text(json.dumps({
         "schema": 1, "kind": "directml", "ort_version": "1.23.0",
         "files": [{"name": "onnxruntime.dll", "location": "capi"},
+                  {"name": "onnxruntime_pybind11_state.pyd", "location": "capi"},
+                  {"name": "onnxruntime_providers_shared.dll", "location": "capi"},
                   {"name": "DirectML.dll", "location": "gpu_runtime"}],
     }), encoding="utf-8")
     env = dict(os.environ)
@@ -341,6 +356,8 @@ def _two_kind_manifest(base: Path) -> Path:
     root = base / "gpu_runtime"
     root.mkdir(parents=True, exist_ok=True)
     (root / "onnxruntime.dll").write_bytes(b"dml-core")
+    (root / "onnxruntime_pybind11_state.pyd").write_bytes(b"dml-pyd")
+    (root / "onnxruntime_providers_shared.dll").write_bytes(b"dml-shared")
     (root / "DirectML.dll").write_bytes(b"dml")
     (root / "onnxruntime_providers_cuda.dll").write_bytes(b"cuda-prov")
     payload = {
@@ -351,6 +368,8 @@ def _two_kind_manifest(base: Path) -> Path:
                      "files": [{"name": "onnxruntime_providers_cuda.dll", "location": "capi"}]},
             "directml": {"ort_version": "1.23.0",
                          "files": [{"name": "onnxruntime.dll", "location": "capi"},
+                                   {"name": "onnxruntime_pybind11_state.pyd", "location": "capi"},
+                                   {"name": "onnxruntime_providers_shared.dll", "location": "capi"},
                                    {"name": "DirectML.dll", "location": "gpu_runtime"}]},
         },
     }
@@ -362,6 +381,8 @@ def _fake_capi_env(tmp_path, monkeypatch):
     capi = tmp_path / "site" / "onnxruntime" / "capi"
     capi.mkdir(parents=True)
     (capi / "onnxruntime.dll").write_bytes(b"orig-core")
+    (capi / "onnxruntime_pybind11_state.pyd").write_bytes(b"orig-pyd")
+    (capi / "onnxruntime_providers_shared.dll").write_bytes(b"orig-shared")
     monkeypatch.setattr(prov, "capi_dir", lambda *a, **k: capi)
     monkeypatch.setattr(prov, "_ort_loaded", lambda: False)
     monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
@@ -797,7 +818,11 @@ def test_validate_spec_gate():
                  {"arcname": "onnxruntime/capi/onnxruntime.dll",
                   "name": "onnxruntime.dll", "location": "capi"},
                  {"arcname": "onnxruntime/capi/DirectML.dll",
-                  "name": "DirectML.dll", "location": "gpu_runtime"}]}]},
+                  "name": "DirectML.dll", "location": "gpu_runtime"},
+                 {"arcname": "onnxruntime/capi/onnxruntime_pybind11_state.pyd",
+                  "name": "onnxruntime_pybind11_state.pyd", "location": "capi"},
+                 {"arcname": "onnxruntime/capi/onnxruntime_providers_shared.dll",
+                  "name": "onnxruntime_providers_shared.dll", "location": "capi"}]}]},
     }
     assert mod.validate_spec(good_dml, "1.23.0") == []
     assert mod.validate_spec(good_dml, "9.9.9")  # 版ずれ
@@ -995,3 +1020,6 @@ def test_installed_onnxruntime_gate_uses_distribution_version(monkeypatch):
                         lambda name: "1.23.0" if name == "onnxruntime-gpu" else (_ for _ in ()).throw(ValueError()))
     assert mod.validate_installed_onnxruntime("1.23.0") == []
     assert mod.validate_installed_onnxruntime("1.24.0")
+    monkeypatch.setattr(importlib.metadata, "version",
+                        lambda name: "1.23.0" if name == "onnxruntime" else (_ for _ in ()).throw(ValueError()))
+    assert mod.validate_installed_onnxruntime("1.23.0")

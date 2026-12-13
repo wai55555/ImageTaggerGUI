@@ -69,6 +69,8 @@ _PROVIDER_ARCNAME = "onnxruntime/capi/onnxruntime_providers_cuda.dll"
 _DIRECTML_PROVIDER_ARCNAMES = (
     "onnxruntime/capi/onnxruntime.dll",
     "onnxruntime/capi/DirectML.dll",
+    "onnxruntime/capi/onnxruntime_providers_shared.dll",
+    "onnxruntime/capi/onnxruntime_pybind11_state.pyd",
 )
 # nvblas64_12.dll: NVBLAS is a standalone BLAS drop-in shim, not something
 # onnxruntime/cuDNN load internally (absent from the PyInstaller dependency scan
@@ -146,21 +148,17 @@ def _is_pinned_sha256(value: object) -> bool:
 
 
 def validate_installed_onnxruntime(ort_version: str | None) -> list[str]:
-    """Check the installed onnxruntime distribution name/version for a GPU build."""
-    from importlib import metadata
+    """Require the GPU distribution itself to match the build pin."""
+    import importlib.metadata as metadata
 
     if not ort_version:
         return ["pinned ort_version is unavailable"]
-    found: list[tuple[str, str]] = []
-    for name in ("onnxruntime-gpu", "onnxruntime-directml", "onnxruntime"):
-        try:
-            found.append((name, metadata.version(name)))
-        except (ImportError, ValueError, TypeError):
-            continue
-    if not found:
-        return ["installed onnxruntime distribution was not found"]
-    if not any(version == ort_version for _name, version in found):
-        return [f"installed onnxruntime {found!r} does not match pinned {ort_version!r}"]
+    try:
+        installed = metadata.version("onnxruntime-gpu")
+    except (ImportError, ValueError, TypeError):
+        return ["onnxruntime-gpu distribution was not found"]
+    if installed != ort_version:
+        return [f"installed onnxruntime-gpu {installed!r} does not match pinned {ort_version!r}"]
     return []
 
 
@@ -262,6 +260,12 @@ def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
             problems.append("directml section needs onnxruntime.dll at capi")
         if not any(m.get("name") == "DirectML.dll" for m in dml_members):
             problems.append("directml section needs DirectML.dll")
+        if not any(m.get("name") == "onnxruntime_pybind11_state.pyd"
+                   and m.get("location") == "capi" for m in dml_members):
+            problems.append("directml section needs onnxruntime_pybind11_state.pyd at capi")
+        if not any(m.get("name") == "onnxruntime_providers_shared.dll"
+                   and m.get("location") == "capi" for m in dml_members):
+            problems.append("directml section needs onnxruntime_providers_shared.dll at capi")
     if not cuda_ok and not dml_ok:
         problems.append("no components for any kind (empty spec)")
     return problems
@@ -328,7 +332,10 @@ def generate(ort_version: str, python_tag: str, cache_dir: Path | None,
                 members.append({
                     "arcname": arc,
                     "name": Path(arc).name,
-                    "location": "capi" if arc.endswith("onnxruntime.dll") else "gpu_runtime",
+                    "location": ("capi" if arc.endswith(("onnxruntime.dll",
+                                                       "onnxruntime_providers_shared.dll",
+                                                       ".pyd"))
+                                 else "gpu_runtime"),
                 })
         spec["directml"] = {"direct": [], "wheels": [
             {"url": f["url"], "sha256": sha, "bytes": size, "members": members},

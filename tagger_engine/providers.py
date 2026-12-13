@@ -452,6 +452,14 @@ def _core_entry_ok(root: Path, entry: dict) -> bool:
         return False
 
 
+def _has_required_kind_files(files: list[dict], kind: str | None) -> bool:
+    if kind != "directml":
+        return True
+    names = {entry.get("name") for entry in files}
+    return {"onnxruntime.dll", "onnxruntime_pybind11_state.pyd",
+            "onnxruntime_providers_shared.dll", "DirectML.dll"} <= names
+
+
 def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT,
                       kind: str | None = None) -> list[dict] | None:
     """gpu_runtime/ が「使える状態」か検証し、揃っているなら files のリストを返す。
@@ -548,7 +556,7 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
             if isinstance(_sha, str) and _sha:
                 _norm["sha256"] = _sha
             normalized.append(_norm)
-        return normalized
+        return normalized if _has_required_kind_files(normalized, kind) else None
 
     if kind is not None and kind != "cuda":
         return None
@@ -931,46 +939,52 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
 
 
 def _restore_original_core(base_dir: Path | None) -> str | None:
-    """DirectMLコアが capi/ に残っていれば原本（.bak）へ戻す。失敗理由か None。
-
-    「我々の差し替えコアが残っている」判定は、root側コピーとの一致か
-    manifest登録shaとの一致で行う。判定対象なら、.bak が無い／古い／
-    dstが欠けている／dstが旧コピーに入れ替わっている場合も無言で成功にせず、
-    理由を返す（呼び出し側が記録してGUIに出す）。判定外（他者のコア・
-    通常の原本）には触らず None を返す。
-    """
+    """Restore any capi files we swapped from their version-stamped backups."""
     capi = capi_dir(_ORT_DEFAULT)
     if capi is None:
         return "cannot locate onnxruntime capi/ to restore the original core"
     root = gpu_runtime_dir(base_dir)
-    dst = capi / "onnxruntime.dll"
-    backup = dst.with_name(dst.name + ".bak")
-    try:
-        dst_exists = dst.is_file()
-        backup_exists = backup.is_file()
-    except OSError as exc:
-        return f"cannot inspect the onnxruntime core files ({exc!r})"
-    ours = bool(dst_exists and (_same_file(dst, root / "onnxruntime.dll")
-                                or _is_known_component_copy(root, dst, "onnxruntime.dll")
-                                or _is_leftover_core_copy(dst)))
-    if not backup_exists:
-        if ours:
-            return ("a swapped onnxruntime core is in place but no backup exists to "
-                    "restore the original from; reinstall onnxruntime to repair")
-        return None
-    if dst_exists and not ours:
-        return None  # 誰か別のコア（再インストール済みの原本など）。触らない。
-    if _ort_loaded():
-        return "directml core restore deferred: onnxruntime already loaded"
-    if not _backup_usable(backup):
-        return ("directml core backup is stale or unstamped; "
-                "leaving the current core as-is (reinstall onnxruntime to repair)")
-    try:
-        os.replace(backup, dst)
-        _drop_backup(backup)
-        _drop_leftover_record(dst)
-    except OSError as exc:
-        return f"could not restore the original onnxruntime core ({exc!r})"
+    names = set()
+    for path in root.glob("*"):
+        if path.suffix.lower() in (".dll", ".pyd"):
+            names.add(path.name)
+    names.add("onnxruntime.dll")
+    if not _ort_loaded():
+        try:
+            names.update(p.name[:-4] for p in capi.glob("*.bak"))
+        except OSError:
+            pass
+    for name in sorted(names):
+        dst = capi / name
+        backup = dst.with_name(dst.name + ".bak")
+        try:
+            dst_exists = dst.is_file()
+            backup_exists = backup.is_file()
+        except OSError as exc:
+            return f"cannot inspect the onnxruntime core files ({exc!r})"
+        if not dst_exists and not backup_exists:
+            continue
+        ours = bool(dst_exists and (_same_file(dst, root / name)
+                                    or _is_known_component_copy(root, dst, name)
+                                    or _is_leftover_core_copy(dst)))
+        if not backup_exists:
+            if ours:
+                return (f"a swapped onnxruntime file {name} is in place but no backup "
+                        "exists to restore the original from; reinstall onnxruntime to repair")
+            continue
+        if dst_exists and not ours:
+            continue
+        if _ort_loaded():
+            return "directml core restore deferred: onnxruntime already loaded"
+        if not _backup_usable(backup):
+            return ("directml core backup is stale or unstamped; "
+                    "leaving the current core as-is (reinstall onnxruntime to repair)")
+        try:
+            os.replace(backup, dst)
+            _drop_backup(backup)
+            _drop_leftover_record(dst)
+        except OSError as exc:
+            return f"could not restore the original onnxruntime core ({exc!r})"
     log_dbg("prepare_runtime: restored the original onnxruntime core from backup")
     return None
 

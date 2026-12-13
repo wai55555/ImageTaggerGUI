@@ -154,7 +154,9 @@ class _Planned:
 def _kind_for_component_name(name: str) -> str | None:
     """ファイル名から種別を推定する（manifest不在時の合成掃除の帰属判定用）。"""
     lower = name.lower()
-    if lower in ("onnxruntime.dll", "directml.dll"):
+    if lower in ("onnxruntime.dll", "directml.dll",
+                 "onnxruntime_pybind11_state.pyd",
+                 "onnxruntime_providers_shared.dll"):
         return "directml"
     if lower.startswith("onnxruntime_providers_"):
         return "cuda"

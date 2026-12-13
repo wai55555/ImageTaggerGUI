@@ -77,6 +77,16 @@
             "arcname": "onnxruntime/capi/DirectML.dll",
             "name": "DirectML.dll",
             "location": "gpu_runtime"
+          },
+          {
+            "arcname": "onnxruntime/capi/onnxruntime_pybind11_state.pyd",
+            "name": "onnxruntime_pybind11_state.pyd",
+            "location": "capi"
+          },
+          {
+            "arcname": "onnxruntime/capi/onnxruntime_providers_shared.dll",
+            "name": "onnxruntime_providers_shared.dll",
+            "location": "capi"
           }
         ]
       }
