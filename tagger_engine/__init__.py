@@ -172,13 +172,18 @@ class BuildResult:
 
 
 def tagger_identity(tagger) -> dict[str, Any]:
-    """分離キーとして使える材料を返す（等価類の定義は利用側の責務）。"""
+    """分離キーとして使える材料を返す（等価類の定義は利用側の責務）。
+
+    ``weights_partial_fingerprint`` is a partial fingerprint over the file size
+    and the first/last 1 MiB, not a full-file hash. When it cannot be read it is
+    ``"unavailable"`` rather than an empty string.
+    """
     import hashlib as _hashlib
     tags = list(getattr(tagger, "tags", []) or [])
     tags_fingerprint = _hashlib.sha256(
         "\n".join(f"{getattr(t, 'name', '')}\t{int(getattr(t, 'category', 0) or 0)}" for t in tags)
         .encode("utf-8")).hexdigest()[:16] if tags else ""
-    weights_fingerprint = ""
+    weights_partial_fingerprint = "unavailable"
     _mp = getattr(tagger, "model_path", None)
     if _mp is not None:
         try:
@@ -192,9 +197,9 @@ def tagger_identity(tagger) -> dict[str, Any]:
                     if _size > 1024 * 1024:
                         _f.seek(max(0, _size - 1024 * 1024))
                         _h.update(_f.read(1024 * 1024))
-                weights_fingerprint = _h.hexdigest()[:16]
+                weights_partial_fingerprint = _h.hexdigest()[:16]
         except OSError:
-            weights_fingerprint = ""
+            weights_partial_fingerprint = "unavailable"
     _cfg = getattr(tagger, "inference_config", None)
     preprocess = {
         "input_size": int(getattr(_cfg, "input_size", 0) or 0),
@@ -209,12 +214,14 @@ def tagger_identity(tagger) -> dict[str, Any]:
         "normalize_std": (list(_cfg.normalize_std)
                            if getattr(_cfg, "normalize_std", None) is not None else None),
         "extra_inputs": list(getattr(_cfg, "extra_inputs", ()) or ()),
+        "output_name_hint": str(getattr(_cfg, "output_name_hint", "") or ""),
         "output_activation": str(getattr(_cfg, "output_activation", "") or ""),
         "resampling": str(getattr(_cfg, "resampling", "") or ""),
     } if _cfg is not None else {}
     return {
         "model_id": str(getattr(tagger, "model_id", "") or ""),
-        "weights_fingerprint": weights_fingerprint,
+        "weights_partial_fingerprint": weights_partial_fingerprint,
+        "weights_fingerprint": weights_partial_fingerprint,
         "preprocess": preprocess,
         "engine_version": engine_version(),
         "ort_version": ort_version(),

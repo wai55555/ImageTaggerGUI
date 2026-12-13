@@ -628,3 +628,23 @@ def test_on_accounted_memory_error_propagates(tmp_path):
     with pytest.raises(MemoryError):
         run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
                     batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+
+
+def test_tagger_identity_includes_output_hint_and_marks_unreadable_weights():
+    tagger = _FakeTagger()
+    tagger.inference_config.output_name_hint = "logits"
+    tagger.model_path = "/nonexistent/model.onnx"
+    identity = tagger_engine.tagger_identity(tagger)
+    assert identity["preprocess"]["output_name_hint"] == "logits"
+    assert identity["weights_partial_fingerprint"] == "unavailable"
+    assert identity["weights_fingerprint"] == "unavailable"
+
+
+def test_tagging_core_shim_patch_reaches_engine(monkeypatch):
+    import tagging_core
+    from tagger_engine import core as engine_core
+
+    sentinel = object()
+    monkeypatch.setattr(tagging_core, "ort", sentinel)
+    assert engine_core.ort is sentinel
+    assert tagging_core.ort is sentinel

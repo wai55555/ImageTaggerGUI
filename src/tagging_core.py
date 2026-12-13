@@ -90,12 +90,32 @@ from tagger_engine.providers import classify_provider
 from tagger_engine.registry import config_mapping
 from tagger_engine.text_io import long_path_str
 
-# 旧来のモジュール属性互換（tests / workers が参照する）。
-ort = _engine_core.ort
-np = _engine_core.np
+# Attribute compatibility goes through module __getattr__/__setattr__ below:
+# a patch on this shim's ``ort``/``np``/``Image``/``log_dbg`` must reach the engine.
+_COMPAT_ATTRS = ("ort", "np", "Image", "ImageOps", "log_dbg")
 Image = _engine_core.Image
 ImageOps = _engine_core.ImageOps
-log_dbg = _engine_core.log_dbg
+
+
+def __getattr__(self_or_name, name=None):
+    # Module subclass calls __getattr__(self, name); plain calls use one arg.
+    attr = name if name is not None else self_or_name
+    if attr in _COMPAT_ATTRS:
+        return getattr(_engine_core, attr)
+    raise AttributeError(attr)
+
+
+def __setattr__(self, name, value):
+    if name in _COMPAT_ATTRS:
+        setattr(_engine_core, name, value)
+    else:
+        object.__setattr__(self, name, value)
+
+
+if _engine_core is not None:
+    sys.modules[__name__].__class__ = type(
+        "TaggingCoreShimModule", (type(sys.modules[__name__]),),
+        {"__setattr__": __setattr__, "__getattr__": __getattr__})
 
 __all__ = [
     "AUTO_BATCH_GRID",
