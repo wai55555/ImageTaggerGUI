@@ -238,7 +238,7 @@ def parse_existing_file_mode(raw: str, get_string: GetString | None = None) -> E
     mode = EXISTING_FILE_MODE_MAP.get(str(raw).strip().upper())
     if mode is None:
         _get_string_internal = get_string if get_string else _get_string
-        log_dbg(_get_string_internal("TaggerCore", "Invalid_Existing_Mode_Debug", raw=raw))
+        _engine_core.log_dbg(_get_string_internal("TaggerCore", "Invalid_Existing_Mode_Debug", raw=raw))
         return ExistingFileMode.ASK
     return mode
 
@@ -337,7 +337,7 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
         for name in model_categories:
             cat = CATEGORY_NAME_TO_ENUM.get(name)
             if cat is None:
-                log_dbg(f"setup_tagger_from_settings: model '{model_id}' declares unknown category {name!r}; ignoring.")
+                _engine_core.log_dbg(f"setup_tagger_from_settings: model '{model_id}' declares unknown category {name!r}; ignoring.")
                 continue
             declared.add(cat)
             _user_thresholds[name] = float(getattr(app_settings.thresholds, name, app_settings.thresholds.general))
@@ -364,7 +364,7 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
             base_dir=constants.WRITABLE_BASE_DIR,
         )
         if built.tagger is None:
-            log_dbg(f"Error during Tagger initialization: {built.reason}")
+            _engine_core.log_dbg(f"Error during Tagger initialization: {built.reason}")
             return None, {}
         tagger = built.tagger
         model_path = built.model_path
@@ -389,14 +389,14 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
         # the omission would be invisible.
         undeclared = {TagCategory(t.category) for t in tagger.tags} - declared
         if undeclared:
-            log_dbg(f"setup_tagger_from_settings: model '{model_id}' has tags in "
+            _engine_core.log_dbg(f"setup_tagger_from_settings: model '{model_id}' has tags in "
                     f"{sorted(c.name for c in undeclared)} but does not declare them in "
                     f"ui.categories - those tags will not be emitted.")
 
         return tagger, settings_dict
     except Exception as e:
-        log_dbg(f"Error during Tagger initialization: {type(e).__name__}: {e}")
-        log_dbg(f"Traceback: {traceback.format_exc()}")
+        _engine_core.log_dbg(f"Error during Tagger initialization: {type(e).__name__}: {e}")
+        _engine_core.log_dbg(f"Traceback: {traceback.format_exc()}")
         return None, {}
 
 
@@ -436,10 +436,10 @@ def _write_tag_outcome(
         limits = settings.get('MAX_TAGS_PER_CATEGORY') or {}
         limits_all_zero = bool(limits) and all(int(limit) == 0 for limit in limits.values())
         if not limits_all_zero:
-            log_dbg(_get_string_internal("TaggerCore", "Tag_Acquisition_Failed", current_index_str=current_index_str, relative_path=str(relative_path)))
+            _engine_core.log_dbg(_get_string_internal("TaggerCore", "Tag_Acquisition_Failed", current_index_str=current_index_str, relative_path=str(relative_path)))
             core_log_gui(_get_string_internal("TaggerCore", "Tag_Acquisition_Failed_Short", current_index_str=current_index_str, relative_path_name=relative_path.name), "orange")
             return ItemOutcome.error()
-        log_dbg(f"tags: all per-category limits are 0 for {relative_path}; treating the empty "
+        _engine_core.log_dbg(f"tags: all per-category limits are 0 for {relative_path}; treating the empty "
                 f"result as success (no tags) rather than a failure.")
         tag_result = results[0] if results else TagResult()
     else:
@@ -461,7 +461,7 @@ def _write_tag_outcome(
             previous_content = read_text(output_path, encoding='utf-8-sig')
         except Exception as e:
             # 既存内容が読めないファイルは触らずスキップする（spec.md 3.3節）
-            log_dbg(f"append: 既存ファイルの読み込みに失敗したためスキップします {output_path.name}: {type(e).__name__}: {e}")
+            _engine_core.log_dbg(f"append: 既存ファイルの読み込みに失敗したためスキップします {output_path.name}: {type(e).__name__}: {e}")
             core_log_gui(_get_string_internal("TaggerCore", "Save_Failed_Short", current_index_str=current_index_str, output_path_name=output_path.name), "red")
             return ItemOutcome.error()
         existing_tags = [t.strip() for t in previous_content.split(",") if t.strip()]
@@ -470,7 +470,7 @@ def _write_tag_outcome(
         if merged == existing_tags:
             # 追加できる新規タグが無い場合は mtime も変えない（spec.md 3.3節）
             # ルーチン結果なので GUI へは出さず debug log のみ（issue #10）。
-            log_dbg(_get_string_internal("TaggerCore", "Log_No_New_Tags", current_index_str=current_index_str, file_name=output_path.name))
+            _engine_core.log_dbg(_get_string_internal("TaggerCore", "Log_No_New_Tags", current_index_str=current_index_str, file_name=output_path.name))
             return ItemOutcome.unchanged()
         added_tags = tuple(merged[len(existing_tags):])
         new_content = ", ".join(merged)
@@ -488,7 +488,7 @@ def _write_tag_outcome(
                 # のまま書くと「元は存在しなかった」と undo に誤認され、undo で
                 # ファイルごと削除して原本を復元不能に破壊する（PR#16 レビュー指摘）。
                 # APPEND 分岐と同様、触らずスキップする。
-                log_dbg(f"overwrite: 既存ファイルの読み込みに失敗したためスキップします {output_path.name}: {type(e).__name__}: {e}")
+                _engine_core.log_dbg(f"overwrite: 既存ファイルの読み込みに失敗したためスキップします {output_path.name}: {type(e).__name__}: {e}")
                 core_log_gui(_get_string_internal("TaggerCore", "Save_Failed_Short", current_index_str=current_index_str, output_path_name=output_path.name), "red")
                 return ItemOutcome.error()
         new_content = formatted_tags
@@ -496,7 +496,7 @@ def _write_tag_outcome(
             # REQ-C7: OVERWRITE でも内容が同じなら書かない。毎回書くと mtime が
             # 更新され、no-op の Undo エントリが履歴（最大50件）を消費する。
             # APPEND 分岐と Florence（および VLM）と同じ形に揃える。
-            log_dbg(_get_string_internal("TaggerCore", "Log_No_New_Tags", current_index_str=current_index_str, file_name=output_path.name))
+            _engine_core.log_dbg(_get_string_internal("TaggerCore", "Log_No_New_Tags", current_index_str=current_index_str, file_name=output_path.name))
             return ItemOutcome.unchanged()
 
     try:
@@ -505,7 +505,7 @@ def _write_tag_outcome(
         # （計測: 0.10 → 0.33 ms/ファイル、fsync を足すと +7 ms/ファイル）。
         atomic_write_text(output_path, new_content, fsync=False, verify=False)
     except Exception as e:
-        log_dbg(_get_string_internal("TaggerCore", "Save_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
+        _engine_core.log_dbg(_get_string_internal("TaggerCore", "Save_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
         core_log_gui(_get_string_internal("TaggerCore", "Save_Failed_Short", current_index_str=current_index_str, output_path_name=output_path.name), "red")
         return ItemOutcome.error()
 
@@ -517,10 +517,10 @@ def _write_tag_outcome(
         on_written(change)
     # 個々の追記／出力成功は debug log のみ。件数は末尾サマリで GUI へ（issue #10）。
     if will_append:
-        log_dbg(_get_string_internal("TaggerCore", "Log_Appended", current_index_str=current_index_str, count=len(added_tags), file_name=output_path.name))
+        _engine_core.log_dbg(_get_string_internal("TaggerCore", "Log_Appended", current_index_str=current_index_str, count=len(added_tags), file_name=output_path.name))
     else:
-        log_dbg(_get_string_internal("TaggerCore", "Tag_Output_Success", current_index_str=current_index_str, output_path_name=output_path.name))
-    log_dbg(_get_string_internal("TaggerCore", "Tagging_Result_Output", current_index_str=current_index_str, output_path_name=output_path.name))
+        _engine_core.log_dbg(_get_string_internal("TaggerCore", "Tag_Output_Success", current_index_str=current_index_str, output_path_name=output_path.name))
+    _engine_core.log_dbg(_get_string_internal("TaggerCore", "Tagging_Result_Output", current_index_str=current_index_str, output_path_name=output_path.name))
     return ItemOutcome.written(change)
 
 
@@ -589,14 +589,14 @@ def process_image_loop(
         context.relative_path = context.image_path.relative_to(settings['INPUT_DIR'])
 
     def on_existing_skip(context: ItemContext) -> None:
-        log_dbg(_get_string_internal(
+        _engine_core.log_dbg(_get_string_internal(
             "TaggerCore", "Tag_Output_Skipped_Existing_File",
             current_index_str=index_str(context), relative_path=str(context.relative_path)))
 
     def on_duplicate_skip(context: ItemContext) -> None:
         # REQ-C5: 同じ .txt を共有する画像（a.png と a.jpg 等）。黙って処理済みに
         # しないよう、理由をユーザーに見える形で出す。
-        log_dbg(f"tagging: {context.image_path} shares {context.output_path.name} with an "
+        _engine_core.log_dbg(f"tagging: {context.image_path} shares {context.output_path.name} with an "
                 f"earlier image in this batch; skipping it.")
         core_log_gui(_get_string_internal(
             "TaggerCore", "Tag_Skipped_Duplicate_Output",
@@ -604,7 +604,7 @@ def process_image_loop(
 
     def on_stop() -> None:
         core_log_gui(_get_string_internal("TaggerCore", "Tagging_Process_Aborted_By_User"), "red")
-        log_dbg(_get_string_internal("TaggerCore", "Tagging_Process_Aborted_By_User_Debug"))
+        _engine_core.log_dbg(_get_string_internal("TaggerCore", "Tagging_Process_Aborted_By_User_Debug"))
 
     def process_item(context: ItemContext) -> ItemOutcome:
         image_path = context.image_path
@@ -612,18 +612,18 @@ def process_image_loop(
         relative_path = context.relative_path
         current_index_str = index_str(context)
         # ルーチンの「処理中」表示は GUI へ流さず debug log のみ（issue #10）。GUI は progress_cb 経由。
-        log_dbg(_get_string_internal("TaggerCore", "Processing_Image", current_index_str=current_index_str, relative_path=str(relative_path)))
+        _engine_core.log_dbg(_get_string_internal("TaggerCore", "Processing_Image", current_index_str=current_index_str, relative_path=str(relative_path)))
 
         _load_start = perf_counter()
         try:
             # REQ-B2: 読み取りも書き込みと同じ正本の長パス変換を通す（260文字超・UNC）。
-            with Image.open(long_path_str(image_path)) as opened_image:
+            with _engine_core.Image.open(long_path_str(image_path)) as opened_image:
                 # REQ-A5: VLM 経路と同じく EXIF Orientation を適用してから推論する
                 # （横向きのまま推論して黙って精度が落ちるのを防ぐ）。alpha は
                 # exif_transpose 後も保持されるので、モデル側の合成にそのまま渡せる。
-                image = ImageOps.exif_transpose(opened_image)
+                image = _engine_core.ImageOps.exif_transpose(opened_image)
         except Exception as e:
-            log_dbg(_get_string_internal("TaggerCore", "Image_Load_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
+            _engine_core.log_dbg(_get_string_internal("TaggerCore", "Image_Load_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
             core_log_gui(_get_string_internal("TaggerCore", "Image_Load_Failed_Short", current_index_str=current_index_str, relative_path_name=relative_path.name), "red")
             if stats is not None:
                 stats['load_s'] = float(stats.get('load_s', 0.0)) + (perf_counter() - _load_start)
@@ -639,7 +639,7 @@ def process_image_loop(
                 max_tags=settings['MAX_TAGS_PER_CATEGORY'],
             )
         except Exception as e:
-            log_dbg(_get_string_internal("TaggerCore", "Tag_Inference_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
+            _engine_core.log_dbg(_get_string_internal("TaggerCore", "Tag_Inference_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
             core_log_gui(_get_string_internal("TaggerCore", "Tag_Inference_Failed_Short", current_index_str=current_index_str, relative_path_name=relative_path.name), "red")
             if stats is not None:
                 stats['inference_s'] = float(stats.get('inference_s', 0.0)) + (perf_counter() - _infer_start)
@@ -760,7 +760,7 @@ def main(decision_resolver: Callable[[Path], OverwriteDecision] | None = None, l
             log_gui(message, color)
 
     _get_string_internal = get_string if get_string else _get_string
-    log_dbg(_get_string_internal("TaggerCore", "Info_Tagging_Core_Main_Start"))
+    _engine_core.log_dbg(_get_string_internal("TaggerCore", "Info_Tagging_Core_Main_Start"))
 
     try:
         assert CONFIG_PATH.is_file(), _get_string_internal("TaggerCore", "Config_File_NotFound", CONFIG_PATH=str(CONFIG_PATH))
@@ -769,7 +769,7 @@ def main(decision_resolver: Callable[[Path], OverwriteDecision] | None = None, l
         config = configparser.ConfigParser(interpolation=None)
         config.read(CONFIG_PATH, encoding='utf-8')
     except Exception as e:
-        log_dbg(_get_string_internal("TaggerCore", "Fatal_Error_Config_Load_Failed", type_e_name=type(e).__name__, e=str(e)))
+        _engine_core.log_dbg(_get_string_internal("TaggerCore", "Fatal_Error_Config_Load_Failed", type_e_name=type(e).__name__, e=str(e)))
         core_log_gui(_get_string_internal("TaggerCore", "Fatal_Error_Config_Load_Failed_GUI"), "red")
         return
 
@@ -795,11 +795,11 @@ def main(decision_resolver: Callable[[Path], OverwriteDecision] | None = None, l
             from app_settings import update_model_verification_status
             update_model_verification_status(app_settings.model.model_id, False, _get_string_internal)
         except Exception as e:
-            log_dbg(f"main: model unverified update failed: {e}")
+            _engine_core.log_dbg(f"main: model unverified update failed: {e}")
 
     image_paths = get_image_paths_recursive(settings_dict['INPUT_DIR'])
     if not image_paths:
-        log_dbg(_get_string_internal("TaggerCore", "Warning_No_Image_Files_Found_In_Dir", INPUT_DIR=str(settings_dict['INPUT_DIR'])))
+        _engine_core.log_dbg(_get_string_internal("TaggerCore", "Warning_No_Image_Files_Found_In_Dir", INPUT_DIR=str(settings_dict['INPUT_DIR'])))
         core_log_gui(_get_string_internal("TaggerCore", "Warning_No_Image_Files_Found_GUI"), "orange")
         return
 
@@ -817,10 +817,10 @@ def main(decision_resolver: Callable[[Path], OverwriteDecision] | None = None, l
                 from app_settings import update_model_verification_status
                 update_model_verification_status(app_settings.model.model_id, False, _get_string_internal)
             except Exception as e:
-                log_dbg(f"main: late unsupported unverified update failed: {e}")
+                _engine_core.log_dbg(f"main: late unsupported unverified update failed: {e}")
 
     end_time = perf_counter()
-    log_dbg(_get_string_internal("TaggerCore", "Total_Processing_Time", time=f"{end_time - start_time:.2f}"))
+    _engine_core.log_dbg(_get_string_internal("TaggerCore", "Total_Processing_Time", time=f"{end_time - start_time:.2f}"))
     core_log_gui(_get_string_internal("TaggerCore", "Tagging_Process_Complete"), "green")
 
 if __name__ == "__main__":
@@ -848,7 +848,7 @@ def parse_target_mode(raw: str, get_string: GetString | None = None) -> TargetMo
     mode = TARGET_MODE_MAP.get(str(raw).strip().upper())
     if mode is None:
         _get_string_internal = get_string if get_string else _get_string
-        log_dbg(_get_string_internal("TaggerCore", "Invalid_Target_Mode_Debug", raw=raw))
+        _engine_core.log_dbg(_get_string_internal("TaggerCore", "Invalid_Target_Mode_Debug", raw=raw))
         return TargetMode.ALL
     return mode
 

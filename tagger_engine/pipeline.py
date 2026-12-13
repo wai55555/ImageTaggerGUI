@@ -1160,6 +1160,8 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
             result.errors += 1
             result.items.append(ItemStatus(index=idx, path=path, status="error"))
             _mark_failed(path)
+            if progress_cb and ((idx + 1) % step == 0 or idx == total - 1):
+                progress_cb(idx + 1, total)
             continue
         ctx.existed = bool(hooks.exists_fn(ctx.output_path)) if hooks.exists_fn else False
         if ctx.existed:
@@ -1173,6 +1175,8 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                 if hooks.resolve_ask_fn is None:
                     result.skipped += 1
                     result.items.append(ItemStatus(index=idx, path=path, status="skipped_existing", reason="existing txt"))
+                    if progress_cb and ((idx + 1) % step == 0 or idx == total - 1):
+                        progress_cb(idx + 1, total)
                     continue
                 _is_target = hooks.ask_target_fn(ctx.output_path) if hooks.ask_target_fn else True
                 if _is_target:
@@ -1211,10 +1215,10 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
             else:
                 # Re-check existence immediately before writing, as in the pipeline.
                 write_skip = False
-                if ctx.existed and not hooks.exists_fn(ctx.output_path):
+                if hooks.exists_fn and ctx.existed and not hooks.exists_fn(ctx.output_path):
                     ctx.existed = False
                     ctx.decision = None
-                if not ctx.existed and hooks.exists_fn(ctx.output_path):
+                if hooks.exists_fn and not ctx.existed and hooks.exists_fn(ctx.output_path):
                     if hooks.mode == "skip":
                         write_skip = True
                     elif hooks.mode == "ask":

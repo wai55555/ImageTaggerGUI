@@ -894,12 +894,13 @@ class OnnxTagger:
 
         if not self.tags:
             return [TagResult() for _ in scores_batch]
-        recognized_limits = [
-            int(value) for key, value in cat_limits.items()
-            if (slot := _category_slot(key)) is not None
-            and 0 <= slot < self._category_slots
-        ]
-        hard_cap = (sum(recognized_limits) if recognized_limits
+        recognized_limits: dict[int, int] = {}
+        for key, value in sorted(
+                cat_limits.items(), key=lambda item: not isinstance(item[0], str)):
+            slot = _category_slot(key)
+            if slot is not None and 0 <= slot < self._category_slots:
+                recognized_limits[slot] = int(value)
+        hard_cap = (sum(recognized_limits.values()) if recognized_limits
                     else DEFAULT_TAG_OUTPUT_CAP)
         score_floor = 1e-4
         # REQ-1.3: 閾値は呼び出しごとに変わる引数なので、行ループの外で 1 回だけ
@@ -954,7 +955,7 @@ class OnnxTagger:
             break
         vector = np.full(self._category_slots, general, dtype=np.float64)
         for category_key, value in sorted(
-                thresholds.items(), key=lambda item: isinstance(item[0], str)):
+                thresholds.items(), key=lambda item: not isinstance(item[0], str)):
             slot = _category_slot(category_key)
             if slot is not None and 0 <= slot < vector.size:
                 # 改修前は辞書引きで「使われないキー」を無視していたので、範囲外・

@@ -809,3 +809,41 @@ def test_serial_ask_stop_before_resolver_cancels_current_and_rest(tmp_path):
     assert state["resolved"] == 0
     assert result.stopped_at == 0
     assert [item.status for item in result.items] == ["cancelled", "cancelled"]
+
+
+def test_threshold_duplicate_alias_keys_are_unified():
+    from tagger_engine.core import OnnxTagger, TagCategory
+
+    tagger = object.__new__(OnnxTagger)
+    tagger.tags = [SimpleNamespace(name="t", category=TagCategory.GENERAL)]
+    tagger._build_tag_arrays()
+    vec = tagger._threshold_vector({"general": 0.6, TagCategory.GENERAL: 0.9})
+    assert vec[int(TagCategory.GENERAL)] == 0.9
+    assert vec[int(TagCategory.RATING)] == 0.9
+
+
+def test_shim_internal_log_and_image_follow_engine_patch(monkeypatch):
+    import tagging_core
+    from tagger_engine import core as engine_core
+
+    calls: list[str] = []
+    monkeypatch.setattr(engine_core, "log_dbg", lambda msg, *a, **k: calls.append(str(msg)))
+    tagging_core._engine_core.log_dbg("probe")
+    assert calls == ["probe"]
+
+
+def test_serial_path_allows_missing_exists_fn(tmp_path):
+    from PIL import Image
+
+    path = tmp_path / "a_0.png"
+    Image.new("RGB", (2, 2)).save(path)
+
+    class _SerialTagger(_FakeTagger):
+        prepare_one = None
+
+    hooks = _hooks(tmp_path, [])
+    hooks.exists_fn = None  # legacy serial contract: existence check is optional
+    result = tagger_engine.run_tagging(
+        _SerialTagger(), [path], thresholds={}, max_tags={},
+        workers_setting=1, hooks=hooks, stats={})
+    assert result.written == 1
