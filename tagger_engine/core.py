@@ -894,7 +894,12 @@ class OnnxTagger:
 
         if not self.tags:
             return [TagResult() for _ in scores_batch]
-        hard_cap = (sum(cat_limits.values()) if cat_limits
+        recognized_limits = [
+            int(value) for key, value in cat_limits.items()
+            if (slot := _category_slot(key)) is not None
+            and 0 <= slot < self._category_slots
+        ]
+        hard_cap = (sum(recognized_limits) if recognized_limits
                     else DEFAULT_TAG_OUTPUT_CAP)
         score_floor = 1e-4
         # REQ-1.3: 閾値は呼び出しごとに変わる引数なので、行ループの外で 1 回だけ
@@ -935,7 +940,11 @@ class OnnxTagger:
         閾値、GENERAL も無ければ 0.0。dtype を float64 にするのは比較の等価性のためで、
         float32 に落とすと Python float の閾値と約 1e-8 ずれ、閾値近傍で採否が反転し得る。
         """
-        general = float(thresholds.get(TagCategory.GENERAL, 0.0))
+        general = 0.0
+        for _key, _value in thresholds.items():
+            if _category_slot(_key) == int(TagCategory.GENERAL):
+                general = float(_value)
+                break
         vector = np.full(self._category_slots, general, dtype=np.float64)
         for category_key, value in thresholds.items():
             slot = _category_slot(category_key)

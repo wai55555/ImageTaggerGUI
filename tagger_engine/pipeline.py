@@ -146,22 +146,13 @@ def _pipeline_compatible(tagger) -> bool:
         if not callable(getattr(tagger, method, None)):
             return False
 
-    def _positional_count(fn) -> int | None:
+    tagger_plugin_sentinel = object()
+    # prepare_one / infer_prepared_scores are called with one positional arg.
+    for method in ("prepare_one", "infer_prepared_scores"):
         try:
-            params = list(inspect.signature(fn).parameters.values())
+            inspect.signature(getattr(tagger, method)).bind(tagger_plugin_sentinel)
         except (TypeError, ValueError):
-            return None
-        if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
-            return 999
-        return sum(1 for p in params
-                   if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                                 inspect.Parameter.POSITIONAL_OR_KEYWORD))
-
-    # prepare_one / infer_prepared_scores は引数1つであること。
-    if _positional_count(tagger.prepare_one) != 1:
-        return False
-    if _positional_count(tagger.infer_prepared_scores) != 1:
-        return False
+            return False
     # infer_prepared はパイプラインと同じ呼び出し形式（items は位置引数、
     # thresholds/max_tags/stats はキーワード引数）で束縛できること。
     # 引数数だけでは位置専用引数の実装を弾けないため bind で検証する。
@@ -500,6 +491,8 @@ class _TaggingPipeline:
                 log_dbg(f"onnx pipeline: write_fn returned unknown kind {kind!r} for index {idx}; treating as error")
                 kind, change = "error", None
             return _WriteOutcome(kind=kind, change=change)
+        except _PipelineStop:
+            raise
         except MemoryError:
             raise
         except Exception as write_error:
@@ -525,7 +518,7 @@ class _TaggingPipeline:
                 self.dispositions[idx] = ("duplicate", ctx, None)
                 return "duplicate"
             # 相対パス計算は既存判定より前に行う（現行どおり。例外は致命的）。
-            ctx.relative_path = self.hooks.relative_path_for(ctx.image_path)
+            ctx.relative_path = Path(self.hooks.relative_path_for(ctx.image_path))
             ctx.existed = bool(self.hooks.exists_fn(ctx.output_path))
             if ctx.existed:
                 if self.mode == "skip":
@@ -787,8 +780,9 @@ class _TaggingPipeline:
         self.ask_pending = None
         if not self.hooks.exists_fn(ctx.output_path):
             # flush 直前に既存txtが消えていれば、ダイアログを出さず適格として扱う。
+            # It was not answered by the user, so do not force it past a stop.
+            ctx.existed = False
             ctx.decision = "overwrite"
-            self.answered_single.add(idx)
             self.pending_submit.append(idx)
             return
         decision = self.hooks.resolve_ask_fn(ctx.output_path)  # 例外は致命的として伝播
@@ -1161,7 +1155,7 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                 progress_cb(idx + 1, total)
             continue
         try:
-            ctx.relative_path = hooks.relative_path_for(path)
+            ctx.relative_path = Path(hooks.relative_path_for(path))
         except Exception:
             result.errors += 1
             result.items.append(ItemStatus(index=idx, path=path, status="error"))
@@ -1172,6 +1166,8 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
             if hooks.mode == "skip":
                 result.skipped += 1
                 result.items.append(ItemStatus(index=idx, path=path, status="skipped_existing", reason="existing txt"))
+                if progress_cb and ((idx + 1) % step == 0 or idx == total - 1):
+                    progress_cb(idx + 1, total)
                 continue
             if hooks.mode == "ask":
                 if hooks.resolve_ask_fn is None:
@@ -1184,6 +1180,8 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                     if _decision == "skip" or _decision not in ("overwrite", "append"):
                         result.skipped += 1
                         result.items.append(ItemStatus(index=idx, path=path, status="skipped_existing", reason="existing txt"))
+                        if progress_cb and ((idx + 1) % step == 0 or idx == total - 1):
+                            progress_cb(idx + 1, total)
                         continue
                     ctx.decision = _decision
             elif hooks.mode == "overwrite":
@@ -1203,50 +1201,85 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
             try:
                 results = tagger.infer_batch(
                     [image], thresholds=thresholds, max_tags=max_tags)
-                tag_result = results[0] if results else TagResult()
+                if len(results) != 1:
+                    raise ValueError(f"infer_batch returned {len(results)} results for 1 image")
+                tag_result = results[0]
             except Exception:
                 result.errors += 1
                 result.items.append(ItemStatus(index=idx, path=path, status="error"))
                 _mark_failed(path)
             else:
-                _accounted: list = []
-
-                def _account(change, _acc=_accounted, _idx=idx):
-                    if _idx in _acc:
-                        return
-                    _acc.append(_idx)
-                    result.changes.append(change)
-                    if hooks.on_accounted is not None:
-                        try:
-                            hooks.on_accounted(change)
-                        except MemoryError:
-                            raise
-                        except Exception as _cb_error:
-                            log_dbg(f"onnx serial: on_accounted callback failed for index {_idx}: {_cb_error!r}")
-
-                try:
-                    kind, _change = hooks.write_fn(ctx, tag_result, _account)
-                except MemoryError:
-                    raise
-                except Exception as _write_error:
-                    log_dbg(f"onnx serial: write_fn failed for index {idx}: {_write_error!r}")
-                    kind, _change = "error", None
-                if kind not in ("written", "unchanged", "error"):
-                    kind = "error"
-                if idx in _accounted:
-                    result.written += 1
-                    result.items.append(ItemStatus(index=idx, path=path, status="written"))
-                elif kind == "written":
-                    result.written += 1
-                    result.changes.append(_change)
-                    result.items.append(ItemStatus(index=idx, path=path, status="written"))
-                elif kind == "unchanged":
-                    result.unchanged += 1
-                    result.items.append(ItemStatus(index=idx, path=path, status="unchanged"))
+                # Re-check existence immediately before writing, as in the pipeline.
+                write_skip = False
+                if ctx.existed and not hooks.exists_fn(ctx.output_path):
+                    ctx.existed = False
+                    ctx.decision = None
+                if not ctx.existed and hooks.exists_fn(ctx.output_path):
+                    if hooks.mode == "skip":
+                        write_skip = True
+                    elif hooks.mode == "ask":
+                        if hooks.resolve_ask_fn is None:
+                            write_skip = True
+                        else:
+                            _decision = hooks.resolve_ask_fn(ctx.output_path)
+                            if _decision not in ("overwrite", "append"):
+                                write_skip = True
+                            else:
+                                ctx.decision = _decision
+                    elif hooks.mode == "append":
+                        ctx.decision = "append"
+                    elif hooks.mode == "overwrite":
+                        ctx.decision = "overwrite"
+                    ctx.existed = True
+                if write_skip:
+                    result.skipped += 1
+                    result.items.append(ItemStatus(index=idx, path=path, status="skipped_existing", reason="existing txt"))
                 else:
-                    result.errors += 1
-                    result.items.append(ItemStatus(index=idx, path=path, status="error"))
-                    _mark_failed(path)
+                    _accounted: list = []
+
+                    def _account(change, _acc=_accounted, _idx=idx):
+                        if _idx in _acc:
+                            return
+                        _acc.append(_idx)
+                        result.changes.append(change)
+                        if hooks.on_accounted is not None:
+                            try:
+                                hooks.on_accounted(change)
+                            except MemoryError:
+                                raise
+                            except Exception as _cb_error:
+                                log_dbg(f"onnx serial: on_accounted callback failed for index {_idx}: {_cb_error!r}")
+
+                    try:
+                        kind, _change = hooks.write_fn(ctx, tag_result, _account)
+                    except MemoryError:
+                        raise
+                    except Exception as _write_error:
+                        log_dbg(f"onnx serial: write_fn failed for index {idx}: {_write_error!r}")
+                        kind, _change = "error", None
+                    if kind not in ("written", "unchanged", "error"):
+                        kind = "error"
+                    if idx in _accounted:
+                        result.written += 1
+                        result.items.append(ItemStatus(index=idx, path=path, status="written"))
+                    elif kind == "written":
+                        result.written += 1
+                        result.changes.append(_change)
+                        if hooks.on_accounted is not None:
+                            try:
+                                hooks.on_accounted(_change)
+                            except MemoryError:
+                                raise
+                            except Exception as _cb_error:
+                                log_dbg(f"onnx serial: on_accounted callback failed for index {idx}: {_cb_error!r}")
+                        result.items.append(ItemStatus(index=idx, path=path, status="written"))
+                    elif kind == "unchanged":
+                        result.unchanged += 1
+                        result.items.append(ItemStatus(index=idx, path=path, status="unchanged"))
+                    else:
+                        result.errors += 1
+                        result.items.append(ItemStatus(index=idx, path=path, status="error"))
+                        _mark_failed(path)
         if progress_cb and ((idx + 1) % step == 0 or idx == total - 1):
             progress_cb(idx + 1, total)
     return result

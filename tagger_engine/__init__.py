@@ -271,7 +271,7 @@ def build_tagger(
         roots.append(Path(resource_root))
     pixai_model_dir = models_root / "pixai-tagger-v0.9"
     try:
-        entry = get_model_entry(model_id, roots, pixai_model_dir, include_missing_pixai=False)
+        entry = get_model_entry(model_id, roots, pixai_model_dir, include_missing_pixai=True)
         tags_csv_path = None
         if entry is not None and entry.model_type != "tagger":
             return BuildResult(tagger=None, entry=entry,

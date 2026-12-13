@@ -290,6 +290,8 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
             normalized.append({"name": name, "location": entry.get("location", "gpu_runtime")})
         return normalized
 
+    if kind is not None and kind != "cuda":
+        return None
     required = data.get("required")
     if not isinstance(required, list) or not required:
         return None
@@ -379,6 +381,14 @@ def resolve_providers(
     # auto: 列挙で一択しつつ、選ばれた側が使えない場合はもう一方のGPU系を試す。
     # 列挙に失敗した場合は DirectML を主候補にしつつ CUDA も試す
     # （NVIDIA機で列挙だけ失敗してCPUに落ちる回帰を防ぐ）。
+    # No eligible GPU candidate means no enumeration delay at all.
+    def _eligible(cand: str) -> bool:
+        ep = _route_ep(cand)
+        return ep in available and gpu_runtime_ready(
+            base_dir, ort_module=ort_mod, provider_name=ep)
+
+    if not any(_eligible(cand) for cand in ("cuda", "directml")):
+        return list(CPU_ONLY)
     vendor_ids = enumerate_gpu_vendor_ids()
     route = route_from_vendor_ids(vendor_ids)
     log_dbg(f"resolve_providers: onnx_device='auto' -> route={route} (vendors={vendor_ids})")
@@ -461,8 +471,11 @@ def preload_gpu_dlls(base_dir: Path | None = None, ort_module: Any = _ORT_DEFAUL
     if files is not None:
         directory_path = gpu_runtime_dir(base_dir)
         directory = str(directory_path)
-        _mirror_capi_files(files, directory_path, ort_mod)
+        mirrored = _mirror_capi_files(files, directory_path, ort_mod)
         _prepend_dll_search([directory])
+        if not mirrored:
+            log_dbg("preload_gpu_dlls: capi mirroring incomplete for GPU runtime")
+            return False
         if _manifest_kind(base_dir) == "directml":
             # DirectML版はコアDLL（DML EP内蔵）を差し替える前提。コア差し替えは
             # onnxruntime の import より前に preload を呼ぶ入口でのみ効く。
@@ -521,7 +534,7 @@ def _prepend_dll_search(dirs: list[str]) -> None:
             os.environ["PATH"] = os.pathsep.join(new + ([current] if current else []))
 
 
-def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> None:
+def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> bool:
     """gpu_runtime/ 内の location="capi" ファイルを、実行中の onnxruntime の capi/ に
     複製する。ONNX Runtime は provider DLL を自分（onnxruntime.dll / *.pyd）と同じ
     ディレクトリからしか探さないため、gpu_runtime/ に置くだけでは足りない。
@@ -533,8 +546,10 @@ def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> None:
     （CPU フォールバックで動くだけ）。
     """
     capi = capi_dir(ort_module)
+    needed = [entry for entry in files if entry.get("location") == "capi"]
     if capi is None:
-        return
+        return not needed
+    ok = True
     for entry in files:
         if entry.get("location") != "capi":
             continue
@@ -568,12 +583,15 @@ def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> None:
                         tmp_backup.unlink()
                     except OSError:
                         pass
+                    ok = False
                     continue
             tmp = dst.with_name(dst.name + ".part")
             shutil.copy2(src, tmp)
             os.replace(tmp, dst)
         except OSError as exc:
+            ok = False
             log_dbg(f"preload_gpu_dlls: could not mirror {name} into capi/ ({exc!r})")
+    return ok
 
 
 def _pip_nvidia_bin_dirs() -> list[str]:

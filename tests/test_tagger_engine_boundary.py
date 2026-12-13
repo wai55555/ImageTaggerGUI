@@ -648,3 +648,113 @@ def test_tagging_core_shim_patch_reaches_engine(monkeypatch):
     monkeypatch.setattr(tagging_core, "ort", sentinel)
     assert engine_core.ort is sentinel
     assert tagging_core.ort is sentinel
+
+
+def test_write_stop_is_not_an_item_error(tmp_path, monkeypatch):
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png"])
+    # First item is ASK-eligible; during write recheck the file appears and a stop
+    # is requested, so _PipelineStop must propagate rather than be counted.
+    stop_state = {"stop": False}
+
+    calls = {"n": 0}
+
+    def exists_fn(p):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            stop_state["stop"] = True
+            return True
+        return False
+
+    def write_fn(ctx, tag_result, account):
+        raise AssertionError("write must not run after stop")
+
+    hooks = PipelineHooks(
+        output_path_for=lambda p: Path(str(p)[:-3] + "txt"),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=exists_fn,
+        write_fn=write_fn,
+        mode="ask",
+        resolve_ask_fn=lambda p: "overwrite",
+    )
+    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=1, hooks=hooks, stats={},
+                         stop_checker=lambda: stop_state["stop"])
+    # run_tagging converts _PipelineStop to a stopped result.
+    assert result.stopped_at is not None
+    assert result.written == 0
+
+
+def test_pipeline_compatible_signature_shapes():
+    from tagger_engine.pipeline import _pipeline_compatible
+
+    class _Flexible(_FakeTagger):
+        def prepare_one(self, image_path, option=None):
+            return super().prepare_one(image_path)
+
+    class _Kwonky(_FakeTagger):
+        def prepare_one(self, image_path, *, option):
+            return super().prepare_one(image_path)
+
+    assert _pipeline_compatible(_Flexible()) is True
+    assert _pipeline_compatible(_Kwonky()) is False
+
+
+def test_string_relative_path_is_normalized(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png"])
+    hooks = _hooks(tmp_path, [])
+    hooks.relative_path_for = lambda p: p.name
+    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=1, hooks=hooks, stats={})
+    assert result.written == 1
+
+
+def test_pixai_missing_model_is_missing_not_unknown(tmp_path):
+    built = tagger_engine.build_tagger("pixai-tagger-v0.9", tmp_path)
+    assert built.kind == "missing"
+
+
+def test_shim_patch_reverse_direction():
+    import tagging_core
+    from tagger_engine import core as engine_core
+
+    sentinel = object()
+    old = engine_core.ort
+    try:
+        engine_core.ort = sentinel
+        assert tagging_core.ort is sentinel
+    finally:
+        engine_core.ort = old
+
+
+def test_core_threshold_and_limit_key_normalization():
+    from tagger_engine.core import OnnxTagger, TagCategory
+
+    tagger = object.__new__(OnnxTagger)
+    tagger.tags = []
+    tagger._build_tag_arrays()
+    vec = tagger._threshold_vector({"general": 0.6})
+    assert vec[int(TagCategory.RATING)] == 0.6
+    assert tagger._threshold_vector({"rating": 0.2, TagCategory.GENERAL: 0.6})[int(TagCategory.RATING)] == 0.2
+
+    tagger.tags = [SimpleNamespace(name="t", category=TagCategory.GENERAL)]
+    tagger._build_tag_arrays()
+    result = tagger._postprocess_scores(
+        np.array([[0.9]]), thresholds={TagCategory.GENERAL: 0.1},
+        max_tags={"bogus": 0})
+    assert result[0].tags
+
+
+def test_serial_empty_infer_result_is_an_error(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png"])
+
+    class _EmptyTagger(_FakeTagger):
+        prepare_one = None  # force the serial path
+
+        def infer_batch(self, images, thresholds=None, max_tags=None):
+            return []
+
+    result = tagger_engine.run_tagging(
+        _EmptyTagger(), paths, thresholds={}, max_tags={},
+        workers_setting=1, hooks=_hooks(tmp_path, []), stats={})
+    assert result.errors == 1
+    assert result.written == 0

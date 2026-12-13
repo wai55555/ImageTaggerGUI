@@ -108,6 +108,12 @@ def __getattr__(self_or_name, name=None):
     raise AttributeError(attr)
 
 
+def __getattribute__(self, name):
+    if name in _COMPAT_ATTRS:
+        return getattr(_engine_core, name)
+    return object.__getattribute__(self, name)
+
+
 def __setattr__(self, name, value):
     if name in _COMPAT_ATTRS:
         setattr(_engine_core, name, value)
@@ -119,7 +125,8 @@ def __setattr__(self, name, value):
 if _engine_core is not None:
     sys.modules[__name__].__class__ = type(
         "TaggingCoreShimModule", (type(sys.modules[__name__]),),
-        {"__setattr__": __setattr__, "__getattr__": __getattr__})
+        {"__setattr__": __setattr__, "__getattr__": __getattr__,
+         "__getattribute__": __getattribute__})
 
 __all__ = [
     "AUTO_BATCH_GRID",
@@ -442,7 +449,7 @@ def _write_tag_outcome(
         tag_result, tagger, settings['ENABLE_SOLO_LIMIT']
     )
     tag_result.tags = final_tags
-    tag_result.series_tags = tuple(sorted(list(all_series_tags)))
+    tag_result.series_tags = tuple(sorted(all_series_tags))
 
     formatted_tags = format_tags(tag_result, settings['CONVERT_UNDERSCORE'])
 
