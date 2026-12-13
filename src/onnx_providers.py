@@ -46,6 +46,21 @@ GPU_RUNTIME_DIRNAME = "gpu_runtime"
 _MANIFEST_NAME = "manifest.json"
 
 CPU_ONLY: list[str] = ["CPUExecutionProvider"]
+
+# 自動値（バッチ・ワーカー数）の分類で GPU 系に数える provider。
+# DirectML 等の将来の provider 追加時にも自動値が CPU 扱いへ落ちないよう、
+# 分類だけを先に持つ（provider 自体の追加は本仕様の対象外）。
+GPU_PROVIDER_NAMES = frozenset({
+    "CUDAExecutionProvider",
+    "DmlExecutionProvider",
+    "TensorRTExecutionProvider",
+    "TensorrtExecutionProvider",
+})
+
+
+def classify_provider(provider_name: str) -> str:
+    """実効 provider 名を自動値用の分類（"gpu" / "cpu"）へ寄せる。"""
+    return "gpu" if provider_name in GPU_PROVIDER_NAMES else "cpu"
 CUDA_THEN_CPU: list[str] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 _VALID_DEVICES = ("auto", "cpu", "cuda")

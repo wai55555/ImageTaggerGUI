@@ -432,14 +432,19 @@ class DownloaderWorker(QObject):
     def _mark_model_as_unverified(self):
         """REQ-E6(b): 不完全の疑いがあるファイルを含むモデルの verified を取り消す。"""
         try:
-            update_model_verification_status(self.model_id, False, self.get_string)
-            write_debug_log(f"DownloaderWorker: cleared the verified flag for '{self.model_id}' because a downloaded file could not be proven complete.")
+            if update_model_verification_status(self.model_id, False, self.get_string):
+                write_debug_log(f"DownloaderWorker: cleared the verified flag for '{self.model_id}' because a downloaded file could not be proven complete.")
+            else:
+                write_debug_log(f"DownloaderWorker: failed to clear the verified flag for '{self.model_id}' (save_config returned False).")
         except Exception as e:
             write_debug_log(f"DownloaderWorker: failed to clear the verified flag for '{self.model_id}': {e}")
 
     def _mark_model_as_verified(self):
         try:
-            update_model_verification_status(self.model_id, True, self.get_string)
+            if not update_model_verification_status(self.model_id, True, self.get_string):
+                self.log_message.emit(self.get_string("Workers", "DownloaderWorker_ModelVerified_Fail"), "red")
+                write_debug_log(str(self.get_string("Workers", "DownloaderWorker_ModelVerified_Fail_Debug", e="save_config returned False")), self.get_string)
+                return
             self.log_message.emit(self.get_string("Workers", "DownloaderWorker_ModelVerified_Success"), "green")
             write_debug_log(str(self.get_string("Workers", "DownloaderWorker_ModelVerified_Success_Debug")), self.get_string)
 
@@ -862,8 +867,11 @@ class TaggerThreadWorker(QObject):
 
     def _mark_model_as_unverified(self):
         try:
-            update_model_verification_status(self._settings.model.model_id, False, self.get_string)
-            self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_ModelUnverified"), "orange")
+            if update_model_verification_status(self._settings.model.model_id, False, self.get_string):
+                self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_ModelUnverified"), "orange")
+            else:
+                # 保存失敗時は成功扱いにせず、設定を更新できなかったことを表示する。
+                self.log_message.emit(self.get_string("ConfigUtils", "ModelVerification_Update_Failed_Debug", e="save_config returned False"), "red")
             self.model_status_changed.emit()
         except Exception as e:
             write_debug_log(str(f"Debug: Failed to save model unverified status: {e}"), self.get_string)
@@ -908,9 +916,16 @@ class TaggerThreadWorker(QObject):
                                 else "TaggerThreadWorker_Provider_Cpu"),
                 "green" if on_gpu else "black")
 
-            # Whichever model is tagging, tag translations are looked up against PixAI's
-            # selected_tags.csv - grab it here if a previous run never pulled it in.
-            ensure_pixai_tags_csv(self.get_string, self.log_message.emit, self.is_stopped)
+            # 非対応モデルの理由表示・未検証化は、画像0件でもここで行う（列挙前）。
+            # 非対応時は共有タグCSVの取得も行わない。
+            _unsupported_reason = getattr(tagger, "unsupported_reason", None)
+            if _unsupported_reason:
+                self.log_message.emit(str(_unsupported_reason), "orange")
+                self._mark_model_as_unverified()
+            else:
+                # Whichever model is tagging, tag translations are looked up against PixAI's
+                # selected_tags.csv - grab it here if a previous run never pulled it in.
+                ensure_pixai_tags_csv(self.get_string, self.log_message.emit, self.is_stopped)
 
             input_dir = Path(settings_dict['INPUT_DIR'])
             image_paths = get_image_paths_recursive(input_dir)
@@ -930,18 +945,26 @@ class TaggerThreadWorker(QObject):
                 write_debug_log(str(self.get_string("Workers", "TaggerThreadWorker_Core_Log", message=message)), self.get_string)
                 self.log_message.emit(message, color)
 
-            changed_files = process_image_loop(
-                tagger=tagger,
-                image_paths=image_paths,
-                settings=settings_dict,
-                decision_resolver=self._decision_requester,
-                log_gui=log_to_gui,
-                stop_checker=self.is_stopped,
-                get_string=self.get_string,
-                progress_cb=self.progress_update.emit,
-                failed_paths=failed,
-                changes_out=changed_files,
-            )
+            try:
+                changed_files = process_image_loop(
+                    tagger=tagger,
+                    image_paths=image_paths,
+                    settings=settings_dict,
+                    decision_resolver=self._decision_requester,
+                    log_gui=log_to_gui,
+                    stop_checker=self.is_stopped,
+                    get_string=self.get_string,
+                    progress_cb=self.progress_update.emit,
+                    failed_paths=failed,
+                    changes_out=changed_files,
+                )
+            finally:
+                # 実行中に後追いで非対応化された場合（生成対象外入力の初回失敗等）は
+                # ループ終了後に理由表示と未検証化を行う。致命的例外時もここで拾う。
+                _late_reason = getattr(tagger, "unsupported_reason", None)
+                if _late_reason and not _unsupported_reason:
+                    self.log_message.emit(str(_late_reason), "orange")
+                    self._mark_model_as_unverified()
             self.batch_completed.emit(changed_files)
             completion_emitted = True
             self.batch_failed.emit(failed)
@@ -1000,8 +1023,10 @@ class CaptionerThreadWorker(QObject):
 
     def _mark_model_as_unverified(self):
         try:
-            update_model_verification_status(self._settings.model.model_id, False, self.get_string)
-            self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_ModelUnverified"), "orange")
+            if update_model_verification_status(self._settings.model.model_id, False, self.get_string):
+                self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_ModelUnverified"), "orange")
+            else:
+                self.log_message.emit(self.get_string("ConfigUtils", "ModelVerification_Update_Failed_Debug", e="save_config returned False"), "red")
             self.model_status_changed.emit()
         except Exception as e:
             write_debug_log(str(f"Debug: Failed to save model unverified status: {e}"), self.get_string)

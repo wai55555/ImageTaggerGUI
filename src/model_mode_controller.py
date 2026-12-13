@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Qt
 
 import app_settings
-from utils import write_debug_log
+import tagging_core
 from model_registry import ModelEntry, config_mapping
+from utils import write_debug_log
 
 if TYPE_CHECKING:
     from main_window import MainWindow
@@ -57,35 +58,16 @@ class ModelModeController:
         # retry budget and the UI/grid refresh all live in MainWindow.
         self.mw._refresh_shared_tag_translation_map()
 
-    # Fallback per-category defaults when a model_config.json doesn't spell them out.
-    # character の既定は app_settings.DEFAULT_CHARACTER_THRESHOLD が単一の正本
-    # （REQ-D4 / R18-4）。
-    _FALLBACK_THRESHOLDS = {"general": 0.40,
-                            "character": app_settings.DEFAULT_CHARACTER_THRESHOLD,
-                            "rating": 0.50,
-                            "copyright": 0.50, "style": 0.50, "artist": 0.50, "meta": 0.50,
-                            "model": 0.50, "quality": 0.50, "year": 0.50}
-    _FALLBACK_LIMITS = {"general": 55, "character": 1, "rating": 0, "copyright": 0, "style": 0,
-                        "artist": 0, "meta": 0, "model": 0, "quality": 0, "year": 0}
+    # フォールバック表の正本は tagging_core の純粋関数側に置く（二重保持を解消）。
+    _FALLBACK_THRESHOLDS = tagging_core._FALLBACK_THRESHOLDS
+    _FALLBACK_LIMITS = tagging_core._FALLBACK_LIMITS
 
     def _model_default_threshold(self, ui_cfg: dict, category: str) -> float:
-        explicit = ui_cfg.get("default_thresholds", {}).get(category)
-        if explicit is not None:
-            return float(explicit)
-        if category == "general":
-            return float(ui_cfg.get("default_threshold", self._FALLBACK_THRESHOLDS["general"]))
-        if category == "character":
-            return float(ui_cfg.get("default_character_threshold",
-                                    ui_cfg.get("default_threshold", self._FALLBACK_THRESHOLDS["character"])))
-        # rating / copyright / style / artist / meta / model / quality / year: use the model's
-        # own default_threshold so "set the model to X everywhere" is a one-value change.
-        return float(ui_cfg.get("default_threshold", self._FALLBACK_THRESHOLDS.get(category, 0.50)))
+        # シード規則の正本は tagging_core の純粋関数（計測スクリプトと共有する）。
+        return tagging_core.model_default_threshold(ui_cfg, category)
 
     def _model_default_limit(self, ui_cfg: dict, category: str) -> int:
-        explicit = ui_cfg.get("default_limits", {}).get(category)
-        if explicit is not None:
-            return int(explicit)
-        return int(self._FALLBACK_LIMITS.get(category, 0))
+        return tagging_core.model_default_limit(ui_cfg, category)
 
     def _apply_threshold_defaults(self, entry: ModelEntry) -> None:
         """Seed each category this model produces with its recommended threshold / max-tag
