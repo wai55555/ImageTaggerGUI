@@ -802,7 +802,7 @@ class OnnxTagger:
         log_dbg(self.get_string("TaggerCore", "Loaded_Tags_Count", count=len(self.tags), tags_path=tags_path.name))
 
         inputs: list[Any] = list(self.session.get_inputs()) # type: ignore
-        self.input_name = inputs[0].name
+        self.input_name = inputs[0].name if inputs else ""
 
         outputs: list[Any] = list(self.session.get_outputs()) # type: ignore
         output_names: list[str] = [output.name for output in outputs]
@@ -1219,7 +1219,12 @@ class OnnxTagger:
         if fixed_batch is not None and fixed_batch > 64:
             return "主入力の固定バッチ次元が64を超えています"
 
+        main_name = str(getattr(main, "name", ""))
         for name in generated:
+            if name == main_name:
+                return "追加入力名が主入力名と一致します"
+            if name != "padding_mask":
+                return "コードが生成できない追加入力が指定されています"
             if name not in names:
                 return "生成する追加入力がセッション入力にありません"
             extra = inputs[names.index(name)]
@@ -1695,6 +1700,7 @@ def _write_tag_outcome(
     relative_path,
     core_log_gui,
     _get_string_internal,
+    on_written=None,
 ) -> ItemOutcome:
     """推論結果1件分の書込側処理（直列経路とパイプライン経路で共有）。
 
@@ -1793,6 +1799,9 @@ def _write_tag_outcome(
     change = FileChange(
         path=output_path, previous_content=previous_content,
         new_content=new_content, was_append=will_append, added_tags=added_tags)
+    if on_written is not None:
+        # ログより先に呼び出し側へ確定させる（ログ例外で Undo を失わない）。
+        on_written(change)
     # 個々の追記／出力成功は debug log のみ。件数は末尾サマリで GUI へ（issue #10）。
     if will_append:
         log_dbg(_get_string_internal("TaggerCore", "Log_Appended", current_index_str=current_index_str, count=len(added_tags), file_name=output_path.name))
@@ -1840,6 +1849,16 @@ class _PipelineFixedFailure(Exception):
         self.cause = cause
 
 
+class _PipelineUnsupportedNow(Exception):
+    """生成対象外入力のまま初回推論も失敗し、後発で非対応化する内部シグナル。"""
+
+    def __init__(self, batch_indices, cause, reason):
+        super().__init__(reason)
+        self.batch_indices = list(batch_indices)
+        self.cause = cause
+        self.reason = reason
+
+
 class _TaggingPipeline:
     """タグ付けパイプラインのコーディネータ（単一ワーカースレッドで動く）。
 
@@ -1885,6 +1904,8 @@ class _TaggingPipeline:
         self.first_submit_at: float | None = None
         self.last_collect_at: float | None = None
         self.stop_logged = False
+        self._any_inference_success = False
+        self._accounted_written: set[int] = set()
         self.inference_disabled_reason = unsupported_reason
         self.fixed_dim = getattr(tagger, "input_batch_dim", None)
         if not isinstance(self.fixed_dim, int) or isinstance(self.fixed_dim, bool) or self.fixed_dim <= 0:
@@ -1976,6 +1997,7 @@ class _TaggingPipeline:
 
     # --- 最終処分 ---------------------------------------------------------
     def _finalize_disposition(self, idx: int, *, emit_progress: bool = True) -> None:
+        self.answered_single.discard(idx)
         kind, ctx, payload = self.dispositions.pop(idx)
         current_index_str = self._index_str(ctx)
         if kind == "duplicate":
@@ -2019,12 +2041,14 @@ class _TaggingPipeline:
             self._emit_progress(self.head)
 
     def _finalize_write_outcome(self, idx: int, outcome: ItemOutcome, *, emit_progress: bool = True) -> None:
+        self.answered_single.discard(idx)
         ctx = self.contexts[idx]
-        if outcome.kind == _OUTCOME_WRITTEN:
+        if outcome.kind == _OUTCOME_WRITTEN and idx not in self._accounted_written:
             self.result.written += 1
             self.result.changes.append(outcome.change)
             if self.changes_out is not None:
                 self.changes_out.append(outcome.change)
+            self._accounted_written.add(idx)
         elif outcome.kind == _OUTCOME_UNCHANGED:
             self.result.unchanged += 1
         elif outcome.kind == _OUTCOME_ERROR:
@@ -2033,6 +2057,14 @@ class _TaggingPipeline:
         self.head = idx + 1
         if emit_progress:
             self._emit_progress(self.head)
+
+    def _on_written_account(self, idx: int, change) -> None:
+        # 書込直後（成功ログ・進捗より先）に Undo 情報とカウンタを確定させる。
+        self.result.written += 1
+        self.result.changes.append(change)
+        if self.changes_out is not None:
+            self.changes_out.append(change)
+        self._accounted_written.add(idx)
 
     def _write_item(self, idx: int, tag_result) -> ItemOutcome:
         ctx = self.contexts[idx]
@@ -2044,6 +2076,7 @@ class _TaggingPipeline:
                 mode=ctx.mode, current_index_str=self._index_str(ctx),
                 relative_path=ctx.relative_path, core_log_gui=self._log_gui,
                 _get_string_internal=self.get_string_fn,
+                on_written=lambda change: self._on_written_account(idx, change),
             )
         finally:
             if self.stats is not None:
@@ -2217,6 +2250,17 @@ class _TaggingPipeline:
                     self._add_prep_stats(_item)
                 raise _PipelineFixedFailure(batch, e) from e
             if len(batch) == 1:
+                if (not self._any_inference_success
+                        and getattr(self.tagger, "_has_unconfigured_session_inputs", False)):
+                    reason = "生成対象外の必須セッション入力があり推論できません"
+                    if getattr(self.tagger, "unsupported_reason", None) is None:
+                        try:
+                            self.tagger.unsupported_reason = reason
+                        except Exception:
+                            pass
+                    if self.stats is not None:
+                        self.stats['final_cap'] = 0
+                    raise _PipelineUnsupportedNow(batch, e, reason) from e
                 idx = batch[0]
                 self.dispositions[idx] = ("error", self.contexts[idx], {"cause": e, "prep": items[0]})
                 return
@@ -2239,6 +2283,7 @@ class _TaggingPipeline:
             return
 
         # 成功: 書込と最終処分を入力順に行う。途中の保持分も順に処分する。
+        self._any_inference_success = True
         for _item in items:
             self._add_prep_stats(_item)
         outcomes = {idx: results[pos] for pos, idx in enumerate(batch)}
@@ -2314,38 +2359,47 @@ class _TaggingPipeline:
 
     # --- 致命的例外時の後片付け ---------------------------------------------
     def _fatal_cleanup(self) -> None:
-        """保持分を会計してから例外を伝播する（呼び出し側の wrapper が使う）。"""
-        # 推論済み（準備済み成功分）があれば書き切る。
-        self._collect_done()
-        batch = self._collect_batch()
-        if batch:
-            try:
-                self._attempt_infer(batch)
-            except Exception as flush_error:
-                log_dbg(f"onnx pipeline: fatal cleanup flush failed: {type(flush_error).__name__}: {flush_error}")
-        while self.head < self.total and self.head in self.dispositions:
-            self._finalize_disposition(self.head, emit_progress=False)
-        while self.head < self.total and self.head in self.contexts:
-            ctx = self.contexts[self.head]
-            if self.head in self.prepared:
-                self._add_prep_stats(self.prepared.pop(self.head))
-            self._release_reservation(self.head)
+        """保持分を入力順に会計してから例外を伝播する（wrapper が使う）。
+
+        新規の推論は始めない。推論済みで書き切る途中のバッチの残りも、
+        未推論の適格件も failed へ寄せるだけに留める。現在 index の
+        failed 計上は適格判定側で行い済みのため、ここでは二重に数えない。
+        未到達（PENDING）分には触れない。
+        """
+        while self.head < self.total and (
+                self.head in self.dispositions or self.head in self.contexts):
+            idx = self.head
+            if idx in self._accounted_written:
+                # 書込直後に計上済み（ログ例外等で中断した件）。二重計上しない。
+                self.head = idx + 1
+                continue
+            if idx in self.dispositions:
+                self._finalize_disposition(idx, emit_progress=False)
+                continue
+            ctx = self.contexts[idx]
+            if idx in self.prepared:
+                self._add_prep_stats(self.prepared.pop(idx))
+            self._release_reservation(idx)
             self.result.errors += 1
             self._mark_failed(ctx.image_path)
-            self.head += 1
+            self.head = idx + 1
 
     # --- メインループ -------------------------------------------------------
     def run(self) -> list:
+        _fatal = False
         try:
             self._run_loop()
         except _PipelineStop:
             self._emit_stop_once()
             self._sweep_stop()
+        except BaseException:
+            _fatal = True
+            raise
         finally:
             if self.executor is not None:
                 # 停止・致命的例外では未実行 future を捨てる。正常終了時は全て完了済み。
                 stopped = self.result.stopped_at is not None
-                self.executor.shutdown(wait=True, cancel_futures=stopped)
+                self.executor.shutdown(wait=True, cancel_futures=stopped or _fatal)
                 self.executor = None
             if self.stats is not None and self.first_submit_at is not None and self.last_collect_at is not None:
                 self.stats['preprocess_wall_s'] = max(
@@ -2368,6 +2422,10 @@ class _TaggingPipeline:
                     continue
                 if self.ask_pending is not None:
                     break
+                if self.answered_single:
+                    # ASK 回答済み件は即時 flush する。後続の適格判定（停止チェックを
+                    # 伴う）へ進む前に、この1件の推論・書込を終える。
+                    break
                 if self.elig_ptr >= self.total:
                     break
                 if self.elig_ptr - self.head >= self.gap_cap:
@@ -2380,10 +2438,8 @@ class _TaggingPipeline:
                 try:
                     outcome = self._eligibility(idx)
                 except Exception:
-                    # 現在 index は未最終処分の場合だけ failed へ入れる。
-                    self.result.errors += 1
-                    self._mark_failed(self.image_paths[idx])
-                    self.head = idx + 1
+                    # 現在 index の failed 計上は後片付けで入力順に行う
+                    # （ここで入れると先行件より前に並んで順序が壊れる）。
                     raise
                 self.elig_ptr += 1
                 if outcome == "ask":
@@ -2434,6 +2490,52 @@ class _TaggingPipeline:
             break
 
 
+def _pipeline_errorize_remaining(pipeline, batch_indices, cause, disabled_reason) -> None:
+    """固定バッチ失敗・後発非対応化の残り処理。
+
+    対象バッチと残りの適格分を推論なしで error 化して会計を閉じる。
+    適格判定は最後まで通常どおり行い（重複・既存SKIPは skipped）、
+    ASK 対象分はダイアログを出さず error とする。
+    """
+    pipeline.inference_disabled_reason = disabled_reason
+    for idx in batch_indices:
+        if idx >= pipeline.head and idx not in pipeline.dispositions:
+            prep = pipeline.prepared.pop(idx, None)
+            pipeline.dispositions[idx] = (
+                "error", pipeline.contexts[idx], {"cause": cause, "prep": prep})
+    for idx in list(pipeline.futures):
+        pipeline.futures.pop(idx)
+    for idx in list(pipeline.pending_submit):
+        pipeline.pending_submit.remove(idx)
+    for idx in list(pipeline.prepared):
+        prep = pipeline.prepared.pop(idx)
+        pipeline.dispositions[idx] = (
+            "error", pipeline.contexts[idx], {"cause": cause, "prep": prep})
+    for idx in list(pipeline.contexts):
+        if idx >= pipeline.head and idx not in pipeline.dispositions:
+            pipeline.dispositions[idx] = (
+                "error", pipeline.contexts[idx], {"cause": cause, "prep": None})
+    pipeline.answered_single.clear()
+    pipeline.ask_pending = None
+    while pipeline.head < pipeline.total and pipeline.head in pipeline.dispositions:
+        pipeline._finalize_disposition(pipeline.head)
+    while pipeline.elig_ptr < pipeline.total:
+        idx = pipeline.elig_ptr
+        outcome = pipeline._eligibility(idx)
+        pipeline.elig_ptr += 1
+        if outcome == "ask":
+            pipeline.ask_pending = None
+            pipeline.dispositions[idx] = (
+                "error", pipeline.contexts[idx], {"cause": cause, "prep": None})
+        if idx in pipeline.dispositions and pipeline.head == idx:
+            pipeline._finalize_disposition(idx)
+    while pipeline.head < pipeline.total and pipeline.head in pipeline.dispositions:
+        pipeline._finalize_disposition(pipeline.head)
+    if pipeline.executor is not None:
+        pipeline.executor.shutdown(wait=True, cancel_futures=True)
+        pipeline.executor = None
+
+
 def _run_tagging_pipeline(
     *,
     tagger,
@@ -2462,48 +2564,13 @@ def _run_tagging_pipeline(
         pipeline.run()
         return pipeline.result
     except _PipelineFixedFailure as fixed:
-        # 固定バッチ失敗: そのバッチと残りの適格分を推論なしで error 化して会計を閉じる。
-        pipeline.inference_disabled_reason = str(fixed.cause)
-        for idx in fixed.batch_indices:
-            if idx >= pipeline.head and idx not in pipeline.dispositions:
-                prep = pipeline.prepared.pop(idx, None)
-                pipeline.dispositions[idx] = (
-                    "error", pipeline.contexts[idx], {"cause": fixed.cause, "prep": prep})
-        # 実行中・準備済みの残りは破棄し、error として列挙し直す。
-        for idx in list(pipeline.futures):
-            pipeline.futures.pop(idx)
-        for idx in list(pipeline.pending_submit):
-            pipeline.pending_submit.remove(idx)
-        for idx in list(pipeline.prepared):
-            prep = pipeline.prepared.pop(idx)
-            pipeline.dispositions[idx] = (
-                "error", pipeline.contexts[idx], {"cause": fixed.cause, "prep": prep})
-        # 適格判定済みで未投入のものも error として保持分へ回す。
-        for idx in list(pipeline.contexts):
-            if idx >= pipeline.head and idx not in pipeline.dispositions:
-                pipeline.dispositions[idx] = (
-                    "error", pipeline.contexts[idx], {"cause": fixed.cause, "prep": None})
-        pipeline.answered_single.clear()
-        pipeline.ask_pending = None
-        while pipeline.head < pipeline.total and pipeline.head in pipeline.dispositions:
-            pipeline._finalize_disposition(pipeline.head)
-        # 未到達分は適格判定だけを行って error/skipped に寄せる。
-        while pipeline.elig_ptr < pipeline.total:
-            idx = pipeline.elig_ptr
-            outcome = pipeline._eligibility(idx)
-            pipeline.elig_ptr += 1
-            if outcome == "ask":
-                # 非対応・固定失敗時はダイアログを出さず error とする。
-                pipeline.ask_pending = None
-                pipeline.dispositions[idx] = (
-                    "error", pipeline.contexts[idx], {"cause": fixed.cause, "prep": None})
-            if idx in pipeline.dispositions and pipeline.head == idx:
-                pipeline._finalize_disposition(idx)
-        while pipeline.head < pipeline.total and pipeline.head in pipeline.dispositions:
-            pipeline._finalize_disposition(pipeline.head)
-        if pipeline.executor is not None:
-            pipeline.executor.shutdown(wait=True, cancel_futures=True)
-            pipeline.executor = None
+        # 固定バッチ失敗: そのバッチと残りの適格分を推論なしで error 化する。
+        _pipeline_errorize_remaining(pipeline, fixed.batch_indices, fixed.cause, str(fixed.cause))
+        return pipeline.result
+    except _PipelineUnsupportedNow as unsupported_now:
+        # 後発非対応化: 先行失敗件は通常の推論errorとして残し、残りを一括error化する。
+        _pipeline_errorize_remaining(
+            pipeline, unsupported_now.batch_indices, unsupported_now.cause, unsupported_now.reason)
         return pipeline.result
     except BaseException:
         # 致命的例外: 保持分を会計してから伝播する（サマリは出さない）。
@@ -2797,7 +2864,19 @@ def main(decision_resolver: Callable[[Path], OverwriteDecision] | None = None, l
 
     core_log_gui(_get_string_internal("TaggerCore", "Total_Image_Files_Found", count=len(image_paths)), "blue")
     
-    process_image_loop(tagger, settings_dict, image_paths, decision_resolver, log_gui, stop_checker, _get_string_internal)
+    try:
+        process_image_loop(tagger, settings_dict, image_paths, decision_resolver, log_gui, stop_checker, _get_string_internal)
+    finally:
+        # 実行中に後発非対応化された場合の理由表示・未検証化（致命的例外時も含む）。
+        # 推論未実施で非対応化しなかった場合は行わない。
+        _late_reason = getattr(tagger, "unsupported_reason", None)
+        if _late_reason and not _unsupported_reason:
+            core_log_gui(str(_late_reason), "orange")
+            try:
+                from app_settings import update_model_verification_status
+                update_model_verification_status(app_settings.model.model_id, False, _get_string_internal)
+            except Exception as e:
+                log_dbg(f"main: late unsupported unverified update failed: {e}")
 
     end_time = perf_counter()
     log_dbg(_get_string_internal("TaggerCore", "Total_Processing_Time", time=f"{end_time - start_time:.2f}"))

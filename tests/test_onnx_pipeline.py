@@ -671,6 +671,13 @@ def test_pipeline_shape_detection_padding_mask_and_extras():
     assert tagger._detect_pipeline_shape([main, bad_dtype]) is not None
     # 生成する追加入力がセッションに無い。
     assert tagger._detect_pipeline_shape([main]) is not None
+    # コードが生成できない追加入力名（padding_mask以外）はセッションにあっても非対応。
+    tagger2 = _bare_tagger(input_size=16, extra_inputs=("some_extra",))
+    some_extra = _fake_input("some_extra", ["N", 16, 16], dtype="tensor(bool)")
+    assert tagger2._detect_pipeline_shape([main, some_extra]) is not None
+    # 主入力名と同一の追加入力名も非対応。
+    tagger3 = _bare_tagger(input_size=16, extra_inputs=("input",))
+    assert tagger3._detect_pipeline_shape([main]) is not None
     # 追加入力の固定バッチが主入力の動的と合わない。
     fixed_mask = _fake_input("padding_mask", [4, 16, 16], dtype="tensor(bool)")
     assert tagger._detect_pipeline_shape([main, fixed_mask]) is not None
@@ -738,3 +745,197 @@ def test_infer_prepared_rejects_bad_shape():
     tagger2 = _bare_session_tagger(np.zeros((3,), dtype=np.float32))
     with pytest.raises(ValueError):
         tagger2.infer_prepared([_prep(0)])
+
+
+# ---------------------------------------------------------------------------
+# 修正指示対応: 後発非対応化 / ASK中停止 / 停止残件会計 / 致命的例外 / ログ例外
+# ---------------------------------------------------------------------------
+
+def test_late_unsupported_after_first_inference_failures(tmp_path):
+    paths = _images(tmp_path, 4)
+    tagger = _FakePipelineTagger(fail_infer_predicate=lambda idxs: True)
+    tagger._has_unconfigured_session_inputs = True
+    out = _run(tagger, _settings(tmp_path, batch=2, workers=1), paths)
+    assert tagger.unsupported_reason  # 後発で設定される
+    assert out.stats['final_cap'] == 0
+    assert out.changes == []
+    assert out.failed == paths
+    # 先行失敗件は通常の推論errorとして残り、残りは推論なしでerror化される。
+    assert out.stats['inference_errors'] >= 1
+
+
+def test_no_late_unsupported_after_a_successful_inference(tmp_path):
+    paths = _images(tmp_path, 3)
+    tagger = _FakePipelineTagger(fail_infer_predicate=lambda idxs: idxs == (2,))
+    tagger._has_unconfigured_session_inputs = True
+    out = _run(tagger, _settings(tmp_path, batch=1, workers=1), paths)
+    assert tagger.unsupported_reason is None
+    assert out.failed == [paths[2]]
+    assert len(out.changes) == 2
+
+
+def test_ask_answer_after_stop_during_dialog_still_processes_that_item(tmp_path):
+    paths = _images(tmp_path, 3)
+    existing_txt = Path(str(paths[1])[:-3] + "txt")
+    existing_txt.write_text("old", encoding="utf-8")
+    tagger = _FakePipelineTagger()
+    state = {"stop": False}
+
+    def resolver(path):
+        state["stop"] = True  # ダイアログ表示中に停止が入る
+        return OverwriteDecision.OVERWRITE
+
+    out = _run(tagger, _settings(tmp_path, mode=ExistingFileMode.ASK, batch=2),
+               paths, resolver=resolver, stop_checker=lambda: state["stop"])
+    # 回答した1件は処理され、後続は停止残件として failed になる。
+    assert existing_txt.read_text(encoding="utf-8") == "tag1"
+    assert len(out.changes) == 2
+    assert out.failed == [paths[2]]
+
+
+def test_stop_accounting_with_duplicate_outputs(tmp_path):
+    p0 = tmp_path / "img_0.png"
+    p1 = tmp_path / "img_0.jpg"  # p0 と同じ img_0.txt を共有する重複
+    p2 = tmp_path / "img_2.png"
+    p3 = tmp_path / "img_3.png"
+    for p in (p0, p1, p2, p3):
+        p.write_bytes(b"x")
+    tagger = _FakePipelineTagger()
+    out = _run(tagger, _settings(tmp_path, batch=2), [p0, p1, p2, p3],
+               stop_checker=lambda: True)
+    # 書けた0 + skipped(重複1) + errors(3) == total 4。二重計上なし。
+    assert out.changes == []
+    assert out.failed == [p0, p2, p3]
+    assert not (tmp_path / "img_0.txt").exists()
+
+
+def test_stop_before_any_submit_prepares_nothing(tmp_path):
+    paths = _images(tmp_path, 3)
+    tagger = _FakePipelineTagger()
+    out = _run(tagger, _settings(tmp_path, batch=2), paths, stop_checker=lambda: True)
+    assert tagger.prepare_started == 0
+    assert tagger.infer_calls == []
+    assert out.failed == paths
+
+
+def test_checkpoint_before_inference_prevents_infer(tmp_path):
+    paths = _images(tmp_path, 2)
+    state = {"stop": False}
+    tagger = _FakePipelineTagger(delays={0: 0.15, 1: 0.15})
+    orig_prepare = tagger.prepare_one
+
+    def prepare_then_stop(path):
+        item = orig_prepare(path)
+        if Path(path).stem.endswith("_0"):
+            state["stop"] = True
+        return item
+
+    tagger.prepare_one = prepare_then_stop
+    out = _run(tagger, _settings(tmp_path, batch=2, workers=2), paths,
+               stop_checker=lambda: state["stop"])
+    assert tagger.infer_calls == []
+    assert out.failed == paths
+
+
+def test_fatal_eligibility_accounts_prior_items_without_new_inference(tmp_path):
+    inside = tmp_path / "in"
+    inside.mkdir()
+    p0 = inside / "img_0.png"
+    p1 = inside / "img_1.png"
+    p_out = tmp_path / "outside_2.png"  # INPUT_DIR 外で relative_to が落ちる
+    p3 = inside / "img_3.png"
+    for p in (p0, p1, p_out, p3):
+        p.write_bytes(b"x")
+    tagger = _FakePipelineTagger(delays={0: 0.2, 1: 0.2})
+    failed: list[Path] = []
+    changes_out: list = []
+    with pytest.raises(ValueError):
+        tagging_core.process_image_loop(
+            tagger, _settings(inside, batch=4, workers=2), [p0, p1, p_out, p3],
+            decision_resolver=None, log_gui=None, stop_checker=None, get_string=None,
+            progress_cb=None, failed_paths=failed, changes_out=changes_out, stats={},
+        )
+    # 推論は始めない（ infer_calls は空 ）。
+    assert tagger.infer_calls == []
+    assert changes_out == []
+    # 現在indexと先行適格件は入力順に failed。後続PENDINGは入れない。
+    assert failed == [p0, p1, p_out]
+
+
+def test_progress_exception_keeps_written_change_and_no_double_count(tmp_path):
+    paths = _images(tmp_path, 2)
+    tagger = _FakePipelineTagger()
+    failed: list[Path] = []
+    changes_out: list = []
+
+    def bad_progress(done, total):
+        raise RuntimeError("progress boom")
+
+    with pytest.raises(RuntimeError):
+        tagging_core.process_image_loop(
+            tagger, _settings(tmp_path, batch=2), paths,
+            decision_resolver=None, log_gui=None, stop_checker=None, get_string=None,
+            progress_cb=bad_progress, failed_paths=failed, changes_out=changes_out, stats={},
+        )
+    # 書き切った分の Undo 情報は残り、書けた画像は failed に入らない。
+    assert len(changes_out) >= 1
+    assert paths[0] not in failed
+    assert Path(str(paths[0])[:-3] + "txt").exists()
+
+
+def test_partial_flush_when_window_full_with_errors(tmp_path):
+    paths = _images(tmp_path, 6)
+    tagger = _FakePipelineTagger(fail_prep={1, 2, 3})
+    out = _run(tagger, _settings(tmp_path, batch=2, workers=1), paths)
+    # ウィンドウ満杯＋エラー保持分がある中でも成功分は書き切れる。
+    assert [c.path.name for c in out.changes] == ["img_0.txt", "img_4.txt", "img_5.txt"]
+    assert out.failed == [paths[1], paths[2], paths[3]]
+
+
+def test_all_zero_limits_empty_result_is_success(tmp_path):
+    paths = _images(tmp_path, 1)
+    tagger = _FakePipelineTagger()
+    tagger.infer_prepared = lambda items, thresholds=None, max_tags=None, stats=None: [TagResult(tags=[])]
+    settings = _settings(tmp_path, batch=2)
+    settings['MAX_TAGS_PER_CATEGORY'] = {TagCategory.GENERAL: 0}
+    out = _run(tagger, settings, paths)
+    assert out.failed == []
+    assert len(out.changes) == 1
+    assert Path(str(paths[0])[:-3] + "txt").read_text(encoding="utf-8") == ""
+
+
+def test_solo_rule_applied_on_pipeline_path(tmp_path):
+    paths = _images(tmp_path, 1)
+    tagger = _FakePipelineTagger()
+    tagger.tag_meta_lookup = {
+        "char_a": SimpleNamespace(ips=["series_x"]),
+        "char_b": SimpleNamespace(ips=[]),
+    }
+
+    def infer(items, thresholds=None, max_tags=None, stats=None):
+        return [TagResult(tags=[
+            TagPrediction(name="char_b", score=0.8, category=TagCategory.CHARACTER),
+            TagPrediction(name="char_a", score=0.9, category=TagCategory.CHARACTER),
+            TagPrediction(name="solo", score=0.95, category=TagCategory.GENERAL),
+        ])]
+
+    tagger.infer_prepared = infer
+    settings = _settings(tmp_path, batch=2)
+    settings['ENABLE_SOLO_LIMIT'] = True
+    out = _run(tagger, settings, paths)
+    assert len(out.changes) == 1
+    text = Path(str(paths[0])[:-3] + "txt").read_text(encoding="utf-8")
+    parts = {p.strip() for p in text.split(",")}
+    assert parts == {"solo", "char_a", "series_x"}
+
+
+def test_failed_paths_initial_entries_are_deduped(tmp_path):
+    paths = _images(tmp_path, 2)
+    tagger = _FakePipelineTagger(fail_load={1})
+    failed: list[Path] = [paths[1]]
+    tagging_core.process_image_loop(
+        tagger, _settings(tmp_path, batch=2), paths,
+        decision_resolver=None, log_gui=None, stop_checker=None, get_string=None,
+        progress_cb=None, failed_paths=failed, changes_out=[], stats={},
+    )
+    assert failed.count(paths[1]) == 1
