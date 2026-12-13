@@ -645,7 +645,9 @@ def test_seed_pure_function_matches_controller(tmp_path):
     for category in ui_cfg["categories"]:
         assert thresholds[category] == controller._model_default_threshold(ui_cfg, category)
         assert limits[category] == controller._model_default_limit(ui_cfg, category)
-    assert set(thresholds) == {"general", "character", "rating"}
+    # 既定形も遮断済みで返る（未宣言カテゴリは閾値1.1・上限0）。
+    assert thresholds["artist"] == 1.1 and limits["artist"] == 0
+    assert thresholds["general"] == 0.44
 
 
 def test_build_inference_config_unsupported_fields_fall_back():
@@ -994,7 +996,7 @@ def test_provider_classification_includes_tensorrt_real_name():
 
 def test_fixed_batch_model_also_emits_effective_debug_log(tmp_path, monkeypatch):
     lines: list[str] = []
-    monkeypatch.setattr(tagging_core, "log_dbg", lambda msg: lines.append(str(msg)))
+    monkeypatch.setattr("tagger_engine.core._log_fn", lambda msg: lines.append(str(msg)))
     paths = _images(tmp_path, 1)
     tagger = _FakePipelineTagger(fixed_dim=2)
     out = _run(tagger, _settings(tmp_path, batch=16, workers=2), paths)
@@ -1041,12 +1043,18 @@ def test_pipeline_accepts_string_onnx_threads(tmp_path):
 
 def test_unsupported_pipeline_uses_base_batch_one(tmp_path):
     tagger = _FakePipelineTagger()
-    settings = _settings(tmp_path, batch=16, workers=4)
+    from tagger_engine.pipeline import PipelineHooks
+    hooks = PipelineHooks(
+        output_path_for=lambda path: path.with_suffix(".txt"),
+        relative_path_for=lambda path: path.name,
+        exists_fn=lambda path: False,
+        write_fn=lambda ctx, result, account: ("written", None),
+    )
     pipeline = tagging_core._TaggingPipeline(
-        tagger=tagger, settings=settings, image_paths=[],
-        decision_resolver=None, log_gui=None, stop_checker=None, get_string=None,
-        progress_cb=None, failed_paths=[], changes_out=[], stats={},
-        unsupported_reason="some reason",
+        tagger=tagger, image_paths=[], thresholds=None, max_tags=None,
+        batch_setting=16, workers_setting=4, onnx_threads_setting=0,
+        hooks=hooks, progress_cb=None, stop_checker=None,
+        failed_paths=[], stats={}, unsupported_reason="some reason",
     )
     assert pipeline.base_batch == 1
     assert pipeline.gap_cap == 3
@@ -1119,10 +1127,18 @@ def test_stop_sweep_duplicate_accounting_invariant(tmp_path):
     for p in (p0, p1, p2, p3):
         p.write_bytes(b"x")
     tagger = _FakePipelineTagger()
+    from tagger_engine.pipeline import PipelineHooks
+    hooks = PipelineHooks(
+        output_path_for=lambda path: Path(str(path)[:-3] + "txt"),
+        relative_path_for=lambda path: Path(path.name),
+        exists_fn=lambda path: False,
+        write_fn=lambda ctx, result, account: ("written", None),
+        mode="overwrite",
+    )
     pipeline = tagging_core._TaggingPipeline(
-        tagger=tagger, settings=_settings(tmp_path, batch=2), image_paths=[p0, p1, p2, p3],
-        decision_resolver=None, log_gui=None, stop_checker=lambda: True, get_string=None,
-        progress_cb=None, failed_paths=[], changes_out=[], stats={},
+        tagger=tagger, image_paths=[p0, p1, p2, p3], thresholds=None, max_tags=None,
+        batch_setting=2, workers_setting=2, onnx_threads_setting=0, hooks=hooks,
+        progress_cb=None, stop_checker=lambda: True, failed_paths=[], stats={},
     )
     pipeline.run()
     result = pipeline.result
@@ -1324,13 +1340,14 @@ def test_prepare_one_truncated_image_is_load_error(tmp_path):
 
 def test_prepare_one_uses_long_path_conversion(tmp_path, monkeypatch):
     seen: list = []
-    orig = tagging_core.long_path_str
+    import tagger_engine.core as _engine_core
+    orig = _engine_core.long_path_str
 
     def recording(path):
         seen.append(str(path))
         return orig(path)
 
-    monkeypatch.setattr(tagging_core, "long_path_str", recording)
+    monkeypatch.setattr(_engine_core, "long_path_str", recording)
     tagger = _bare_tagger(input_size=16, extra_inputs=())
     tagger.inference_config = InferenceConfig(input_size=16, extra_inputs=())
     path = tmp_path / "x.png"

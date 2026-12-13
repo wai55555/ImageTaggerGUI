@@ -8,6 +8,8 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
+from tagger_engine.registry import normalize_hidden_onnx_value  # noqa: F401  (正本はエンジン側、互換再輸出)
+from tagger_engine.registry import DEFAULT_CHARACTER_THRESHOLD
 from text_io import atomic_write_text
 from utils import GetString, default_get_string_fallback, write_debug_log
 from vlm_profiles import DEFAULT_MAX_OUTPUT_TOKENS
@@ -41,7 +43,7 @@ DEFAULT_VLM_CONNECTION_ORDER = "gemini"
 # `_apply_threshold_defaults` が未編集カテゴリをモデル側既定で上書きするため
 # 実効値は常時 0.85 だった。現在の実効挙動を変えない側に倒し、参照箇所は
 # すべてこの定数から引く。general の 0.40 は全箇所一致しており対象外。
-DEFAULT_CHARACTER_THRESHOLD: float = 0.85
+# (DEFAULT_CHARACTER_THRESHOLD の正本は tagger_engine.registry。上で再輸出する。)
 
 def set_get_string_func(func: GetString):
     global _get_string
@@ -178,7 +180,7 @@ def parse_target_mode_setting(raw: str) -> str:
     return value if value in TARGET_MODES else "ALL"
 
 
-ONNX_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
+ONNX_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda", "directml")
 GPU_SETUP_PROMPT_STATES: tuple[str, ...] = ("ask", "dismissed")
 
 
@@ -215,33 +217,6 @@ def parse_update_check(raw: str) -> str:
     if value in _OFF_ALIASES:
         return "dismissed"
     return value if value in UPDATE_CHECK_STATES else "ask"
-
-
-def normalize_hidden_onnx_value(value, maximum: int) -> int:
-    """隠し設定（バッチサイズ／前処理ワーカー数）の共通正規化。
-
-    config.ini の文字列、settings_dict の数値、計測スクリプトの引数の全経路で
-    同じ規則を使う: 不正値・負値・小数は 0（自動）へフォールバックし、bool も
-    不正値として扱う。正の値は上限へクランプする。
-    """
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, float):
-        if not float(value).is_integer():
-            return 0
-        n = int(value)
-    elif isinstance(value, int):
-        n = value
-    elif isinstance(value, str):
-        try:
-            n = int(value.strip())
-        except (TypeError, ValueError):
-            return 0
-    else:
-        return 0
-    if n <= 0:
-        return 0
-    return min(n, int(maximum))
 
 
 def _parse_onnx_threads(raw: str) -> int:

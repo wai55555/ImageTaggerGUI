@@ -157,6 +157,7 @@ def test_vlm_output_token_bounds_have_a_single_definition():
 
 def test_settings_spinbox_range_matches_the_profile_clamp():
     from PySide6.QtWidgets import QApplication
+
     import app_settings
     from vlm_settings_dialog import VlmSettingsDialog
 
@@ -174,6 +175,7 @@ def test_settings_spinbox_range_matches_the_profile_clamp():
 
 def test_custom_connection_role_is_a_named_user_role():
     from PySide6.QtCore import Qt
+
     import vlm_settings_dialog as V
 
     assert V._CUSTOM_CONNECTION_ID_ROLE >= Qt.ItemDataRole.UserRole
@@ -184,6 +186,7 @@ def test_custom_connection_role_is_a_named_user_role():
 
 def test_custom_connection_id_round_trips_through_the_named_role():
     from PySide6.QtWidgets import QApplication, QListWidgetItem
+
     import vlm_settings_dialog as V
 
     QApplication.instance() or QApplication([])
@@ -203,6 +206,7 @@ def test_default_tag_output_cap_is_named():
 
 def test_default_tag_output_cap_applies_only_without_per_category_limits():
     """max_tags を渡さない呼び出し（テスト・スクリプト利用）だけに効くこと。"""
-    source = _source("tagging_core.py")
+    # 後処理はエンジン（tagger_engine/core.py）へ移設したため、ピン先も追随する。
+    source = (SRC.parent / "tagger_engine" / "core.py").read_text(encoding="utf-8")
     # 呼び出し側が上限を渡したらその合計が使われる、という分岐が残っている。
     assert "sum(cat_limits.values()) if cat_limits" in source
