@@ -108,6 +108,7 @@ if _gpu_datas:
     except Exception as _exc:
         raise SystemExit(f'ImageTaggerGUI.spec: gpu_components.json is not valid JSON ({_exc!r})')
     _problems = _gen_mod.validate_spec(_spec_data, _pin)
+    _problems += _gen_mod.validate_installed_onnxruntime(_pin)
     if _problems:
         raise SystemExit(
             'ImageTaggerGUI.spec: gpu_components.json failed validation: '

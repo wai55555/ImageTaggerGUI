@@ -142,13 +142,26 @@ def _bin_dll_members(whl_bytes: bytes) -> list[dict[str, str]]:
 
 
 def _is_pinned_sha256(value: object) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
-        return False
-    try:
-        int(value, 16)
-    except ValueError:
-        return False
-    return True
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+
+def validate_installed_onnxruntime(ort_version: str | None) -> list[str]:
+    """Check the installed onnxruntime distribution name/version for a GPU build."""
+    import importlib.metadata as metadata
+
+    if not ort_version:
+        return ["pinned ort_version is unavailable"]
+    found: list[tuple[str, str]] = []
+    for name in ("onnxruntime-gpu", "onnxruntime-directml", "onnxruntime"):
+        try:
+            found.append((name, metadata.version(name)))
+        except (ImportError, ValueError, TypeError):
+            continue
+    if not found:
+        return ["installed onnxruntime distribution was not found"]
+    if not any(version == ort_version for _name, version in found):
+        return [f"installed onnxruntime {found!r} does not match pinned {ort_version!r}"]
+    return []
 
 
 def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
@@ -199,6 +212,8 @@ def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
         if not isinstance(direct, list) or not isinstance(wheels, list):
             problems.append(f"{label} direct/wheels must be lists")
             return False, []
+        if label == "directml" and not direct and not wheels:
+            problems.append("directml section is empty")
         seen: set[str] = set()
         members: list[dict] = []
         for item in direct:

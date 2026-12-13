@@ -17,6 +17,7 @@ workers.GpuRuntimeDownloadWorker が薄く包んで呼ぶ。
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import zipfile
@@ -70,13 +71,7 @@ def _is_pinned_sha256(value: Any) -> bool:
     そのため load_component_spec は全エントリが pin 済みでなければ spec ごと拒否する
     （インストーラ側は防御多重化として TODO を許容し警告ログのみ）。
     """
-    if not isinstance(value, str) or len(value) != 64:
-        return False
-    try:
-        int(value, 16)
-    except ValueError:
-        return False
-    return True
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
 
 
 def load_component_spec(resource_dir: Path | None = None) -> dict | None:

@@ -960,3 +960,38 @@ def test_fallback_reason_is_cleared_for_cpu_and_no_candidate(monkeypatch):
     prov._last_fallback_reason = "stale"
     assert prov.resolve_providers("auto", ort_module=_Ort()) == prov.CPU_ONLY
     assert prov.last_runtime_fallback_reason() is None
+
+
+def test_pinned_sha256_rejects_trailing_whitespace_and_short_hex():
+    import gpu_runtime
+    from tools.gen_gpu_components import _is_pinned_sha256 as gen_pin
+
+    bad = "a" * 63 + " "
+    assert gpu_runtime._is_pinned_sha256(bad) is False
+    assert gen_pin(bad) is False
+    assert gpu_runtime._is_pinned_sha256("a" * 64) is True
+    assert gen_pin("a" * 64) is True
+
+
+def test_validate_spec_rejects_explicit_empty_directml_section():
+    mod = _load_gen_module(None)
+    cuda = {
+        "schema": 1, "ort_version": "1.23.0", "direct": [], "wheels": [{
+            "url": "https://example.invalid/onnxruntime_gpu-1.23.0-win_amd64.whl",
+            "sha256": "0" * 64,
+            "members": [{"arcname": "onnxruntime/capi/onnxruntime_providers_cuda.dll",
+                         "name": "onnxruntime_providers_cuda.dll", "location": "capi"}],
+        }],
+    }
+    assert mod.validate_spec(cuda, "1.23.0") == []
+    cuda["directml"] = {"direct": [], "wheels": []}
+    assert any("directml section is empty" in p for p in mod.validate_spec(cuda, "1.23.0"))
+
+
+def test_installed_onnxruntime_gate_uses_distribution_version(monkeypatch):
+    import importlib.metadata
+    mod = _load_gen_module(None)
+    monkeypatch.setattr(importlib.metadata, "version",
+                        lambda name: "1.23.0" if name == "onnxruntime-gpu" else (_ for _ in ()).throw(ValueError()))
+    assert mod.validate_installed_onnxruntime("1.23.0") == []
+    assert mod.validate_installed_onnxruntime("1.24.0")
