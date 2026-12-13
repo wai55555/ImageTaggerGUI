@@ -1220,6 +1220,16 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                     elif hooks.mode == "ask":
                         if hooks.resolve_ask_fn is None:
                             write_skip = True
+                        elif stop_checker and stop_checker():
+                            result.errors += 1
+                            result.items.append(ItemStatus(index=idx, path=path, status="cancelled", reason="stopped"))
+                            _mark_failed(path)
+                            for rest in range(idx + 1, total):
+                                result.errors += 1
+                                result.items.append(ItemStatus(index=rest, path=paths[rest], status="cancelled", reason="stopped"))
+                                _mark_failed(paths[rest])
+                            result.stopped_at = idx
+                            break
                         else:
                             _decision = hooks.resolve_ask_fn(ctx.output_path)
                             if _decision not in ("overwrite", "append"):

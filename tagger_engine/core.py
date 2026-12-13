@@ -940,13 +940,21 @@ class OnnxTagger:
         閾値、GENERAL も無ければ 0.0。dtype を float64 にするのは比較の等価性のためで、
         float32 に落とすと Python float の閾値と約 1e-8 ずれ、閾値近傍で採否が反転し得る。
         """
+        # TagCategory/enum keys win over string keys regardless of dict order.
         general = 0.0
-        for _key, _value in thresholds.items():
-            if _category_slot(_key) == int(TagCategory.GENERAL):
-                general = float(_value)
-                break
+        for _want_string in (False, True):
+            for _key, _value in thresholds.items():
+                if isinstance(_key, str) is not _want_string:
+                    continue
+                if _category_slot(_key) == int(TagCategory.GENERAL):
+                    general = float(_value)
+                    break
+            else:
+                continue
+            break
         vector = np.full(self._category_slots, general, dtype=np.float64)
-        for category_key, value in thresholds.items():
+        for category_key, value in sorted(
+                thresholds.items(), key=lambda item: isinstance(item[0], str)):
             slot = _category_slot(category_key)
             if slot is not None and 0 <= slot < vector.size:
                 # 改修前は辞書引きで「使われないキー」を無視していたので、範囲外・

@@ -651,9 +651,9 @@ def test_tagging_core_shim_patch_reaches_engine(monkeypatch):
 
 
 def test_write_stop_is_not_an_item_error(tmp_path, monkeypatch):
-    paths = _paths(tmp_path, ["a_0.png", "b_1.png"])
-    # First item is ASK-eligible; during write recheck the file appears and a stop
-    # is requested, so _PipelineStop must propagate rather than be counted.
+    paths = _paths(tmp_path, ["a_0.png"])
+    # The single item is ASK-eligible; during write recheck the file appears and a
+    # stop is requested, so _PipelineStop must propagate rather than be counted.
     stop_state = {"stop": False}
 
     calls = {"n": 0}
@@ -676,11 +676,13 @@ def test_write_stop_is_not_an_item_error(tmp_path, monkeypatch):
         mode="ask",
         resolve_ask_fn=lambda p: "overwrite",
     )
-    result = run_tagging(_FakeTagger(), paths, thresholds={}, max_tags={},
+    tagger = _FakeTagger()
+    result = run_tagging(tagger, paths, thresholds={}, max_tags={},
                          batch_setting=1, workers_setting=1, hooks=hooks, stats={},
                          stop_checker=lambda: stop_state["stop"])
     # run_tagging converts _PipelineStop to a stopped result.
-    assert result.stopped_at is not None
+    assert tagger.infer_calls
+    assert result.stopped_at == 0
     assert result.written == 0
 
 
@@ -745,16 +747,65 @@ def test_core_threshold_and_limit_key_normalization():
 
 
 def test_serial_empty_infer_result_is_an_error(tmp_path):
-    paths = _paths(tmp_path, ["a_0.png"])
+    from PIL import Image
+
+    path = tmp_path / "a_0.png"
+    Image.new("RGB", (2, 2)).save(path)
+    calls: list = []
 
     class _EmptyTagger(_FakeTagger):
         prepare_one = None  # force the serial path
 
         def infer_batch(self, images, thresholds=None, max_tags=None):
+            calls.append(len(images))
             return []
 
     result = tagger_engine.run_tagging(
-        _EmptyTagger(), paths, thresholds={}, max_tags={},
+        _EmptyTagger(), [path], thresholds={}, max_tags={},
         workers_setting=1, hooks=_hooks(tmp_path, []), stats={})
+    assert calls == [1]
     assert result.errors == 1
     assert result.written == 0
+    assert result.items[0].status == "error"
+
+
+def test_serial_ask_stop_before_resolver_cancels_current_and_rest(tmp_path):
+    from PIL import Image
+
+    paths = []
+    for name in ("a_0.png", "b_1.png"):
+        p = tmp_path / name
+        Image.new("RGB", (2, 2)).save(p)
+        paths.append(p)
+    state = {"stop": False, "exists_calls": 0, "resolved": 0}
+
+    def exists_fn(p):
+        state["exists_calls"] += 1
+        if state["exists_calls"] >= 2:
+            state["stop"] = True
+            return True
+        return False
+
+    def resolver(p):
+        state["resolved"] += 1
+        return "overwrite"
+
+    class _SerialTagger(_FakeTagger):
+        prepare_one = None
+
+    hooks = PipelineHooks(
+        output_path_for=lambda p: Path(str(p)[:-3] + "txt"),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=exists_fn,
+        write_fn=lambda ctx, tag_result, account: (_ for _ in ()).throw(
+            AssertionError("write must not run after stop")),
+        mode="ask",
+        resolve_ask_fn=resolver,
+    )
+    result = tagger_engine.run_tagging(
+        _SerialTagger(), paths, thresholds={}, max_tags={},
+        workers_setting=1, hooks=hooks, stats={},
+        stop_checker=lambda: state["stop"])
+    assert state["resolved"] == 0
+    assert result.stopped_at == 0
+    assert [item.status for item in result.items] == ["cancelled", "cancelled"]
