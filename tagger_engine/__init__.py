@@ -99,11 +99,10 @@ def preprocess_version() -> str:
 
 
 def ort_version() -> str:
-    try:
-        import onnxruntime
-        return str(getattr(onnxruntime, "__version__", "unknown"))
-    except Exception:
-        return "unknown"
+    """インストール済み onnxruntime の版。import せずに引く（差し替え前の公開APIでも安全）。"""
+    from .providers import _installed_ort_version
+
+    return _installed_ort_version() or "unknown"
 
 
 __all__ = [

@@ -909,6 +909,18 @@ class TaggerThreadWorker(QObject):
                 self.get_string("Workers", "TaggerThreadWorker_Provider_Gpu" if on_gpu
                                 else "TaggerThreadWorker_Provider_Cpu"),
                 "green" if on_gpu else "black")
+            if not on_gpu:
+                # CPUに落ちた理由（セッション生成失敗・EP不一致など）をGUIログに出す。
+                try:
+                    import onnx_providers as _op_fb
+
+                    _fb_reason = _op_fb.last_runtime_fallback_reason()
+                except ImportError:
+                    _fb_reason = None
+                if _fb_reason:
+                    self.log_message.emit(
+                        self.get_string("Gpu", "Runtime_Fallback_Log", reason=_fb_reason),
+                        "orange")
 
             # 非対応モデルの理由表示・未検証化は、画像0件でもここで行う（列挙前）。
             # 非対応時は共有タグCSVの取得も行わない。

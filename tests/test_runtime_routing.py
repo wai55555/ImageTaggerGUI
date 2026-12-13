@@ -438,11 +438,21 @@ def test_uninstall_defers_when_backup_stale_and_next_launch_finishes(tmp_path, m
     assert (root / "onnxruntime.dll").is_file(), "gpu_runtime側も保留中残す"
     assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"
 
-    # 次回起動: .bak は古いため復元せず破棄し、後始末だけ完了する。
+    # 次回起動: .bak が使えない間は成功扱いにせず、marker/.bak/root を残して
+    # 理由を記録する（#3: 回復路を残す）。
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False
+    assert marker.is_file()
+    assert (capi / "onnxruntime.dll.bak").is_file()
+    assert (root / "onnxruntime.dll").is_file()
+    assert "stale or unstamped" in (prov.prepare_failure_reason() or "")
+
+    # 回復: スタンプが現在版と一致すれば次回起動で復元＋後始末が完了する。
+    (capi / "onnxruntime.dll.bak.version").write_text("1.23.0", encoding="utf-8")
     assert prov.prepare_runtime(tmp_path, device="cpu") is True
     assert not marker.exists()
     assert not (root / "onnxruntime.dll").exists()
     assert not (capi / "onnxruntime.dll.bak").exists()
+    assert (capi / "onnxruntime.dll").read_bytes() == b"ancient-core"
     data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     assert set(data["kinds"]) == {"cuda"}
 
@@ -469,3 +479,160 @@ def test_installed_ort_version_parses_init_without_import(tmp_path, monkeypatch)
 
     importlib.invalidate_caches()
     assert prov._installed_ort_version() == "9.8.7"
+
+
+def test_prepare_not_ready_still_restores_original_core(tmp_path, monkeypatch):
+    """対象種別が ready でなくても、残った差し替えコアは原本へ戻す（#1）。"""
+    root = _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (root / "DirectML.dll").unlink()  # directml は不完全になる
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")
+    (capi / "onnxruntime.dll.bak").write_bytes(b"orig-core")
+    (capi / "onnxruntime.dll.bak.version").write_text("1.23.0", encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="directml") is False
+    assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"
+    assert not (capi / "onnxruntime.dll.bak").exists()
+
+
+def test_install_refused_while_same_kind_uninstall_pending(tmp_path):
+    """保留中アンインストールがある種別への再インストールは止める（#2）。"""
+    import gpu_runtime
+
+    root = tmp_path / "gpu_runtime"
+    root.mkdir(parents=True)
+    (root / "uninstall_pending.json").write_text(
+        json.dumps({"kinds": ["directml"], "files": ["onnxruntime.dll"],
+                    "capi": ["onnxruntime.dll"]}), encoding="utf-8")
+    logs: list[str] = []
+    installer = gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path)
+    spec = {"schema": 1, "ort_version": "1.23.0", "direct": [], "wheels": [],
+            "directml": {"direct": [], "wheels": []}}
+    assert installer.install(
+        spec, kind="directml",
+        log_cb=lambda m, *a, **k: logs.append(m)) is False
+    assert any("pending uninstall" in m for m in logs)
+
+
+def test_pending_marker_merges_kinds_instead_of_overwriting(tmp_path):
+    """別種別の保留markerを上書きして孤児化しない（#2）。"""
+    import gpu_runtime
+
+    installer = gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path)
+    installer._write_pending_marker("directml", ["onnxruntime.dll"], ["onnxruntime.dll"])
+    installer._write_pending_marker("cuda", ["cudnn64_9.dll"], [])
+    data = json.loads(
+        (tmp_path / "gpu_runtime" / "uninstall_pending.json").read_text(encoding="utf-8"))
+    assert set(data["kinds"]) == {"cuda", "directml"}
+    assert set(data["files"]) == {"onnxruntime.dll", "cudnn64_9.dll"}
+
+
+def test_mirror_rebacks_up_current_file_when_bak_is_stale(tmp_path, monkeypatch):
+    """古い .bak があるままミラーしても、現在の原本を退避し直す（#4）。"""
+    root = _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime_providers_cuda.dll").write_bytes(b"shipped-prov")
+    (capi / "onnxruntime_providers_cuda.dll.bak").write_bytes(b"ancient-prov")
+    (capi / "onnxruntime_providers_cuda.dll.bak.version").write_text(
+        "0.0.1", encoding="utf-8")
+    files = prov._read_ready_files(tmp_path, kind="cuda")
+    assert files is not None
+
+    prov._mirror_capi_files(files, root, prov._ORT_DEFAULT)
+    assert (capi / "onnxruntime_providers_cuda.dll").read_bytes() == b"cuda-prov"
+    assert (capi / "onnxruntime_providers_cuda.dll.bak").read_bytes() == b"shipped-prov"
+    assert (capi / "onnxruntime_providers_cuda.dll.bak.version").read_text(
+        encoding="utf-8") == "1.23.0"
+
+
+def test_read_ready_required_form_checks_kind_and_version(tmp_path, monkeypatch):
+    """旧形式 required manifest も種別・版を照合する（#9）。"""
+    monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
+    root = tmp_path / "gpu_runtime"
+    root.mkdir(parents=True)
+    (root / "a.dll").write_bytes(b"a")
+    (root / "manifest.json").write_text(json.dumps(
+        {"required": ["a.dll"], "kind": "cuda", "ort_version": "0.0.1"}), encoding="utf-8")
+    assert prov._read_ready_files(tmp_path, kind="cuda") is None  # 版不一致
+
+    (root / "manifest.json").write_text(json.dumps(
+        {"required": ["a.dll"], "kind": "cuda", "ort_version": "1.23.0"}), encoding="utf-8")
+    assert prov._read_ready_files(tmp_path, kind="directml") is None  # 種別不一致
+    assert prov._read_ready_files(tmp_path, kind="cuda") is not None
+
+
+def test_write_manifest_carries_over_legacy_kind(tmp_path):
+    """旧形式manifestの他種別エントリが移行で脱落しない（#10）。"""
+    import gpu_runtime
+
+    installer = gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path)
+    root = tmp_path / "gpu_runtime"
+    root.mkdir(parents=True)
+    (root / "onnxruntime_providers_cuda.dll").write_bytes(b"cuda")
+    (root / "onnxruntime.dll").write_bytes(b"dmlcore")
+    (root / "manifest.json").write_text(json.dumps({
+        "schema": 1, "kind": "cuda", "ort_version": "1.23.0",
+        "files": [{"name": "onnxruntime_providers_cuda.dll", "location": "capi",
+                   "sha256": "a" * 64}],
+    }), encoding="utf-8")
+    planned_dml = [gpu_runtime._Planned(name="onnxruntime.dll",
+                                        staged=root / "onnxruntime.dll",
+                                        location="capi", sha256="b" * 64)]
+    installer._write_manifest({"ort_version": "1.23.0"}, planned_dml, "directml")
+    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert set(data["kinds"]) == {"cuda", "directml"}
+    assert data["kinds"]["cuda"]["files"][0]["name"] == "onnxruntime_providers_cuda.dll"
+
+
+def test_core_sha256_mismatch_is_not_ready(tmp_path, monkeypatch):
+    """コアDLLのsha256が食い違えば ready でない（#11）。"""
+    import hashlib as _hl
+
+    monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
+    root = _two_kind_manifest(tmp_path)
+    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    entry = data["kinds"]["directml"]["files"][0]
+    assert entry["name"] == "onnxruntime.dll"
+    entry["sha256"] = _hl.sha256(b"somebody-else").hexdigest()
+    (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    assert prov._read_ready_files(tmp_path, kind="directml") is None
+
+    entry["sha256"] = _hl.sha256(b"dml-core").hexdigest()
+    (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    assert prov._read_ready_files(tmp_path, kind="directml") is not None
+
+
+def test_load_component_spec_accepts_directml_only(tmp_path):
+    """--directml-only 生成specも読み込み側で受け付ける（#12）。"""
+    import gpu_runtime
+
+    payload = {
+        "schema": 1, "ort_version": "1.23.0", "direct": [], "wheels": [],
+        "directml": {"direct": [], "wheels": [
+            {"url": "https://example.invalid/d.whl", "sha256": "b" * 64,
+             "bytes": 1, "members": [{"arcname": "onnxruntime/capi/onnxruntime.dll",
+                                       "name": "onnxruntime.dll", "location": "capi"}]}]},
+    }
+    (tmp_path / "gpu_components.json").write_text(json.dumps(payload), encoding="utf-8")
+    assert gpu_runtime.load_component_spec(tmp_path) is not None
+
+
+def test_make_cpu_session_options_zero_never_loads_ort(monkeypatch):
+    """threads=0 では ORT をロードしない（#5）。"""
+    from tagger_engine import core as _core
+
+    def _boom():
+        raise AssertionError("must not load onnxruntime")
+
+    monkeypatch.setattr(_core, "_load_ort", _boom)
+    assert _core.make_cpu_session_options(0) is None
+
+
+def test_ort_version_public_api_reads_without_import(monkeypatch):
+    """ort_version() は import せず版を返す（#5）。"""
+    import tagger_engine
+
+    stub = type(sys)("onnxruntime")
+    stub.__version__ = "7.7.7"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", stub)
+    assert tagger_engine.ort_version() == "7.7.7"

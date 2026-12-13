@@ -59,6 +59,8 @@ def _no_gpu_prompt(monkeypatch):
     (cubic review, PR #21: was duplicated ad hoc in three tests before)."""
     import onnx_providers as OP
     monkeypatch.setattr(OP, "has_nvidia_gpu", lambda *a, **k: False)
+    # 判定一本化後は列挙証拠でもCUDA提案に届くため、列挙も止めてプロンプトを抑止する。
+    monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: None)
 
 
 def _mw_ready():
@@ -428,4 +430,29 @@ def test_gpu_checkbox_directml_kind_visible_and_toggle_writes_directml(monkeypat
     w.use_gpu_check.setChecked(True)
     assert w.settings.behavior.onnx_device == "directml"  # cuda に化けない
     assert saved == [True, True]
+    w.close()
+
+
+def test_gpu_checkbox_kind_follows_route_when_both_usable(monkeypatch, tmp_path):
+    """両種別導入済みでも種別は route 基準。切替時は再起動要否を表示する（#7）。"""
+    import onnxruntime
+
+    import onnx_providers as OP
+
+    monkeypatch.setattr(onnxruntime, "get_available_providers",
+                        lambda: ["CUDAExecutionProvider", "DmlExecutionProvider",
+                                 "CPUExecutionProvider"])
+    monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: True)
+    monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: [0x1002])  # AMD -> directml
+    monkeypatch.setattr(OP, "prepared_kind", lambda: "cuda")
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = auto\n", encoding="utf-8")
+    w = _mw_ready()
+    assert w.use_gpu_check.property("gpu_kind") == "directml"
+
+    saved = []
+    monkeypatch.setattr(w, "save_current_config", lambda: saved.append(True))
+    w.use_gpu_check.setChecked(False)
+    w.use_gpu_check.setChecked(True)
+    assert w.settings.behavior.onnx_device == "directml"
+    assert "directml" in w.log_output.toPlainText()  # 再起動要否の表示
     w.close()

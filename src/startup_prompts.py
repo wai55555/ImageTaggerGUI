@@ -48,8 +48,8 @@ class StartupPrompts:
 
         `CUDAExecutionProvider` は onnxruntime-gpu にコンパイルされているという静的な
         事実でしかなく、実機に NVIDIA GPU があるかは見ていない。なので
-        `onnx_providers.has_nvidia_gpu()`（nvidia-smi の有無）で実機確認を挟み、
-        AMD/Intel/GPU 無し環境に無意味な約1.8GBの提案をしないようにする
+        `prompt_kind_for_device` が nvidia-smi とベンダー列挙の証拠を一本化して
+        種別を決め、AMD/Intel/GPU 無し環境に無意味な約1.8GBの提案をしない
         （cubic review, PR #21）。
         """
         beh = self.mw.settings.behavior
@@ -75,8 +75,10 @@ class StartupPrompts:
                     return  # this build has no CUDA support -> nothing to offer
                 if onnx_providers.gpu_runtime_ready(provider_name="CUDAExecutionProvider"):
                     return  # components already installed
-                if not onnx_providers.has_nvidia_gpu():
-                    return  # no NVIDIA GPU detected on this machine -> nothing to offer
+                # nvidia-smi の再確認はしない: kind は prompt_kind_for_device が
+                # 明示指定／nvidia-smi／ベンダー列挙の証拠から一本化して決めており、
+                # ここで has_nvidia_gpu を再要求すると列挙でCUDAと判定された環境や
+                # 明示cuda設定が nvidia-smi 失敗だけで提案に届かなくなる。
             else:
                 if onnx_providers.gpu_runtime_ready(provider_name="DmlExecutionProvider"):
                     return  # components already installed

@@ -1175,6 +1175,17 @@ class MainWindow(QMainWindow):
         self.settings.behavior.onnx_device = new_device
         self.save_current_config()
         write_debug_log(f"use_gpu -> {checked} (onnx_device={new_device})")
+        # 種別切替（コア差し替えが要る）は再起動するまで効かないことを表示する。
+        if checked:
+            try:
+                import onnx_providers as _op_prepared
+
+                _prepared_kind = _op_prepared.prepared_kind()
+            except ImportError:
+                _prepared_kind = None
+            if _prepared_kind and _prepared_kind != kind:
+                self.update_log(self.locale_manager.get_string(
+                    "Gpu", "Runtime_Kind_Restart_Log", kind=kind), "orange")
 
     @Slot()
     def _open_vlm_settings(self):

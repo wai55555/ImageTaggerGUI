@@ -93,7 +93,13 @@ def load_component_spec(resource_dir: Path | None = None) -> dict | None:
         return None
     direct = data.get("direct", [])
     wheels = data.get("wheels", [])
-    if not isinstance(direct, list) or not isinstance(wheels, list) or not (direct or wheels):
+    if not isinstance(direct, list) or not isinstance(wheels, list):
+        return None
+    # --directml-only で生成されたspec（トップレベル空＋directml節のみ）も受け付ける。
+    # 生成側（tools/gen_gpu_components.py）と読み込み側の契約を揃える。
+    _dml0 = data.get("directml")
+    _dml0_has = isinstance(_dml0, dict) and bool(_dml0.get("direct") or _dml0.get("wheels"))
+    if not (direct or wheels) and not _dml0_has:
         return None
     if not all(isinstance(e, dict) and e.get("name") and e.get("url") and _is_pinned_sha256(e.get("sha256"))
                for e in direct):
@@ -168,6 +174,48 @@ class GpuRuntimeInstaller:
 
     # -- public -----------------------------------------------------------
 
+    def _read_pending_marker(self) -> dict | None:
+        """既存の保留markerを読む（無ければ None）。書式は新旧両対応。"""
+        marker = self._root / _PENDING_UNINSTALL_NAME
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _pending_kinds(self, marker: dict) -> list[str] | None:
+        """保留対象の種別一覧。全体（None）なら None を返す。"""
+        kinds = marker.get("kinds")
+        if isinstance(kinds, list) and kinds:
+            return [k for k in kinds if isinstance(k, str)]
+        single = marker.get("kind")
+        return [single] if isinstance(single, str) else None
+
+    def _write_pending_marker(self, kind: str | None, files: list[str],
+                              capi_names: list[str]) -> None:
+        """保留markerを書く。既存markerがあれば統合し、別種別の保留を上書きで孤児化しない。"""
+        payload_kinds: list[str] | None = [kind] if kind else None
+        merged_files = list(files)
+        merged_capi = list(capi_names)
+        existing = self._read_pending_marker()
+        if existing is not None:
+            existing_kinds = self._pending_kinds(existing)
+            if existing_kinds is None or payload_kinds is None:
+                payload_kinds = None  # どちらか全体なら全体に統合
+            else:
+                payload_kinds = sorted(set(existing_kinds) | set(payload_kinds))
+            for name in existing.get("files") or []:
+                if isinstance(name, str) and name not in merged_files:
+                    merged_files.append(name)
+            for name in existing.get("capi") or []:
+                if isinstance(name, str) and name not in merged_capi:
+                    merged_capi.append(name)
+        payload = {"kinds": payload_kinds, "files": merged_files, "capi": merged_capi}
+        self._root.mkdir(parents=True, exist_ok=True)
+        tmp = self._root / (_PENDING_UNINSTALL_NAME + ".part")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, self._root / _PENDING_UNINSTALL_NAME)
+
     def install(self, spec: dict, *, kind: str = "cuda", progress_cb: ProgressCb | None = None,
                 log_cb: LogCb | None = None, stop_cb: StopCb | None = None) -> bool:
         log = log_cb or (lambda m, lv="info", **_kw: log_dbg(f"gpu_runtime[{lv}]: {m}"))
@@ -177,6 +225,19 @@ class GpuRuntimeInstaller:
             log(f"install aborted: no {kind} components in gpu_components.json", "error",
                 key="Runtime_Install_Aborted", args={"detail": f"no {kind} components"})
             return False
+        # 保留中アンインストールがある種別への再インストールは止める。次回起動の
+        # 後始末が新規に置いたファイルまで消してしまうためで、再起動すれば
+        # 保留は処理済みになってから入れ直せる。別種別の保留だけなら進める
+        # （後始末はその種別のファイルしか触らない）。
+        pending = self._read_pending_marker()
+        if pending is not None:
+            pending_kinds = self._pending_kinds(pending)
+            if pending_kinds is None or kind in pending_kinds:
+                log("install aborted: a pending uninstall cleanup must finish first "
+                    "(restart the app, then retry)", "error",
+                    key="Runtime_Install_Aborted",
+                    args={"detail": "pending uninstall cleanup; restart first"})
+                return False
         total = spec_total_bytes(spec, kind) or 0
         done = 0
 
@@ -332,17 +393,12 @@ class GpuRuntimeInstaller:
         if failed:
             # 後始末は次回起動（prepare_runtime冒頭）へ委ねる。manifestと
             # gpu_runtime/側ファイルは残し、記録（marker）だけを置く。
-            payload = {
-                "kind": kind,
-                "files": [e["name"] for e in target_files
-                          if isinstance(e.get("name"), str) and _is_safe_filename(e["name"])],
-                "capi": failed,
-            }
             try:
-                self._root.mkdir(parents=True, exist_ok=True)
-                tmp = self._root / (_PENDING_UNINSTALL_NAME + ".part")
-                tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-                os.replace(tmp, self._root / _PENDING_UNINSTALL_NAME)
+                self._write_pending_marker(
+                    kind,
+                    [e["name"] for e in target_files
+                     if isinstance(e.get("name"), str) and _is_safe_filename(e["name"])],
+                    failed)
             except OSError as exc:
                 log_dbg(f"gpu_runtime: could not record pending uninstall ({exc!r})")
             log_dbg(f"gpu_runtime: uninstall deferred for {failed}; will finish on next launch")
@@ -582,6 +638,17 @@ class GpuRuntimeInstaller:
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(existing, dict) and isinstance(existing.get("kinds"), dict):
                 kinds = {k: v for k, v in existing["kinds"].items() if isinstance(v, dict)}
+            if isinstance(existing, dict) and not kinds:
+                # 旧形式（kinds無し）の他種別エントリを引き継ぐ。落とすと片種別だけが
+                # 消えてしまう（移行時の脱落）。
+                legacy_files = existing.get("files")
+                legacy_kind = existing.get("kind") or "cuda"
+                if isinstance(legacy_files, list) and legacy_files \
+                        and isinstance(legacy_kind, str) and legacy_kind != kind:
+                    kinds[legacy_kind] = {
+                        "ort_version": existing.get("ort_version", ""),
+                        "files": legacy_files,
+                    }
         except (OSError, ValueError):
             kinds = {}
         kinds[kind] = {"ort_version": spec.get("ort_version", ""), "files": files}

@@ -249,15 +249,21 @@ class Ui_MainWindow:
                                and _op_for_route.gpu_runtime_ready(
                                    provider_name="DmlExecutionProvider"))
             gpu_usable = _cuda_usable or _dml_usable
+            # 種別は route 基準（明示設定→列挙ベンダー→route判定）。usable は
+            # 表示可否の判定にだけ使い、両種別導入済みでも route と違う種別を
+            # 既定にしない（OFF→ONで auto が意図しない明示種別に化けるため）。
+            # 列挙証拠が無いときだけ usable な種別へフォールバックする。
             if _device_pref in ("cuda", "directml"):
                 gpu_kind = _device_pref
-            elif _cuda_usable:
-                gpu_kind = "cuda"
-            elif _dml_usable:
-                gpu_kind = "directml"
             else:
                 _vendor_ids = _op_for_route.enumerate_gpu_vendor_ids()
-                if _vendor_ids is not None:
+                if _vendor_ids:
+                    gpu_kind = _op_for_route.route_from_vendor_ids(_vendor_ids)
+                elif _cuda_usable:
+                    gpu_kind = "cuda"
+                elif _dml_usable:
+                    gpu_kind = "directml"
+                else:
                     gpu_kind = _op_for_route.resolve_runtime_route(_device_pref, _vendor_ids)
             main_window.use_gpu_check.setToolTip(
                 main_window.use_gpu_check.toolTip() + f" ({gpu_kind})")

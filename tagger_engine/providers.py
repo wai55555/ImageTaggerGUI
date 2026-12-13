@@ -401,11 +401,17 @@ def _kind_for_provider(provider_name: str | None) -> str | None:
 _prepare_failure_reason: str | None = None
 _last_fallback_reason: str | None = None
 _prepared_device: str | None = None
+_prepared_kind: str | None = None
 
 
 def prepare_failure_reason() -> str | None:
     """直近の ``prepare_runtime`` 失敗理由（無ければ None）。GUI 表示用。"""
     return _prepare_failure_reason
+
+
+def prepared_kind() -> str | None:
+    """直近の prepare が対象とした種別（cuda/directml。cpu時・未実行は None）。"""
+    return _prepared_kind
 
 
 def last_runtime_fallback_reason() -> str | None:
@@ -424,6 +430,24 @@ def _set_prepare_failure(reason: str | None) -> None:
     _prepare_failure_reason = reason
     if reason:
         log_dbg(f"prepare_runtime: {reason}")
+
+
+def _core_entry_ok(root: Path, entry: dict) -> bool:
+    """コアDLL（onnxruntime.dll）の sha256 が manifest 記載と一致するか。
+
+    存在確認だけでは、置き換え途中で壊れた／別版のコアを見逃して import で
+    死ぬ。ハッシュ照合はコアに限定し（毎起動かかるのはこの1ファイルだけ）、
+    sha256 が書かれていない旧manifestでは従来どおり存在確認のみとする。
+    """
+    if entry.get("name") != "onnxruntime.dll":
+        return True
+    expected = entry.get("sha256")
+    if not isinstance(expected, str) or not expected:
+        return True
+    try:
+        return _file_sha256(root / "onnxruntime.dll").lower() == expected.lower()
+    except OSError:
+        return False
 
 
 def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT,
@@ -484,6 +508,8 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
                     return None
             except OSError:
                 return None
+            if not _core_entry_ok(root, entry):
+                return None
             normalized.append({"name": name, "location": entry.get("location", "gpu_runtime")})
         return normalized
     files = data.get("files")
@@ -506,11 +532,19 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
                     return None
             except OSError:
                 return None
+            if not _core_entry_ok(root, entry):
+                return None
             normalized.append({"name": name, "location": entry.get("location", "gpu_runtime")})
         return normalized
 
     required = data.get("required")
     if not isinstance(required, list) or not required:
+        return None
+    # 旧形式でも種別と版は照合する（種別不問で ready 扱いにしない）。
+    manifest_kind = data.get("kind") or "cuda"
+    if kind is not None and manifest_kind != kind:
+        return None
+    if not _manifest_version_matches(data.get("ort_version"), ort_module):
         return None
     for rel in required:
         if not _is_safe_filename(rel):
@@ -608,6 +642,9 @@ def resolve_providers(
     route = resolve_runtime_route(device)
     log_dbg(f"resolve_providers: onnx_device={device!r} -> route={route}")
 
+    # 公開API: 既定モジュールで未ロードなら、ロードより前に差し替えを済ませる。
+    if ort_module is _ORT_DEFAULT and not _ort_loaded():
+        prepare_runtime(base_dir, device=prefer)
     ort_mod = _resolve_ort(ort_module)
     if ort_mod is None:
         if device in ("cuda", "directml"):
@@ -637,6 +674,10 @@ def resolve_providers(
             reason = ("onnx_device=directml requested but falling back to CPU ("
                       + "; ".join(reasons) + ")")
             _record_fallback(reason)
+        elif device == "auto" and any("not offered" in r for r in reasons):
+            # auto でEP自体が無いのは環境側の不整合として理由を残す（未DLは記録しない）。
+            _record_fallback("auto route=directml but falling back to CPU ("
+                             + "; ".join(reasons) + ")")
         return list(CPU_ONLY)
 
     reasons = []
@@ -657,6 +698,8 @@ def resolve_providers(
 
     if device == "cuda":
         _record_fallback("onnx_device=cuda requested but falling back to CPU (" + "; ".join(reasons) + ")")
+    elif device == "auto" and any("not offered" in r for r in reasons):
+        _record_fallback("auto route=cuda but falling back to CPU (" + "; ".join(reasons) + ")")
     return list(CPU_ONLY)
 
 
@@ -690,7 +733,7 @@ def make_session(
     except Exception as exc:
         if providers == list(CPU_ONLY):
             raise
-        log_dbg(f"{label}: session creation with {providers} failed ({exc!r}); retrying on CPU")
+        _record_fallback(f"{label}: session creation with {providers} failed ({exc!r}); retrying on CPU")
         session = ort_mod.InferenceSession(model_str, sess_options=sess_options, providers=list(CPU_ONLY))
 
     try:
@@ -724,8 +767,11 @@ def _desired_prepare_kind(device: str | None, base_dir: Path | None = None) -> s
     return route if route in ("cuda", "directml") else None
 
 
-def _drop_manifest_kind(base_dir: Path | None, kind: str | None) -> None:
-    """保留中アンインストールの後始末として manifest から種別を落とす。"""
+def _drop_manifest_kind(base_dir: Path | None, kind) -> None:
+    """保留中アンインストールの後始末として manifest から種別を落とす。
+
+    ``kind`` は単一種別・種別リスト・全体（None）を取る。
+    """
     manifest = gpu_runtime_dir(base_dir) / _MANIFEST_NAME
     if kind is None:
         try:
@@ -743,10 +789,11 @@ def _drop_manifest_kind(base_dir: Path | None, kind: str | None) -> None:
         except OSError:
             pass
         return
+    drop = {kind} if isinstance(kind, str) else set(kind or ())
     _kinds = data.get("kinds")
     kinds_data = _kinds if isinstance(_kinds, dict) else {}
-    remaining = {k: v for k, v in kinds_data.items() if k != kind and isinstance(v, dict)}
-    if not remaining and (data.get("kind") or "cuda") != kind:
+    remaining = {k: v for k, v in kinds_data.items() if k not in drop and isinstance(v, dict)}
+    if not remaining and (data.get("kind") or "cuda") not in drop:
         return  # 対象種別は最初からmanifestに無い（旧形式の他種別だけ）
     if not remaining:
         try:
@@ -797,10 +844,17 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
     if not isinstance(data, dict):
         _set_prepare_failure("pending uninstall marker is unreadable; leaving gpu_runtime/ as-is")
         return False
-    kind = data.get("kind") if isinstance(data.get("kind"), str) else None
+    _marker_kinds = data.get("kinds")
+    if isinstance(_marker_kinds, list) and _marker_kinds:
+        kind = [k for k in _marker_kinds if isinstance(k, str)]
+    elif isinstance(data.get("kind"), str):
+        kind = data.get("kind")
+    else:
+        kind = None
     names = [n for n in (data.get("files") or []) if _is_safe_filename(n)]
     capi_names = [n for n in (data.get("capi") or []) if _is_safe_filename(n)]
     ok = True
+    failure_reason: str | None = None
     capi = capi_dir(_ORT_DEFAULT)
     for name in capi_names:
         if capi is None:
@@ -814,9 +868,15 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
                     os.replace(backup, dst)
                     _drop_backup(backup)  # stampだけ残るので消す（backup本体は移動済み）
                 else:
-                    log_dbg(f"prepare_runtime: pending uninstall: backup for {name} is "
-                            "stale/unstamped; not restoring it")
-                    _drop_backup(backup)
+                    # 使えない .bak を黙って捨てて成功扱いにしない: marker/.bak/root を
+                    # 残したまま失敗として記録し、回復路（ORT再インストール後に
+                    # スタンプを直す／手で marker と .bak を除去する）を残す。
+                    ok = False
+                    failure_reason = (
+                        f"pending uninstall: backup for {name} is stale or unstamped, so the "
+                        f"original core cannot be restored safely; cleanup deferred "
+                        f"(reinstall onnxruntime to repair, then remove "
+                        f"{_PENDING_UNINSTALL_NAME} and the .bak to finish)")
             elif dst.is_file() and _same_file(dst, root / name):
                 dst.unlink()
         except OSError as exc:
@@ -835,7 +895,8 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
         except OSError:
             ok = False
     if not ok:
-        _set_prepare_failure("pending uninstall cleanup failed; will retry on next launch")
+        _set_prepare_failure(failure_reason
+                             or "pending uninstall cleanup failed; will retry on next launch")
     return ok
 
 
@@ -882,13 +943,14 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
     返し、理由を ``prepare_failure_reason()`` に残す（成功扱いにしない）。
     版ロックは import 前でも ``_read_ready_files`` がインストール版と照合する。
     """
-    global _directml_core_prepared, _prepared_device
+    global _directml_core_prepared, _prepared_device, _prepared_kind
     if device is not None:
         _prepared_device = _normalize_device(device)
     effective_device = device if device is not None else _prepared_device
     if not _finish_pending_uninstall(base_dir):
         return False
     kind = _desired_prepare_kind(effective_device, base_dir)
+    _prepared_kind = kind
     root = gpu_runtime_dir(base_dir)
     if kind is None:  # cpu: コアがDirectML版のままなら原本へ戻す
         reason = _restore_original_core(base_dir)
@@ -903,9 +965,14 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
         return False
     files = _read_ready_files(base_dir, kind=kind)
     if files is None:
-        _set_prepare_failure(
-            f"{kind} GPU components are not ready (missing, incomplete, or built for a "
-            "different onnxruntime version); GPU unavailable")
+        # ready でなくても、差し替え済みコアが残っていれば原本復元を試みる
+        # （旧版コアが残ったまま import されて CPU ごと壊れるのを防ぐ）。
+        restore_reason = _restore_original_core(base_dir)
+        reason = (f"{kind} GPU components are not ready (missing, incomplete, or built for a "
+                  "different onnxruntime version); GPU unavailable")
+        if restore_reason:
+            reason += f"; core restore also failed: {restore_reason}"
+        _set_prepare_failure(reason)
         return False
     if kind == "cuda":
         # 前回DirectMLで差し替えたコアが残っていれば原本へ戻してからCUDA側をミラーする。
@@ -1102,7 +1169,8 @@ def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> None:
             # `.bak` へ退避する。復元は uninstall／修復導線で、かつ「現在の dst が
             # 我々のコピーと一致するときだけ」行う（他者が上書きしていたら触らない）。
             backup = dst.with_name(dst.name + ".bak")
-            if dst.is_file() and not backup.exists():
+            if dst.is_file() and (not backup.exists()
+                                  or not _backup_usable(backup, ort_module)):
                 # 途中で失敗した .bak を次回「退避済み」と誤認しないよう、完コピーして
                 # から公開する。退避できないなら上書きしない（原本を守る）。
                 # 版スタンプも併記する: 復元時に「いつの版の原本か」を保証するため

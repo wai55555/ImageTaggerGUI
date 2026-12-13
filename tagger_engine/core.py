@@ -35,7 +35,7 @@ else:
         Image = None  # type: ignore
         ImageOps = None  # type: ignore
 
-from .providers import _load_ort, make_session, prepare_runtime
+from .providers import _load_ort, _ort_loaded, make_session, prepare_runtime
 from .registry import (
     DEFAULT_CHARACTER_THRESHOLD,
     config_mapping,
@@ -539,7 +539,7 @@ def flatten_alpha_to_rgb(image: Image.Image, background_rgb: tuple[int, int, int
     background.alpha_composite(rgba)
     return background.convert("RGB")
 
-def make_cpu_session_options(intra_op_num_threads: int):
+def make_cpu_session_options(intra_op_num_threads: int, *, base_dir=None, device=None):
     """Return an ort.SessionOptions that caps intra-op parallelism, or None.
 
     Driven by config.ini [Behavior] onnx_threads: 0 (the default) returns None, i.e.
@@ -552,8 +552,12 @@ def make_cpu_session_options(intra_op_num_threads: int):
         n = int(intra_op_num_threads)
     except (TypeError, ValueError):
         return None
+    if n <= 0:
+        return None  # ORT をロードせずに済む（prepare前の公開APIでも安全）
+    if not _ort_loaded():
+        prepare_runtime(base_dir, device=device)
     ort_mod = _load_ort()
-    if n <= 0 or ort_mod is None:
+    if ort_mod is None:
         return None
     so = ort_mod.SessionOptions()
     so.intra_op_num_threads = n
