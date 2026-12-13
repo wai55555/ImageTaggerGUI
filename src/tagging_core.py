@@ -1235,7 +1235,7 @@ class OnnxTagger:
             fixed_dim = _fixed(dim)
             if fixed_dim is not None and fixed_dim != cfg.input_size:
                 return "主入力の空間次元が固定値で input_size と一致しません"
-        dtype = getattr(main, "dtype", None)
+        dtype = getattr(main, "dtype", None) or getattr(main, "type", None)
         if dtype is not None and dtype != "tensor(float)":
             return "主入力の型が tensor(float) ではありません"
 
@@ -1257,7 +1257,7 @@ class OnnxTagger:
             if extra_fixed is not None and extra_fixed != fixed_batch:
                 return "追加入力のバッチ次元が固定バッチと一致しません"
             if name == "padding_mask":
-                edtype = getattr(extra, "dtype", None)
+                edtype = getattr(extra, "dtype", None) or getattr(extra, "type", None)
                 if edtype is not None and edtype != "tensor(bool)":
                     return "padding_mask の型が tensor(bool) ではありません"
                 if len(eshape) != 3:
@@ -1950,7 +1950,9 @@ class _TaggingPipeline:
         self.stop_logged = False
         self._any_inference_success = False
         self._accounted_written: set[int] = set()
+        self._accounted_finalized: set[int] = set()
         self.inference_disabled_reason = unsupported_reason
+        self.inference_disabled: bool = bool(unsupported_reason)
         self.fixed_dim = getattr(tagger, "input_batch_dim", None)
         if not isinstance(self.fixed_dim, int) or isinstance(self.fixed_dim, bool) or self.fixed_dim <= 0:
             self.fixed_dim = None
@@ -2047,6 +2049,8 @@ class _TaggingPipeline:
     # --- 最終処分 ---------------------------------------------------------
     def _finalize_disposition(self, idx: int, *, emit_progress: bool = True) -> None:
         self.answered_single.discard(idx)
+        # ログ例外で中断しても再計上しないための印（計上はこの後の分岐で行う）。
+        self._accounted_finalized.add(idx)
         kind, ctx, payload = self.dispositions.pop(idx)
         current_index_str = self._index_str(ctx)
         if kind == "duplicate":
@@ -2154,7 +2158,7 @@ class _TaggingPipeline:
                 if self.mode is ExistingFileMode.ASK and self.decision_resolver is None:
                     self.dispositions[idx] = ("existing_skip", ctx, None)
                     return "existing"
-                if self.inference_disabled_reason:
+                if self.inference_disabled:
                     self.dispositions[idx] = ("error", ctx, {"cause": RuntimeError(str(self.inference_disabled_reason)), "prep": None})
                     return "error"
                 if is_ask_target(ctx.output_path, self.mode, self.decision_resolver):
@@ -2164,7 +2168,7 @@ class _TaggingPipeline:
                 else OverwriteDecision.APPEND if self.mode is ExistingFileMode.APPEND
                 else None
             )
-            if self.inference_disabled_reason:
+            if self.inference_disabled:
                 self.dispositions[idx] = ("error", ctx, {"cause": RuntimeError(str(self.inference_disabled_reason)), "prep": None})
                 return "error"
             return "eligible"
@@ -2299,6 +2303,18 @@ class _TaggingPipeline:
             if self.stats is not None:
                 self.stats['inference_s'] = float(self.stats.get('inference_s', 0.0)) + infer_s
                 self.stats['inference_errors'] = int(self.stats.get('inference_errors', 0)) + 1
+            if (not self._any_inference_success
+                    and getattr(self.tagger, "_has_unconfigured_session_inputs", False)
+                    and (self.fixed_dim or len(batch) == 1)):
+                reason = "生成対象外の必須セッション入力があり推論できません"
+                if getattr(self.tagger, "unsupported_reason", None) is None:
+                    try:
+                        self.tagger.unsupported_reason = reason
+                    except Exception:
+                        pass
+                if self.stats is not None:
+                    self.stats['final_cap'] = 0
+                raise _PipelineUnsupportedNow(batch, e, reason) from e
             if self.fixed_dim:
                 for _item in items:
                     self._add_prep_stats(_item)
@@ -2362,6 +2378,12 @@ class _TaggingPipeline:
         if self._stopped():
             raise _PipelineStop()
         self.ask_pending = None
+        if not text_is_file(ctx.output_path):
+            # flush 直前に既存txtが消えていれば、ダイアログを出さず適格として扱う。
+            ctx.decision = OverwriteDecision.OVERWRITE
+            self.answered_single.add(idx)
+            self.pending_submit.append(idx)
+            return
         decision = self.decision_resolver(ctx.output_path)  # 例外は致命的として伝播
         if decision is OverwriteDecision.SKIP:
             self.dispositions[idx] = ("existing_skip", ctx, None)
@@ -2390,7 +2412,7 @@ class _TaggingPipeline:
                 continue
             # 未到達分は相対パスを計算せずに分類する。
             if idx in self.duplicates:
-                self.result.skipped += 1
+                # skipped の計上は _finalize_disposition が行う（二重計上しない）。
                 fake = ItemContext(index=idx, total=self.total, image_path=self.image_paths[idx],
                                    output_path=self._output_for(self.image_paths[idx]), mode=self.mode)
                 self.contexts[idx] = fake
@@ -2425,6 +2447,9 @@ class _TaggingPipeline:
             idx = self.head
             if idx in self._accounted_written:
                 # 書込直後に計上済み（ログ例外等で中断した件）。二重計上しない。
+                self.head = idx + 1
+                continue
+            if idx in self._accounted_finalized and idx not in self.dispositions:
                 self.head = idx + 1
                 continue
             if idx in self.dispositions:
@@ -2484,7 +2509,7 @@ class _TaggingPipeline:
                     break
                 if self.elig_ptr - self.head >= self.gap_cap:
                     break
-                if not self._window_allows() and not self.inference_disabled_reason:
+                if not self._window_allows() and not self.inference_disabled:
                     break
                 if self._stopped():
                     raise _PipelineStop()
@@ -2551,7 +2576,8 @@ def _pipeline_errorize_remaining(pipeline, batch_indices, cause, disabled_reason
     適格判定は最後まで通常どおり行い（重複・既存SKIPは skipped）、
     ASK 対象分はダイアログを出さず error とする。
     """
-    pipeline.inference_disabled_reason = disabled_reason
+    pipeline.inference_disabled = True
+    pipeline.inference_disabled_reason = disabled_reason or "inference failed"
     for idx in batch_indices:
         if idx >= pipeline.head and idx not in pipeline.dispositions:
             prep = pipeline.prepared.pop(idx, None)
@@ -2619,12 +2645,31 @@ def _run_tagging_pipeline(
         return pipeline.result
     except _PipelineFixedFailure as fixed:
         # 固定バッチ失敗: そのバッチと残りの適格分を推論なしで error 化する。
-        _pipeline_errorize_remaining(pipeline, fixed.batch_indices, fixed.cause, str(fixed.cause))
+        try:
+            _pipeline_errorize_remaining(pipeline, fixed.batch_indices, fixed.cause, str(fixed.cause))
+        except BaseException:
+            # 残件処理中の致命的例外も致命的経路へ合流させる。
+            try:
+                pipeline._fatal_cleanup()
+            finally:
+                if pipeline.executor is not None:
+                    pipeline.executor.shutdown(wait=True, cancel_futures=True)
+                    pipeline.executor = None
+            raise
         return pipeline.result
     except _PipelineUnsupportedNow as unsupported_now:
         # 後発非対応化: 先行失敗件は通常の推論errorとして残し、残りを一括error化する。
-        _pipeline_errorize_remaining(
-            pipeline, unsupported_now.batch_indices, unsupported_now.cause, unsupported_now.reason)
+        try:
+            _pipeline_errorize_remaining(
+                pipeline, unsupported_now.batch_indices, unsupported_now.cause, unsupported_now.reason)
+        except BaseException:
+            try:
+                pipeline._fatal_cleanup()
+            finally:
+                if pipeline.executor is not None:
+                    pipeline.executor.shutdown(wait=True, cancel_futures=True)
+                    pipeline.executor = None
+            raise
         return pipeline.result
     except BaseException:
         # 致命的例外: 保持分を会計してから伝播する（サマリは出さない）。

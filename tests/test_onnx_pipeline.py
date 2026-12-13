@@ -1052,3 +1052,238 @@ def _real_images_for_arity(tmp_path: Path, count: int) -> list[Path]:
         Image.new("RGB", (8, 8), (10, 20, 30)).save(path)
         paths.append(path)
     return paths
+
+
+# ---------------------------------------------------------------------------
+# 修正指示対応: 停止残件の会計 / disposition計上印 / 空理由固定失敗 /
+# 残件処理の致命的合流 / ASK flush再確認 / dtype typeフォールバック /
+# 固定バッチ+生成対象外の後発非対応化
+# ---------------------------------------------------------------------------
+
+def test_stop_sweep_duplicate_accounting_invariant(tmp_path):
+    p0 = tmp_path / "img_0.png"
+    p1 = tmp_path / "img_0.jpg"
+    p2 = tmp_path / "img_2.png"
+    p3 = tmp_path / "img_3.png"
+    for p in (p0, p1, p2, p3):
+        p.write_bytes(b"x")
+    tagger = _FakePipelineTagger()
+    pipeline = tagging_core._TaggingPipeline(
+        tagger=tagger, settings=_settings(tmp_path, batch=2), image_paths=[p0, p1, p2, p3],
+        decision_resolver=None, log_gui=None, stop_checker=lambda: True, get_string=None,
+        progress_cb=None, failed_paths=[], changes_out=[], stats={},
+    )
+    pipeline.run()
+    result = pipeline.result
+    assert result.written + result.skipped + result.unchanged + result.errors == result.total == 4
+    assert result.skipped == 1
+    assert result.errors == 3
+
+
+def test_log_exception_in_disposition_finalize_does_not_double_count(tmp_path):
+    paths = _images(tmp_path, 3)
+    # img_0.png と同名の重複を2件目に置くため、3件目を実パスで差し替える。
+    dup = tmp_path / "img_0.jpg"
+    dup.write_bytes(b"x")
+    paths = [paths[0], dup, paths[2]]
+    tagger = _FakePipelineTagger()
+
+    def bad_log(message, color="black"):
+        if "Tag_Skipped_Duplicate_Output" in str(message):
+            raise RuntimeError("log boom")
+
+    failed: list[Path] = []
+    changes_out: list = []
+    with pytest.raises(RuntimeError):
+        tagging_core.process_image_loop(
+            tagger, _settings(tmp_path, batch=1, workers=1), paths,
+            decision_resolver=None, log_gui=bad_log, stop_checker=None, get_string=None,
+            progress_cb=None, failed_paths=failed, changes_out=changes_out, stats={},
+        )
+    # 重複件は skipped として計上済みで、failed には入らない（二重計上なし）。
+    assert dup not in failed
+    assert paths[0] not in failed  # 書き切れた分は Undo 側に残る
+    assert len(changes_out) == 1
+
+
+def test_fixed_batch_failure_with_empty_message_still_accounts(tmp_path):
+    paths = _images(tmp_path, 4)
+    tagger = _FakePipelineTagger(
+        fixed_dim=2, fail_infer_predicate=lambda idxs: True)
+    # 空メッセージの例外でも残件が会計から落ちないこと。
+    def empty_infer(items, thresholds=None, max_tags=None, stats=None):
+        tagger.infer_calls.append(tuple(int(it.tensor[0, 0, 0]) for it in items))
+        raise RuntimeError()
+
+    tagger.infer_prepared = empty_infer
+    out = _run(tagger, _settings(tmp_path, batch=2), paths)
+    assert out.failed == paths
+    assert out.changes == []
+    assert len(tagger.infer_calls) == 1  # 固定失敗後は推論を繰り返さない
+    assert out.stats['final_cap'] == 2
+
+
+def test_fixed_batch_with_unconfigured_inputs_becomes_unsupported(tmp_path):
+    paths = _images(tmp_path, 4)
+    tagger = _FakePipelineTagger(
+        fixed_dim=3, fail_infer_predicate=lambda idxs: True)
+    tagger._has_unconfigured_session_inputs = True
+    out = _run(tagger, _settings(tmp_path, batch=2), paths)
+    assert tagger.unsupported_reason
+    assert out.stats['final_cap'] == 0
+    assert out.failed == paths
+    assert out.changes == []
+    assert len(tagger.infer_calls) == 1
+
+
+def test_ask_flush_rechecks_existence(tmp_path):
+    paths = _images(tmp_path, 3)
+    ask_txt = Path(str(paths[1])[:-3] + "txt")
+    ask_txt.write_text("old", encoding="utf-8")
+    tagger = _FakePipelineTagger()
+    orig_prepare = tagger.prepare_one
+
+    def prepare_and_delete(path):
+        item = orig_prepare(path)
+        if Path(path).stem.endswith("_0"):
+            ask_txt.unlink(missing_ok=True)
+        return item
+
+    tagger.prepare_one = prepare_and_delete
+    resolver_calls: list = []
+
+    def resolver(path):
+        resolver_calls.append(path)
+        return OverwriteDecision.OVERWRITE
+
+    out = _run(tagger, _settings(tmp_path, mode=ExistingFileMode.ASK, batch=2),
+               paths, resolver=resolver)
+    assert resolver_calls == []
+    assert ask_txt.read_text(encoding="utf-8") == "tag1"
+    assert len(out.changes) == 3
+
+
+def test_detect_shape_uses_type_attribute_like_real_ort():
+    tagger = _bare_tagger(input_size=16, extra_inputs=())
+
+    def _input(name, shape, type_):
+        return SimpleNamespace(name=name, shape=shape, type=type_)
+
+    assert tagger._detect_pipeline_shape([_input("input", ["N", 3, 16, 16], "tensor(float)")]) is None
+    assert tagger._detect_pipeline_shape([_input("input", ["N", 3, 16, 16], "tensor(int32)")]) is not None
+
+
+def test_stop_cancels_queued_preprocess_futures(tmp_path):
+    import threading as _threading
+
+    paths = _images(tmp_path, 5)
+    release = _threading.Event()
+    state = {"prepare_started": 0}
+
+    class BlockingTagger(_FakePipelineTagger):
+        def prepare_one(self, image_path):
+            idx = int(Path(image_path).stem.split("_")[-1])
+            state.setdefault("started_idxs", []).append(idx)
+            state["prepare_started"] += 1
+            if idx == 0:
+                release.wait(timeout=10)
+            return super().prepare_one(image_path)
+
+    tagger = BlockingTagger()
+    timer = _threading.Timer(0.5, release.set)
+    timer.start()
+    try:
+        _run(tagger, _settings(tmp_path, batch=1, workers=1), paths,
+             stop_checker=lambda: release.is_set())
+    finally:
+        timer.cancel()
+        release.set()
+    # ウィンドウ外（2件目以降）の前処理は始まらない。開始済みは最大でも
+    # ウィンドウ内（0番と、実行中に始まった1番）まで。
+    assert set(state.get("started_idxs", [])) <= {0, 1}
+    assert 2 not in state.get("started_idxs", [])
+    assert tagger.infer_calls == []
+
+
+def test_duplicate_item_never_relative_path_calculated(tmp_path):
+    from pathlib import WindowsPath
+
+    inside = tmp_path / "in"
+    inside.mkdir()
+    p0 = inside / "img_0.png"
+    p0.write_bytes(b"x")
+    dup_path = inside / "img_0.jpg"
+    dup_path.write_bytes(b"x")
+    p2 = inside / "img_2.png"
+    p2.write_bytes(b"x")
+
+    class _ExplodingPath(WindowsPath):
+        def relative_to(self, *args, **kwargs):
+            raise AssertionError("relative_path must not be calculated for duplicates")
+
+    exploding = _ExplodingPath(str(dup_path))
+    tagger = _FakePipelineTagger()
+    out = _run(tagger, _settings(inside, batch=2), [p0, exploding, p2])
+    assert len(out.changes) == 2
+    assert out.failed == []
+
+
+def test_preprocess_equivalence_combinations(tmp_path):
+    configs = [
+        ("nhwc+bgr", InferenceConfig(input_size=16, layout="nhwc", channel_order="bgr",
+                                     extra_inputs=())),
+        ("alpha-null", InferenceConfig(input_size=16, alpha_background_rgb=None,
+                                       extra_inputs=())),
+    ]
+    for label, cfg in configs:
+        tagger = _bare_tagger(input_size=16, extra_inputs=cfg.extra_inputs)
+        tagger.inference_config = cfg
+        path = tmp_path / f"{label}.png"
+        Image.new("RGBA", (20, 12), (200, 100, 50, 0)).save(path)
+        item = tagger.prepare_one(path)
+        assert item.error_kind is None, (label, item.error)
+        batch, _extras = _legacy_tensor(tagger, path)
+        assert np.array_equal(item.tensor, batch[0]), label
+
+
+def test_prepare_one_palette_transparency_and_cmyk(tmp_path):
+    tagger = _bare_tagger(input_size=16, extra_inputs=())
+    pal = Image.new("P", (20, 12), 1)
+    pal.putpalette([0, 0, 0, 255, 0, 0] + [0, 0, 0] * 254)
+    pal.save(tmp_path / "pal.png", transparency=1)
+    cmyk = Image.new("CMYK", (20, 12), (0, 128, 255, 0))
+    cmyk.save(tmp_path / "cmyk.jpg")
+    for name in ("pal.png", "cmyk.jpg"):
+        path = tmp_path / name
+        item = tagger.prepare_one(path)
+        assert item.error_kind is None, (name, item.error)
+        batch, _ = _legacy_tensor(tagger, path)
+        assert np.array_equal(item.tensor, batch[0]), name
+
+
+def test_prepare_one_truncated_image_is_load_error(tmp_path):
+    tagger = _bare_tagger(input_size=16, extra_inputs=())
+    path = tmp_path / "trunc.png"
+    Image.new("RGB", (32, 32), (1, 2, 3)).save(path)
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 3])
+    item = tagger.prepare_one(path)
+    assert item.error_kind == "load"
+
+
+def test_prepare_one_uses_long_path_conversion(tmp_path, monkeypatch):
+    seen: list = []
+    orig = tagging_core.long_path_str
+
+    def recording(path):
+        seen.append(str(path))
+        return orig(path)
+
+    monkeypatch.setattr(tagging_core, "long_path_str", recording)
+    tagger = _bare_tagger(input_size=16, extra_inputs=())
+    tagger.inference_config = InferenceConfig(input_size=16, extra_inputs=())
+    path = tmp_path / "x.png"
+    Image.new("RGB", (8, 8), (9, 9, 9)).save(path)
+    item = tagger.prepare_one(path)
+    assert item.error_kind is None
+    assert seen and seen[0].endswith("x.png")
