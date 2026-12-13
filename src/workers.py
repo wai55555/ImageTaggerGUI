@@ -908,9 +908,16 @@ class TaggerThreadWorker(QObject):
                                 else "TaggerThreadWorker_Provider_Cpu"),
                 "green" if on_gpu else "black")
 
-            # Whichever model is tagging, tag translations are looked up against PixAI's
-            # selected_tags.csv - grab it here if a previous run never pulled it in.
-            ensure_pixai_tags_csv(self.get_string, self.log_message.emit, self.is_stopped)
+            # 非対応モデルの理由表示・未検証化は、画像0件でもここで行う（列挙前）。
+            # 非対応時は共有タグCSVの取得も行わない。
+            _unsupported_reason = getattr(tagger, "unsupported_reason", None)
+            if _unsupported_reason:
+                self.log_message.emit(str(_unsupported_reason), "orange")
+                self._mark_model_as_unverified()
+            else:
+                # Whichever model is tagging, tag translations are looked up against PixAI's
+                # selected_tags.csv - grab it here if a previous run never pulled it in.
+                ensure_pixai_tags_csv(self.get_string, self.log_message.emit, self.is_stopped)
 
             input_dir = Path(settings_dict['INPUT_DIR'])
             image_paths = get_image_paths_recursive(input_dir)
@@ -930,18 +937,26 @@ class TaggerThreadWorker(QObject):
                 write_debug_log(str(self.get_string("Workers", "TaggerThreadWorker_Core_Log", message=message)), self.get_string)
                 self.log_message.emit(message, color)
 
-            changed_files = process_image_loop(
-                tagger=tagger,
-                image_paths=image_paths,
-                settings=settings_dict,
-                decision_resolver=self._decision_requester,
-                log_gui=log_to_gui,
-                stop_checker=self.is_stopped,
-                get_string=self.get_string,
-                progress_cb=self.progress_update.emit,
-                failed_paths=failed,
-                changes_out=changed_files,
-            )
+            try:
+                changed_files = process_image_loop(
+                    tagger=tagger,
+                    image_paths=image_paths,
+                    settings=settings_dict,
+                    decision_resolver=self._decision_requester,
+                    log_gui=log_to_gui,
+                    stop_checker=self.is_stopped,
+                    get_string=self.get_string,
+                    progress_cb=self.progress_update.emit,
+                    failed_paths=failed,
+                    changes_out=changed_files,
+                )
+            finally:
+                # 実行中に後追いで非対応化された場合（生成対象外入力の初回失敗等）は
+                # ループ終了後に理由表示と未検証化を行う。致命的例外時もここで拾う。
+                _late_reason = getattr(tagger, "unsupported_reason", None)
+                if _late_reason and not _unsupported_reason:
+                    self.log_message.emit(str(_late_reason), "orange")
+                    self._mark_model_as_unverified()
             self.batch_completed.emit(changed_files)
             completion_emitted = True
             self.batch_failed.emit(failed)

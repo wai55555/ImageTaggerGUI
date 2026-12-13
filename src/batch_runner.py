@@ -160,6 +160,24 @@ def resolve_existing(
     return True, decision, False
 
 
+def is_ask_target(
+    output_path: Path,
+    mode: ExistingFileMode,
+    decision_resolver: Callable[[Path], OverwriteDecision] | None,
+) -> bool:
+    """その出力先が ASK ダイアログの対象かどうかを resolver を呼ばずに判定する。
+
+    パイプライン側が「ダイアログを出す前に先行分を全て処分する」flush 点を
+    決めるために使う。判定は resolve_existing の ASK 分岐と同条件
+    （ASK モード・resolver あり・既存 txt あり）に揃える。
+    """
+    return (
+        mode is ExistingFileMode.ASK
+        and decision_resolver is not None
+        and text_is_file(output_path)
+    )
+
+
 def run_batch(
     image_paths: list[Path],
     *,

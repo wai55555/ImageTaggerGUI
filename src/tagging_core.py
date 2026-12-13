@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import inspect
 import math
 import csv
 import json
@@ -11,6 +12,9 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum, auto
 from typing import Mapping, Sequence, Any, Callable, TYPE_CHECKING
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
+from concurrent.futures import wait as _futures_wait
 from time import perf_counter
 
 import constants
@@ -41,6 +45,7 @@ from utils import config_mapping, log_dbg, GetString
 from app_settings import DEFAULT_CHARACTER_THRESHOLD, AppSettings, load_settings, normalize_hidden_onnx_value
 from onnx_providers import classify_provider, make_session
 from text_io import atomic_write_text, long_path_str, read_text
+from text_io import is_file as text_is_file
 
 
 # カテゴリ別の最大タグ数が1つも指定されていない場合に適用する出力上限。
@@ -68,7 +73,17 @@ if not TYPE_CHECKING:
 # REQ-3.3: バッチ処理の骨格（batch_runner）と共有する型は batch_types へ移した。
 # 既存の `from tagging_core import FileChange` 等が壊れないよう、ここで再エクスポートする。
 from batch_types import ExistingFileMode, FileChange, OverwriteDecision
-from batch_runner import ItemContext, ItemOutcome, run_batch
+from batch_runner import (
+    ERROR as _OUTCOME_ERROR,
+    UNCHANGED as _OUTCOME_UNCHANGED,
+    WRITTEN as _OUTCOME_WRITTEN,
+    BatchResult,
+    ItemContext,
+    ItemOutcome,
+    duplicate_output_indices,
+    is_ask_target,
+    run_batch,
+)
 
 
 EXISTING_FILE_MODE_MAP: dict[str, ExistingFileMode] = {
@@ -1778,6 +1793,724 @@ def _write_tag_outcome(
     return ItemOutcome.written(change)
 
 
+def _pipeline_compatible(tagger) -> bool:
+    """タガーがパイプライン経路に必要なインターフェースを全て持つか。
+
+    属性 session / inference_config / tags / tag_meta_lookup /
+    effective_provider / input_batch_dim / unsupported_reason を持ち、
+    prepare_one / infer_prepared_scores が callable で、
+    infer_prepared が stats 引数を受ける場合だけパイプライン経路を使う。
+    欠ける場合は呼び出し側が現行の直列経路へ落とす（フェイク互換）。
+    """
+    for attr in ("session", "inference_config", "tags", "tag_meta_lookup",
+                 "effective_provider", "input_batch_dim", "unsupported_reason"):
+        if not hasattr(tagger, attr):
+            return False
+    for method in ("prepare_one", "infer_prepared", "infer_prepared_scores"):
+        if not callable(getattr(tagger, method, None)):
+            return False
+    try:
+        params = inspect.signature(tagger.infer_prepared).parameters
+    except (TypeError, ValueError):
+        return False
+    if "stats" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+class _PipelineStop(Exception):
+    """停止チェックポイントで停止を検出した内部シグナル。"""
+
+
+class _PipelineFixedFailure(Exception):
+    """固定バッチ推論が失敗し、残りも推論せず error 化する内部シグナル。"""
+
+    def __init__(self, batch_indices, cause):
+        super().__init__(str(cause))
+        self.batch_indices = list(batch_indices)
+        self.cause = cause
+
+
+class _TaggingPipeline:
+    """タグ付けパイプラインのコーディネータ（単一ワーカースレッドで動く）。
+
+    適格判定 → 前処理プールへの投入 → 入力順の回収 → バッチ推論 →
+    書込・会計・進捗を全てここで行う。各 index は入力順に最終処分され、
+    カウンタ加算は最終処分への遷移時に一度だけ行う。
+    """
+
+    def __init__(self, *, tagger, settings, image_paths, decision_resolver,
+                 log_gui, stop_checker, get_string, progress_cb, failed_paths,
+                 changes_out, stats, unsupported_reason=None):
+        self.tagger = tagger
+        self.settings = settings
+        self.image_paths = list(image_paths)
+        self.decision_resolver = decision_resolver
+        self.log_gui_cb = log_gui
+        self.stop_checker = stop_checker
+        self.get_string_fn = get_string if get_string else _get_string
+        self.progress_cb = progress_cb
+        self.failed_paths = failed_paths
+        self.changes_out = changes_out
+        self.stats = stats
+        self.mode: ExistingFileMode = settings.get('EXISTING_FILE_MODE', ExistingFileMode.ASK)
+        self.total = len(self.image_paths)
+        self.step = constants.progress_step_for(self.total) if self.total else 1
+        self.result = BatchResult(total=self.total)
+        self.duplicates = duplicate_output_indices(self.image_paths, self._output_for)
+        self.seen_failed: set[Path] = set(failed_paths or ())
+
+        self.contexts: dict[int, ItemContext] = {}
+        # 保持中の最終処分（kind: duplicate / existing_skip / error）
+        self.dispositions: dict[int, tuple[str, ItemContext, Any]] = {}
+        self.head = 0            # 次に最終処分する index
+        self.elig_ptr = 0        # 次に適格判定する index
+        self.ask_pending: int | None = None
+        self.answered_single: set[int] = set()
+        self.pending_submit: deque[int] = deque()
+        self.futures: dict[int, Any] = {}
+        self.prepared: dict[int, PreparedItem] = {}
+        self.reservations: dict[int, int] = {}
+        self.reserved_bytes = 0
+        self.executor = None
+        self.first_submit_at: float | None = None
+        self.last_collect_at: float | None = None
+        self.stop_logged = False
+        self.inference_disabled_reason = unsupported_reason
+        self.fixed_dim = getattr(tagger, "input_batch_dim", None)
+        if not isinstance(self.fixed_dim, int) or isinstance(self.fixed_dim, bool) or self.fixed_dim <= 0:
+            self.fixed_dim = None
+
+        cfg = getattr(tagger, "inference_config", None)
+        size = getattr(cfg, "input_size", 448)
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            size = 448
+        self.input_size = size
+        extra_names = getattr(cfg, "extra_inputs", ()) or ()
+        self.item_bytes_estimate = _tensor_bytes_estimate(size)
+        if "padding_mask" in extra_names:
+            self.item_bytes_estimate += size * size * 4
+
+        provider_class = classify_provider(str(getattr(tagger, "effective_provider", "") or ""))
+        self.provider_class = provider_class
+        onnx_threads = int(settings.get('ONNX_THREADS', 0) or 0)
+        resolved_batch, resolved_workers = resolve_batch_workers(
+            provider_class=provider_class,
+            input_size=size,
+            batch_setting=settings.get('ONNX_BATCH_SIZE', 0),
+            workers_setting=settings.get('ONNX_PREPROCESS_WORKERS', 0),
+            onnx_threads=onnx_threads,
+        )
+        self.base_batch = self.fixed_dim if self.fixed_dim else resolved_batch
+        self.workers = resolved_workers
+        self.cap = self.base_batch
+        self.byte_cap = max(128 * 1024 * 1024, self.base_batch * self.item_bytes_estimate)
+        self.window_cap = self.base_batch * 2
+        self.gap_cap = self.base_batch * 3
+
+        if self.stats is not None:
+            if unsupported_reason:
+                self.stats['final_cap'] = 0
+            elif self.fixed_dim:
+                self.stats['final_cap'] = self.fixed_dim
+            else:
+                self.stats['final_cap'] = self.cap
+        if not unsupported_reason and not self.fixed_dim:
+            # 実効値のデバッグログ（GUI には出さない。新規言語キーは追加しない）。
+            log_dbg(
+                f"onnx pipeline: effective provider={getattr(tagger, 'effective_provider', '')!r} "
+                f"class={provider_class} batch={self.base_batch} workers={self.workers} "
+                f"onnx_threads={onnx_threads}"
+            )
+
+    # --- 基本部品 ---------------------------------------------------------
+    def _output_for(self, path: Path) -> Path:
+        return Path(os.path.splitext(str(path))[0] + ".txt")
+
+    def _log_gui(self, message: str, color: str = "black") -> None:
+        if self.log_gui_cb:
+            self.log_gui_cb(message, color)
+
+    def _index_str(self, ctx: ItemContext) -> str:
+        return f"[{ctx.index + 1}/{ctx.total}]"
+
+    def _stopped(self) -> bool:
+        return bool(self.stop_checker and self.stop_checker())
+
+    def _emit_stop_once(self) -> None:
+        if not self.stop_logged:
+            self.stop_logged = True
+            self._log_gui(self.get_string_fn("TaggerCore", "Tagging_Process_Aborted_By_User"), "red")
+            log_dbg(self.get_string_fn("TaggerCore", "Tagging_Process_Aborted_By_User_Debug"))
+
+    def _mark_failed(self, path: Path) -> None:
+        if path in self.seen_failed:
+            return
+        self.seen_failed.add(path)
+        self.result.failed.append(path)
+        if self.failed_paths is not None:
+            self.failed_paths.append(path)
+
+    def _emit_progress(self, done: int) -> None:
+        if self.progress_cb and (done % self.step == 0 or done == self.total):
+            self.progress_cb(done, self.total)
+
+    def _add_prep_stats(self, item: PreparedItem) -> None:
+        if self.stats is None:
+            return
+        self.stats['load_s'] = float(self.stats.get('load_s', 0.0)) + item.load_s
+        self.stats['preprocess_worker_s'] = float(self.stats.get('preprocess_worker_s', 0.0)) + item.preprocess_s
+
+    def _release_reservation(self, idx: int) -> None:
+        amount = self.reservations.pop(idx, 0)
+        self.reserved_bytes -= amount
+
+    # --- 最終処分 ---------------------------------------------------------
+    def _finalize_disposition(self, idx: int, *, emit_progress: bool = True) -> None:
+        kind, ctx, payload = self.dispositions.pop(idx)
+        current_index_str = self._index_str(ctx)
+        if kind == "duplicate":
+            self.result.skipped += 1
+            log_dbg(f"tagging: {ctx.image_path} shares {ctx.output_path.name} with an "
+                    f"earlier image in this batch; skipping it.")
+            self._log_gui(self.get_string_fn(
+                "TaggerCore", "Tag_Skipped_Duplicate_Output",
+                current_index_str=current_index_str, output_path_name=ctx.output_path.name), "orange")
+        elif kind == "existing_skip":
+            self.result.skipped += 1
+            log_dbg(self.get_string_fn(
+                "TaggerCore", "Tag_Output_Skipped_Existing_File",
+                current_index_str=current_index_str, relative_path=str(ctx.relative_path)))
+        else:  # error
+            self.result.errors += 1
+            self._mark_failed(ctx.image_path)
+            prep: PreparedItem | None = payload.get("prep") if isinstance(payload, dict) else None
+            if prep is not None:
+                self._add_prep_stats(prep)
+            cause = payload.get("cause") if isinstance(payload, dict) else None
+            if cause is not None and prep is not None and prep.error_kind == "load":
+                log_dbg(self.get_string_fn(
+                    "TaggerCore", "Image_Load_Failed", current_index_str=current_index_str,
+                    relative_path=str(ctx.relative_path), type_e_name=type(cause).__name__, e=str(cause)))
+                self._log_gui(self.get_string_fn(
+                    "TaggerCore", "Image_Load_Failed_Short", current_index_str=current_index_str,
+                    relative_path_name=ctx.relative_path.name), "red")
+            else:
+                log_dbg(self.get_string_fn(
+                    "TaggerCore", "Tag_Inference_Failed", current_index_str=current_index_str,
+                    relative_path=str(ctx.relative_path),
+                    type_e_name=type(cause).__name__ if cause else "RuntimeError",
+                    e=str(cause) if cause else "inference unavailable"))
+                self._log_gui(self.get_string_fn(
+                    "TaggerCore", "Tag_Inference_Failed_Short", current_index_str=current_index_str,
+                    relative_path_name=ctx.relative_path.name), "red")
+        self._release_reservation(idx)
+        self.head = idx + 1
+        if emit_progress:
+            self._emit_progress(self.head)
+
+    def _finalize_write_outcome(self, idx: int, outcome: ItemOutcome, *, emit_progress: bool = True) -> None:
+        ctx = self.contexts[idx]
+        if outcome.kind == _OUTCOME_WRITTEN:
+            self.result.written += 1
+            self.result.changes.append(outcome.change)
+            if self.changes_out is not None:
+                self.changes_out.append(outcome.change)
+        elif outcome.kind == _OUTCOME_UNCHANGED:
+            self.result.unchanged += 1
+        elif outcome.kind == _OUTCOME_ERROR:
+            self.result.errors += 1
+            self._mark_failed(ctx.image_path)
+        self.head = idx + 1
+        if emit_progress:
+            self._emit_progress(self.head)
+
+    def _write_item(self, idx: int, tag_result) -> ItemOutcome:
+        ctx = self.contexts[idx]
+        write_start = perf_counter()
+        try:
+            return _write_tag_outcome(
+                results=[tag_result], tagger=self.tagger, settings=self.settings,
+                output_path=ctx.output_path, existed=ctx.existed, decision=ctx.decision,
+                mode=ctx.mode, current_index_str=self._index_str(ctx),
+                relative_path=ctx.relative_path, core_log_gui=self._log_gui,
+                _get_string_internal=self.get_string_fn,
+            )
+        finally:
+            if self.stats is not None:
+                self.stats['write_s'] = float(self.stats.get('write_s', 0.0)) + (perf_counter() - write_start)
+
+    # --- 適格判定 ---------------------------------------------------------
+    def _eligibility(self, idx: int) -> str:
+        """1件の適格判定を行う。戻り値は duplicate/existing/ask/eligible/error。"""
+        started = perf_counter()
+        try:
+            ctx = ItemContext(
+                index=idx, total=self.total, image_path=self.image_paths[idx],
+                output_path=self._output_for(self.image_paths[idx]), mode=self.mode,
+            )
+            self.contexts[idx] = ctx
+            if idx in self.duplicates:
+                self.dispositions[idx] = ("duplicate", ctx, None)
+                return "duplicate"
+            # 相対パス計算は既存判定より前に行う（現行どおり。例外は致命的）。
+            ctx.relative_path = ctx.image_path.relative_to(self.settings['INPUT_DIR'])
+            ctx.existed = text_is_file(ctx.output_path)
+            if ctx.existed:
+                if self.mode is ExistingFileMode.SKIP:
+                    self.dispositions[idx] = ("existing_skip", ctx, None)
+                    return "existing"
+                if self.mode is ExistingFileMode.ASK and self.decision_resolver is None:
+                    self.dispositions[idx] = ("existing_skip", ctx, None)
+                    return "existing"
+                if self.inference_disabled_reason:
+                    self.dispositions[idx] = ("error", ctx, {"cause": RuntimeError(str(self.inference_disabled_reason)), "prep": None})
+                    return "error"
+                if is_ask_target(ctx.output_path, self.mode, self.decision_resolver):
+                    return "ask"
+            ctx.decision = (
+                OverwriteDecision.OVERWRITE if self.mode is ExistingFileMode.OVERWRITE
+                else OverwriteDecision.APPEND if self.mode is ExistingFileMode.APPEND
+                else None
+            )
+            if self.inference_disabled_reason:
+                self.dispositions[idx] = ("error", ctx, {"cause": RuntimeError(str(self.inference_disabled_reason)), "prep": None})
+                return "error"
+            return "eligible"
+        finally:
+            if self.stats is not None:
+                self.stats['eligibility_s'] = float(self.stats.get('eligibility_s', 0.0)) + (perf_counter() - started)
+
+    # --- 前処理プール -----------------------------------------------------
+    def _window_count(self) -> int:
+        return len(self.futures) + len(self.prepared) + len(self.pending_submit)
+
+    def _window_allows(self) -> bool:
+        return (
+            self._window_count() < self.window_cap
+            and self.reserved_bytes + self.item_bytes_estimate <= self.byte_cap
+        )
+
+    def _ensure_executor(self):
+        if self.executor is None:
+            self.executor = ThreadPoolExecutor(
+                max_workers=max(1, self.workers), thread_name_prefix="onnx-preprocess")
+        return self.executor
+
+    def _submit(self, idx: int) -> None:
+        executor = self._ensure_executor()
+        self.reservations[idx] = self.item_bytes_estimate
+        self.reserved_bytes += self.item_bytes_estimate
+        if self.first_submit_at is None:
+            self.first_submit_at = perf_counter()
+        self.futures[idx] = executor.submit(self.tagger.prepare_one, self.contexts[idx].image_path)
+
+    def _collect_done(self) -> None:
+        if not self.futures:
+            return
+        done = [idx for idx, fut in self.futures.items() if fut.done()]
+        for idx in done:
+            fut = self.futures.pop(idx)
+            prepared = fut.result()  # ワーカー例外は致命的として伝播する
+            self.last_collect_at = perf_counter()
+            if prepared.error_kind is None and prepared.tensor is None:
+                prepared.error_kind = "inference"
+                prepared.error = RuntimeError("prepared item has no tensor")
+            if prepared.error_kind is not None:
+                # 前処理エラーは最終処分まで予約を保持し、順序を保って処分する。
+                self.dispositions[idx] = ("error", self.contexts[idx], {"cause": prepared.error, "prep": prepared})
+            else:
+                self.prepared[idx] = prepared
+
+    def _wait_some(self) -> None:
+        if self.futures:
+            _futures_wait(list(self.futures.values()), timeout=0.05, return_when=FIRST_COMPLETED)
+            self._collect_done()
+
+    # --- バッチ形成 -------------------------------------------------------
+    def _collect_batch(self) -> list[int]:
+        batch: list[int] = []
+        idx = self.head
+        while idx < self.total:
+            if idx in self.dispositions:
+                idx += 1
+                continue
+            if self.ask_pending is not None and idx >= self.ask_pending:
+                break
+            if idx >= self.elig_ptr and idx not in self.contexts:
+                break
+            if idx in self.answered_single:
+                if idx in self.prepared:
+                    return [idx]
+                break
+            if idx in self.prepared:
+                batch.append(idx)
+                if len(batch) >= self.cap:
+                    break
+                idx += 1
+                continue
+            # 未準備の適格件（投入済み・投入待ち・未判定）は先行できない。
+            break
+        return batch
+
+    def _flush_allowed(self, batch: list[int]) -> bool:
+        if not batch:
+            return False
+        if len(batch) >= self.cap:
+            return True
+        if self.answered_single and batch[0] in self.answered_single:
+            return True
+        if self.elig_ptr >= self.total and not self.futures and not self.pending_submit:
+            return True
+        if self.ask_pending is not None:
+            return True
+        if self.elig_ptr - self.head >= self.gap_cap:
+            return True
+        window_full = self._window_count() >= self.window_cap or self.reserved_bytes >= self.byte_cap
+        if window_full and not self.futures:
+            return True
+        return False
+
+    # --- 推論と書込 -------------------------------------------------------
+    def _discard_next_window(self, keep: set[int]) -> None:
+        """MemoryError での半減時、次ウィンドウの準備済み分を破棄して再投入待ちへ戻す。"""
+        for idx in list(self.prepared):
+            if idx in keep:
+                continue
+            del self.prepared[idx]
+            self._release_reservation(idx)
+            self.pending_submit.appendleft(idx)
+        # 破棄分は適格判定結果を保持したまま QUEUED へ戻すため、投入順は元順に寄せる。
+        self.pending_submit = deque(sorted(self.pending_submit))
+
+    def _attempt_infer(self, batch: list[int], *, force: bool = False) -> None:
+        """1バッチ分の推論を試み、成功時は書込・最終処分まで行う。"""
+        if self._stopped() and not force:
+            raise _PipelineStop()
+        items = [self.prepared.pop(idx) for idx in batch]
+        for idx in batch:
+            self._release_reservation(idx)
+        infer_start = perf_counter()
+        try:
+            results = self.tagger.infer_prepared(
+                items,
+                thresholds=self.settings.get('TAG_THRESHOLDS'),
+                max_tags=self.settings.get('MAX_TAGS_PER_CATEGORY'),
+                stats=self.stats,
+            )
+            if len(results) != len(items):
+                raise ValueError(f"infer_prepared returned {len(results)} results for {len(items)} items")
+        except Exception as e:
+            infer_s = perf_counter() - infer_start
+            if self.stats is not None:
+                self.stats['inference_s'] = float(self.stats.get('inference_s', 0.0)) + infer_s
+                self.stats['inference_errors'] = int(self.stats.get('inference_errors', 0)) + 1
+            if self.fixed_dim:
+                for _item in items:
+                    self._add_prep_stats(_item)
+                raise _PipelineFixedFailure(batch, e) from e
+            if len(batch) == 1:
+                idx = batch[0]
+                self.dispositions[idx] = ("error", self.contexts[idx], {"cause": e, "prep": items[0]})
+                return
+            # 分割して再試行するため、準備済みアイテムを戻す（前処理統計は
+            # 成功した消費時・最終処分時にだけ数える）。
+            for pos, idx in enumerate(batch):
+                self.prepared[idx] = items[pos]
+            if len(batch) >= self.cap:
+                self.cap = max(1, (self.cap + 1) // 2)
+                if self.stats is not None:
+                    self.stats['halved'] = True
+                    self.stats['final_cap'] = self.cap
+                log_dbg("onnx pipeline: inference failed at full batch; halving the effective cap")
+                if isinstance(e, MemoryError):
+                    self._discard_next_window(set(batch))
+            mid = (len(batch) + 1) // 2
+            self._attempt_infer(batch[:mid])
+            # 半減後の後半も、書き切る前に停止が入れば残りは未推論として止まる。
+            self._attempt_infer(batch[mid:])
+            return
+
+        # 成功: 書込と最終処分を入力順に行う。途中の保持分も順に処分する。
+        for _item in items:
+            self._add_prep_stats(_item)
+        outcomes = {idx: results[pos] for pos, idx in enumerate(batch)}
+        idx = self.head
+        last = batch[-1]
+        while idx <= last:
+            if idx in self.dispositions:
+                self._finalize_disposition(idx)
+            elif idx in outcomes:
+                outcome = self._write_item(idx, outcomes.pop(idx))
+                self._finalize_write_outcome(idx, outcome)
+            else:  # pragma: no cover - バッチ形成の不変条件で到達しない
+                raise RuntimeError(f"pipeline lost track of item {idx}")
+            idx = self.head
+
+    # --- ASK --------------------------------------------------------------
+    def _handle_ask(self) -> None:
+        idx = self.ask_pending
+        assert idx is not None
+        ctx = self.contexts[idx]
+        # チェックポイント1相当: resolver 呼び出し前に停止していれば呼ばない。
+        if self._stopped():
+            raise _PipelineStop()
+        self.ask_pending = None
+        decision = self.decision_resolver(ctx.output_path)  # 例外は致命的として伝播
+        if decision is OverwriteDecision.SKIP:
+            self.dispositions[idx] = ("existing_skip", ctx, None)
+            return
+        ctx.decision = decision
+        self.answered_single.add(idx)
+        self.pending_submit.append(idx)
+
+    # --- 停止時の残件処理 ---------------------------------------------------
+    def _sweep_stop(self) -> None:
+        self.result.stopped_at = self.head
+        while self.head < self.total:
+            idx = self.head
+            if idx in self.dispositions:
+                self._finalize_disposition(idx, emit_progress=False)
+                continue
+            if idx in self.contexts:
+                # 適格判定済みだが未推論（ASK未回答・投入済み・準備済み含む）は error。
+                ctx = self.contexts[idx]
+                if idx in self.prepared:
+                    self._add_prep_stats(self.prepared.pop(idx))
+                self._release_reservation(idx)
+                self.result.errors += 1
+                self._mark_failed(ctx.image_path)
+                self.head = idx + 1
+                continue
+            # 未到達分は相対パスを計算せずに分類する。
+            if idx in self.duplicates:
+                self.result.skipped += 1
+                fake = ItemContext(index=idx, total=self.total, image_path=self.image_paths[idx],
+                                   output_path=self._output_for(self.image_paths[idx]), mode=self.mode)
+                self.contexts[idx] = fake
+                self.dispositions[idx] = ("duplicate", fake, None)
+                self._finalize_disposition(idx, emit_progress=False)
+                continue
+            output_path = self._output_for(self.image_paths[idx])
+            if self.mode is ExistingFileMode.SKIP and text_is_file(output_path):
+                self.result.skipped += 1
+                self.head = idx + 1
+                continue
+            if (self.mode is ExistingFileMode.ASK and self.decision_resolver is None
+                    and text_is_file(output_path)):
+                self.result.skipped += 1
+                self.head = idx + 1
+                continue
+            self.result.errors += 1
+            self._mark_failed(self.image_paths[idx])
+            self.head = idx + 1
+
+    # --- 致命的例外時の後片付け ---------------------------------------------
+    def _fatal_cleanup(self) -> None:
+        """保持分を会計してから例外を伝播する（呼び出し側の wrapper が使う）。"""
+        # 推論済み（準備済み成功分）があれば書き切る。
+        self._collect_done()
+        batch = self._collect_batch()
+        if batch:
+            try:
+                self._attempt_infer(batch)
+            except Exception:
+                pass
+        while self.head < self.total and self.head in self.dispositions:
+            self._finalize_disposition(self.head, emit_progress=False)
+        while self.head < self.total and self.head in self.contexts:
+            ctx = self.contexts[self.head]
+            if self.head in self.prepared:
+                self._add_prep_stats(self.prepared.pop(self.head))
+            self._release_reservation(self.head)
+            self.result.errors += 1
+            self._mark_failed(ctx.image_path)
+            self.head += 1
+
+    # --- メインループ -------------------------------------------------------
+    def run(self) -> list:
+        try:
+            self._run_loop()
+        except _PipelineStop:
+            self._emit_stop_once()
+            self._sweep_stop()
+        finally:
+            if self.executor is not None:
+                # 停止・致命的例外では未実行 future を捨てる。正常終了時は全て完了済み。
+                stopped = self.result.stopped_at is not None
+                self.executor.shutdown(wait=True, cancel_futures=stopped)
+                self.executor = None
+            if self.stats is not None and self.first_submit_at is not None and self.last_collect_at is not None:
+                self.stats['preprocess_wall_s'] = max(
+                    float(self.stats.get('preprocess_wall_s', 0.0)),
+                    self.last_collect_at - self.first_submit_at,
+                )
+        return self.result.changes
+
+    def _run_loop(self) -> None:
+        while self.head < self.total:
+            # --- 投入フェーズ ---
+            while True:
+                if self.pending_submit and self._window_allows():
+                    idx = self.pending_submit[0]
+                    force = idx in self.answered_single
+                    if self._stopped() and not force:
+                        raise _PipelineStop()
+                    self.pending_submit.popleft()
+                    self._submit(idx)
+                    continue
+                if self.ask_pending is not None:
+                    break
+                if self.elig_ptr >= self.total:
+                    break
+                if self.elig_ptr - self.head >= self.gap_cap:
+                    break
+                if not self._window_allows() and not self.inference_disabled_reason:
+                    break
+                if self._stopped():
+                    raise _PipelineStop()
+                idx = self.elig_ptr
+                try:
+                    outcome = self._eligibility(idx)
+                except Exception:
+                    # 現在 index は未最終処分の場合だけ failed へ入れる。
+                    self.result.errors += 1
+                    self._mark_failed(self.image_paths[idx])
+                    self.head = idx + 1
+                    raise
+                self.elig_ptr += 1
+                if outcome == "ask":
+                    self.ask_pending = idx
+                    break
+                if outcome == "eligible":
+                    if self._stopped():
+                        raise _PipelineStop()
+                    self._submit(idx)
+                # duplicate/existing/error は保持分として次周で処分する。
+            # --- 最終処分フェーズ ---
+            if self.head in self.dispositions:
+                self._finalize_disposition(self.head)
+                continue
+            if self.ask_pending is not None and self.head == self.ask_pending:
+                self._handle_ask()
+                continue
+            self._collect_done()
+            if self.head in self.dispositions:
+                self._finalize_disposition(self.head)
+                continue
+            batch = self._collect_batch()
+            if batch and self._flush_allowed(batch):
+                self._attempt_infer(batch, force=batch[0] in self.answered_single)
+                continue
+            if self.futures:
+                self._wait_some()
+                continue
+            if self.pending_submit and self._window_allows():
+                continue  # 次周の投入フェーズへ（停止チェックを経由する）
+            if batch:
+                # flush 条件に当たらないが前進手段がない場合は部分flushで進める。
+                self._attempt_infer(batch, force=batch[0] in self.answered_single)
+                continue
+            if self.elig_ptr < self.total and not self.futures and not self.prepared:
+                # ウィンドウが塞がれて前進できない異常系。保持分を処分して先へ進める。
+                if self.head in self.dispositions:
+                    self._finalize_disposition(self.head)
+                    continue
+                raise RuntimeError("onnx pipeline made no progress")
+            if self.futures:
+                self._wait_some()
+                continue
+            # 残りは保持分だけのはず。先頭から処分する。
+            if self.head in self.dispositions:
+                self._finalize_disposition(self.head)
+                continue
+            break
+
+
+def _run_tagging_pipeline(
+    *,
+    tagger,
+    settings,
+    image_paths,
+    decision_resolver,
+    log_gui,
+    stop_checker,
+    get_string,
+    progress_cb,
+    failed_paths,
+    changes_out,
+    stats,
+    unsupported_reason=None,
+) -> list:
+    """タグ付けパイプラインの入口。process_image_loop からだけ呼ばれる。"""
+    pipeline = _TaggingPipeline(
+        tagger=tagger, settings=settings, image_paths=image_paths,
+        decision_resolver=decision_resolver, log_gui=log_gui,
+        stop_checker=stop_checker, get_string=get_string,
+        progress_cb=progress_cb, failed_paths=failed_paths,
+        changes_out=changes_out, stats=stats,
+        unsupported_reason=unsupported_reason,
+    )
+    try:
+        pipeline.run()
+        return pipeline.result
+    except _PipelineFixedFailure as fixed:
+        # 固定バッチ失敗: そのバッチと残りの適格分を推論なしで error 化して会計を閉じる。
+        pipeline.inference_disabled_reason = str(fixed.cause)
+        for idx in fixed.batch_indices:
+            if idx >= pipeline.head and idx not in pipeline.dispositions:
+                prep = pipeline.prepared.pop(idx, None)
+                pipeline.dispositions[idx] = (
+                    "error", pipeline.contexts[idx], {"cause": fixed.cause, "prep": prep})
+        # 実行中・準備済みの残りは破棄し、error として列挙し直す。
+        for idx in list(pipeline.futures):
+            pipeline.futures.pop(idx)
+        for idx in list(pipeline.pending_submit):
+            pipeline.pending_submit.remove(idx)
+        for idx in list(pipeline.prepared):
+            prep = pipeline.prepared.pop(idx)
+            pipeline.dispositions[idx] = (
+                "error", pipeline.contexts[idx], {"cause": fixed.cause, "prep": prep})
+        # 適格判定済みで未投入のものも error として保持分へ回す。
+        for idx in list(pipeline.contexts):
+            if idx >= pipeline.head and idx not in pipeline.dispositions:
+                pipeline.dispositions[idx] = (
+                    "error", pipeline.contexts[idx], {"cause": fixed.cause, "prep": None})
+        pipeline.answered_single.clear()
+        pipeline.ask_pending = None
+        while pipeline.head < pipeline.total and pipeline.head in pipeline.dispositions:
+            pipeline._finalize_disposition(pipeline.head)
+        # 未到達分は適格判定だけを行って error/skipped に寄せる。
+        while pipeline.elig_ptr < pipeline.total:
+            idx = pipeline.elig_ptr
+            outcome = pipeline._eligibility(idx)
+            pipeline.elig_ptr += 1
+            if outcome == "ask":
+                # 非対応・固定失敗時はダイアログを出さず error とする。
+                pipeline.ask_pending = None
+                pipeline.dispositions[idx] = (
+                    "error", pipeline.contexts[idx], {"cause": fixed.cause, "prep": None})
+            if idx in pipeline.dispositions and pipeline.head == idx:
+                pipeline._finalize_disposition(idx)
+        while pipeline.head < pipeline.total and pipeline.head in pipeline.dispositions:
+            pipeline._finalize_disposition(pipeline.head)
+        if pipeline.executor is not None:
+            pipeline.executor.shutdown(wait=True, cancel_futures=True)
+            pipeline.executor = None
+        return pipeline.result
+    except BaseException:
+        # 致命的例外: 保持分を会計してから伝播する（サマリは出さない）。
+        try:
+            pipeline._fatal_cleanup()
+        finally:
+            if pipeline.executor is not None:
+                pipeline.executor.shutdown(wait=True, cancel_futures=True)
+                pipeline.executor = None
+        raise
+
+
+
+
 def process_image_loop(
     tagger: OnnxTagger,
     settings: dict[str, Any],
@@ -1914,6 +2647,28 @@ def process_image_loop(
             if stats is not None:
                 stats['write_s'] = float(stats.get('write_s', 0.0)) + (perf_counter() - _write_start)
 
+    _unsupported_reason = getattr(tagger, "unsupported_reason", None)
+    _fixed_dim = getattr(tagger, "input_batch_dim", None)
+    if stats is not None:
+        if _unsupported_reason:
+            stats['final_cap'] = 0
+        elif isinstance(_fixed_dim, int) and not isinstance(_fixed_dim, bool) and _fixed_dim > 0:
+            stats['final_cap'] = _fixed_dim
+    if _unsupported_reason or (not force_legacy and _pipeline_compatible(tagger)):
+        _pipe_result = _run_tagging_pipeline(
+            tagger=tagger, settings=settings, image_paths=image_paths,
+            decision_resolver=decision_resolver, log_gui=log_gui,
+            stop_checker=stop_checker, get_string=_get_string_internal,
+            progress_cb=progress_cb, failed_paths=failed_paths,
+            changes_out=changes_out, stats=stats,
+            unsupported_reason=str(_unsupported_reason) if _unsupported_reason else None,
+        )
+        core_log_gui(_get_string_internal(
+            "TaggerCore", "Batch_Summary",
+            written=_pipe_result.written, appended=_pipe_result.appended, skipped=_pipe_result.skipped,
+            unchanged=_pipe_result.unchanged, errors=_pipe_result.errors, total=_pipe_result.total), "blue")
+        return _pipe_result.changes
+
     result = run_batch(
         image_paths,
         mode=mode,
@@ -2009,6 +2764,23 @@ def main(decision_resolver: Callable[[Path], OverwriteDecision] | None = None, l
     if not tagger or not settings_dict:
         core_log_gui(_get_string_internal("TaggerCore", "Error_Tagger_Init_Failed_GUI"), "red")
         return
+
+    # 実効provider表示と非対応理由の表示・未検証化（ワーカー経路と同じ扱い）。
+    try:
+        _on_gpu = (tagger.session.get_providers() or [""])[0] == "CUDAExecutionProvider"
+    except Exception:
+        _on_gpu = False
+    core_log_gui(_get_string_internal(
+        "Workers", "TaggerThreadWorker_Provider_Gpu" if _on_gpu else "TaggerThreadWorker_Provider_Cpu"),
+        "green" if _on_gpu else "black")
+    _unsupported_reason = getattr(tagger, "unsupported_reason", None)
+    if _unsupported_reason:
+        core_log_gui(str(_unsupported_reason), "orange")
+        try:
+            from app_settings import update_model_verification_status
+            update_model_verification_status(app_settings.model.model_id, False, _get_string_internal)
+        except Exception as e:
+            log_dbg(f"main: model unverified update failed: {e}")
 
     image_paths = get_image_paths_recursive(settings_dict['INPUT_DIR'])
     if not image_paths:
