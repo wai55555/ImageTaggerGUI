@@ -414,15 +414,28 @@ class GpuRuntimeInstaller:
                     pass
         if kind is None:
             shutil.rmtree(self._root, ignore_errors=True)
+            if self._root.exists():
+                # 消しきれなかったまま manifest だけ消える形にしない: 失敗を記録し、
+                # manifestを残して「壊れたまま」であることを正直に保つ。
+                log_dbg("gpu_runtime: uninstall could not remove gpu_runtime/ completely; "
+                        "leaving the manifest in place")
             return
         # 種別を限定した場合はその種別のファイルとエントリだけを落とす。
+        # root側ファイルの削除失敗は握り潰さない: manifestだけ先に消えると
+        # 孤児ファイルが残り、修復プロンプトが毎回出るループになる。
+        _root_failures: list[str] = []
         for e_item in target_files:
             name = e_item.get("name")
             if name and _is_safe_filename(name):
                 try:
                     (self._root / name).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _root_failures.append(name)
+                    log_dbg(f"gpu_runtime: could not delete {(self._root / name)} ({exc!r})")
+        if _root_failures:
+            log_dbg(f"gpu_runtime: uninstall({kind}) incomplete for {_root_failures}; "
+                    "manifest left in place")
+            return
         remaining = {k: v for k, v in kinds_data.items() if k != kind}
         if not remaining:
             try:

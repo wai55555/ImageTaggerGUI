@@ -456,3 +456,75 @@ def test_gpu_checkbox_kind_follows_route_when_both_usable(monkeypatch, tmp_path)
     assert w.settings.behavior.onnx_device == "directml"
     assert "directml" in w.log_output.toPlainText()  # 再起動要否の表示
     w.close()
+
+
+def test_gpu_checkbox_visible_for_directml_components_even_when_cpu(monkeypatch, tmp_path):
+    """cpu設定でDirectMLトグルが消えず、GUIから再有効化できる（#4）。"""
+    import onnxruntime
+
+    import onnx_providers as OP
+
+    # cpu起動でコア復元済みの状態：EP一覧に DML が無い。
+    monkeypatch.setattr(onnxruntime, "get_available_providers",
+                        lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(OP, "gpu_runtime_ready",
+                        lambda *a, **k: k.get("provider_name") == "DmlExecutionProvider")
+    monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: [0x1002])
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = cpu\n", encoding="utf-8")
+    w = _mw_ready()
+    assert w.use_gpu_check.isHidden() is False
+    assert w.use_gpu_check.isChecked() is False
+    assert w.use_gpu_check.property("gpu_kind") == "directml"
+
+    saved = []
+    monkeypatch.setattr(w, "save_current_config", lambda: saved.append(True))
+    w.use_gpu_check.setChecked(True)
+    assert w.settings.behavior.onnx_device == "directml"
+    w.close()
+
+
+def test_no_cuda_prompt_for_directml_only_spec(monkeypatch, tmp_path):
+    """--directml-only なビルドではCUDA提案を出さない（#8）。"""
+    import onnxruntime
+
+    import gpu_runtime as GR
+    import onnx_providers as OP
+
+    monkeypatch.setattr(onnxruntime, "get_available_providers",
+                        lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(OP, "has_nvidia_gpu", lambda *a, **k: True)
+    monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: False)
+    monkeypatch.setattr(GR, "load_component_spec", lambda *a, **k: {
+        "schema": 1, "ort_version": "1.23.0", "direct": [], "wheels": [],
+        "directml": {"direct": [], "wheels": [{"bytes": 1}]}})
+
+    shown = []
+
+    class _FakeBox:
+        Icon = QMessageBox.Icon
+        ButtonRole = QMessageBox.ButtonRole
+
+        def __init__(self, *a, **k):
+            shown.append(self)
+            self._buttons = []
+
+        def setIcon(self, *a, **k): pass
+        def setWindowTitle(self, *a, **k): pass
+        def setText(self, *a, **k): pass
+
+        def addButton(self, label, role):
+            btn = object()
+            self._buttons.append(btn)
+            return btn
+
+        def exec(self):
+            pass
+
+        def clickedButton(self):
+            return self._buttons[1] if len(self._buttons) > 1 else None
+
+    import main_window as MW
+    monkeypatch.setattr(MW, "QMessageBox", _FakeBox)
+    w = _mw_ready()
+    assert shown == [], "CUDA提案ダイアログが出てはいけない"
+    w.close()

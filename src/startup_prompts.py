@@ -101,6 +101,8 @@ class StartupPrompts:
 
         if kind == "directml" and not spec.get("directml"):
             return  # this build bundles no DirectML components -> nothing to offer
+        if kind == "cuda" and not (spec.get("direct") or spec.get("wheels")):
+            return  # --directml-only なビルドではCUDA提案は必ず失敗するだけなので出さない
         gb = gpu_runtime.spec_total_bytes(spec, kind) / (1024 ** 3)
         size_txt = (f"{gb:.1f} GB" if gb >= 0.05
                     else self.mw.locale_manager.get_string("Gpu", "Prompt_Size_Unknown"))
@@ -133,14 +135,14 @@ class StartupPrompts:
                 except Exception as exc:  # noqa: BLE001
                     write_debug_log(f"_maybe_prompt_gpu_setup: could not clear broken gpu_runtime/ ({exc!r})")
                 if onnx_providers.gpu_runtime_partial(kind=kind):
-                    # uninstall() swallows per-file OSError (locked/permission-denied
-                    # files) so gpu_runtime/ can survive it; the repair prompt will
-                    # then keep reappearing despite Never (cubic review, PR #21).
-                    # There's no unconditional way to force-remove a locked file, so
-                    # this is diagnostic only - the existing `onnx_device = cpu`
-                    # config escape hatch still stops the prompt outright.
+                    # 削除しきれなかった場合は、修復プロンプトの無限ループを止めるため
+                    # onnx_device=cpu へ落とす（プロンプト自体が止まる）。壊れた
+                    # gpu_runtime/ は残るが、GPU提案はもう繰り返されない。
                     write_debug_log("_maybe_prompt_gpu_setup: gpu_runtime/ still present after "
-                                    "uninstall() - the repair prompt may reappear next launch")
+                                    "uninstall(); falling back to onnx_device=cpu to stop "
+                                    "the repair prompt loop")
+                    beh.onnx_device = "cpu"
+                    self.mw.save_current_config()
 
     def _maybe_prompt_update_check(self):
         """起動時に新バージョンの有無を確認し、あれば通知する（通知型のみ。ダウンロード・

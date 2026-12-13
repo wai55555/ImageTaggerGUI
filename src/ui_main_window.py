@@ -245,8 +245,10 @@ class Ui_MainWindow:
             _cuda_usable = bool("CUDAExecutionProvider" in _available
                                 and _op_for_route.gpu_runtime_ready(
                                     provider_name="CUDAExecutionProvider"))
-            _dml_usable = bool("DmlExecutionProvider" in _available
-                               and _op_for_route.gpu_runtime_ready(
+            # DirectMLは「コンポーネント導入済み」も表示条件にする: cpu設定で
+            # 起動すると原本コア復元によりEPが消え、EP条件だけではトグル自体が
+            # 消えてGUIから再有効化できなくなる。ONにすれば次回起動でコアが差し替わる。
+            _dml_usable = bool(_op_for_route.gpu_runtime_ready(
                                    provider_name="DmlExecutionProvider"))
             gpu_usable = _cuda_usable or _dml_usable
             # 種別は route 基準（明示設定→列挙ベンダー→route判定）。usable は

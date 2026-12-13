@@ -438,23 +438,20 @@ def test_uninstall_defers_when_backup_stale_and_next_launch_finishes(tmp_path, m
     assert (root / "onnxruntime.dll").is_file(), "gpu_runtime側も保留中残す"
     assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"
 
-    # 次回起動: .bak が使えない間は成功扱いにせず、marker/.bak/root を残して
-    # 理由を記録する（#3: 回復路を残す）。
+    # 次回起動: .bak が使えない（stale）場合は、我々の差し替えコアを残したまま
+    # 後始末だけ完了させ、理由を記録してこの起動だけ失敗を返す（#3回復路）。
+    # marker は消えるので次回起動は詰まらない。
     assert prov.prepare_runtime(tmp_path, device="cpu") is False
-    assert marker.is_file()
-    assert (capi / "onnxruntime.dll.bak").is_file()
-    assert (root / "onnxruntime.dll").is_file()
-    assert "stale or unstamped" in (prov.prepare_failure_reason() or "")
-
-    # 回復: スタンプが現在版と一致すれば次回起動で復元＋後始末が完了する。
-    (capi / "onnxruntime.dll.bak.version").write_text("1.23.0", encoding="utf-8")
-    assert prov.prepare_runtime(tmp_path, device="cpu") is True
     assert not marker.exists()
-    assert not (root / "onnxruntime.dll").exists()
     assert not (capi / "onnxruntime.dll.bak").exists()
-    assert (capi / "onnxruntime.dll").read_bytes() == b"ancient-core"
+    assert not (root / "onnxruntime.dll").exists()
+    assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"  # コア自体は残置
+    assert "left in place" in (prov.prepare_failure_reason() or "")
     data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     assert set(data["kinds"]) == {"cuda"}
+
+    # 次の起動では marker が無いので通常どおり進む（回復路が開いている）。
+    assert prov.prepare_runtime(tmp_path, device="cpu") is True
 
 
 def test_preload_default_directml_prepares_without_importing_ort(tmp_path, monkeypatch):
@@ -636,3 +633,142 @@ def test_ort_version_public_api_reads_without_import(monkeypatch):
     stub.__version__ = "7.7.7"  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "onnxruntime", stub)
     assert tagger_engine.ort_version() == "7.7.7"
+
+
+# --- 第4回レビュー指摘分 ---------------------------------------------------
+
+def test_restore_core_when_dst_missing_and_bak_usable(tmp_path, monkeypatch):
+    """dst欠落＋使える.bak では復元する（#1）。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime.dll").unlink()
+    (capi / "onnxruntime.dll.bak").write_bytes(b"orig-core")
+    (capi / "onnxruntime.dll.bak.version").write_text("1.23.0", encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is True
+    assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"
+
+
+def test_restore_core_swapped_without_backup_records_reason(tmp_path, monkeypatch):
+    """差し替え済みコア＋.bak無しは無言で成功にしない（#1）。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")  # rootコピーと一致＝差し替え済み
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False
+    assert "no backup" in (prov.prepare_failure_reason() or "")
+
+
+def test_restore_core_old_swapped_copy_via_manifest_sha(tmp_path, monkeypatch):
+    """rootコピーが更新済みでも、manifest sha一致の旧コピーは復元対象（#1）。"""
+    import hashlib as _hl
+
+    root = _two_kind_manifest(tmp_path)
+    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    data["kinds"]["directml"]["files"][0]["sha256"] = _hl.sha256(b"dml-core").hexdigest()
+    (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    (root / "onnxruntime.dll").write_bytes(b"newer-dml-core")  # 再DLで置き換わった新コピー
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")  # capiには旧差し替えコア
+    (capi / "onnxruntime.dll.bak").write_bytes(b"orig-core")
+    (capi / "onnxruntime.dll.bak.version").write_text("1.23.0", encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is True
+    assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"
+
+
+def test_mirror_does_not_rebackup_known_swapped_copy(tmp_path, monkeypatch):
+    """dstが既知の差し替えコピーなら再退避で原本を上書きしない（#2）。"""
+    import hashlib as _hl
+
+    root = _two_kind_manifest(tmp_path)
+    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    data["kinds"]["directml"]["files"][0]["sha256"] = _hl.sha256(b"old-swapped").hexdigest()
+    (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    (root / "onnxruntime.dll").write_bytes(b"new-core")
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime.dll").write_bytes(b"old-swapped")
+    (capi / "onnxruntime.dll.bak").write_bytes(b"ancient-core")
+    (capi / "onnxruntime.dll.bak.version").write_text("0.0.1", encoding="utf-8")
+
+    files = [{"name": "onnxruntime.dll", "location": "capi"}]
+    assert prov._mirror_capi_files(files, root, prov._ORT_DEFAULT) is True
+    assert (capi / "onnxruntime.dll").read_bytes() == b"new-core"
+    # .bak は差し替えコピーで上書きされず、スタンプも旧まま（公開順序の安全側）。
+    assert (capi / "onnxruntime.dll.bak").read_bytes() == b"ancient-core"
+    assert (capi / "onnxruntime.dll.bak.version").read_text(encoding="utf-8") == "0.0.1"
+
+
+def test_mirror_same_size_different_content_is_not_skipped(tmp_path, monkeypatch):
+    """サイズ一致だけではスキップせず内容を直す／失敗を伝播する（#6）。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime_providers_cuda.dll").write_bytes(b"XXXX-XXXX")  # 同サイズ・別内容
+    files = prov._read_ready_files(tmp_path, kind="cuda")
+    assert files is not None
+    assert prov._mirror_capi_files(files, tmp_path / "gpu_runtime", prov._ORT_DEFAULT) is True
+    assert (capi / "onnxruntime_providers_cuda.dll").read_bytes() == b"cuda-prov"
+
+    # ソース欠落は失敗として伝播する。
+    assert prov._mirror_capi_files(
+        [{"name": "nope.dll", "location": "capi"}], tmp_path / "gpu_runtime",
+        prov._ORT_DEFAULT) is False
+
+
+def test_prepare_cuda_propagates_mirror_failure(tmp_path, monkeypatch):
+    """CUDA側prepareはミラー失敗を成功扱いにしない（#6）。"""
+    _two_kind_manifest(tmp_path)
+    _fake_capi_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(prov, "_mirror_capi_files", lambda *a, **k: False)
+
+    assert prov.prepare_runtime(tmp_path, device="cuda") is False
+    assert "could not be mirrored" in (prov.prepare_failure_reason() or "")
+
+
+def test_corrupt_pending_marker_recovers_next_launch(tmp_path, monkeypatch):
+    """破損markerは除去され、次回起動が詰まらない（#3）。"""
+    _two_kind_manifest(tmp_path)
+    _fake_capi_env(tmp_path, monkeypatch)
+    (tmp_path / "gpu_runtime" / "uninstall_pending.json").write_text(
+        "not json", encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False
+    assert not (tmp_path / "gpu_runtime" / "uninstall_pending.json").exists()
+    assert prov.prepare_runtime(tmp_path, device="cpu") is True
+
+
+def test_uninstall_root_delete_failure_keeps_manifest(tmp_path):
+    """root側削除失敗時はmanifestを消さず孤児化も成功扱いもしない（#5）。"""
+    import gpu_runtime
+
+    root = tmp_path / "gpu_runtime"
+    (root / "x.dll").mkdir(parents=True)  # unlinkできない「ファイル」
+    (root / "manifest.json").write_text(json.dumps({
+        "schema": 1, "kind": "cuda", "ort_version": "1.23.0",
+        "files": [{"name": "x.dll", "location": "gpu_runtime"}],
+        "kinds": {"cuda": {"ort_version": "1.23.0",
+                           "files": [{"name": "x.dll", "location": "gpu_runtime"}]}},
+    }), encoding="utf-8")
+    gpu_runtime.GpuRuntimeInstaller(base_dir=tmp_path).uninstall(kind="cuda")
+    assert (root / "manifest.json").is_file()
+
+
+def test_session_active_provider_mismatch_is_recorded():
+    """要求EPと実効EPの食い違いを理由として残す（#7）。"""
+
+    class _FakeOrtMismatch:
+        __version__ = "1.23.0"
+
+        def get_available_providers(self):
+            return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+        class _Sess:
+            def get_providers(self):
+                return ["CPUExecutionProvider"]
+
+        def InferenceSession(self, *a, **k):
+            return self._Sess()
+
+    prov.make_session(Path("x.onnx"), prefer="directml", ort_module=_FakeOrtMismatch())
+    reason = prov.last_runtime_fallback_reason()
+    assert reason and "active provider" in reason

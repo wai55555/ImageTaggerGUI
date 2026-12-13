@@ -510,7 +510,11 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
                 return None
             if not _core_entry_ok(root, entry):
                 return None
-            normalized.append({"name": name, "location": entry.get("location", "gpu_runtime")})
+            _norm = {"name": name, "location": entry.get("location", "gpu_runtime")}
+            _sha = entry.get("sha256")
+            if isinstance(_sha, str) and _sha:
+                _norm["sha256"] = _sha
+            normalized.append(_norm)
         return normalized
     files = data.get("files")
     if isinstance(files, list) and files:
@@ -534,7 +538,11 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
                 return None
             if not _core_entry_ok(root, entry):
                 return None
-            normalized.append({"name": name, "location": entry.get("location", "gpu_runtime")})
+            _norm = {"name": name, "location": entry.get("location", "gpu_runtime")}
+            _sha = entry.get("sha256")
+            if isinstance(_sha, str) and _sha:
+                _norm["sha256"] = _sha
+            normalized.append(_norm)
         return normalized
 
     required = data.get("required")
@@ -742,6 +750,11 @@ def make_session(
         active = []
     if active:
         log_dbg(f"{label}: active execution provider = {active[0]}")
+        # 要求EPと実際に効いたEPが食い違う「静かなCPU落ち」も理由を残す（GUI表示用）。
+        if providers != list(CPU_ONLY) and active[0] != providers[0]:
+            _record_fallback(
+                f"{label}: requested {providers} but the active provider is "
+                f"{active[0]}; GPU inference is not in effect")
     return session
 
 
@@ -823,7 +836,13 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
 
     ロード済みコアは unlink できないためアンインストール時に marker を残し、
     次回起動（まだ何もロードしていない時点）で原本復元＋後始末を行う。
-    失敗したら marker を残したまま False（次回再試行される）。
+
+    回復路: 破損markerは理由を記録して除去し（1回だけ失敗を返し、次回起動は進む）、
+    staleな .bak は「現在のdstが我々の差し替えコピーか」で扱いを変える。
+    我々のものであれば .bak を捨てて後始末を完了させ（コア自体は残すため
+    理由を記録し、この起動だけ失敗を返す）、他者のものであれば .bak は
+    単に古い残骸なので捨てて通常どおり完了させる。いずれも marker が
+    永久に残って install を拒み続けることはない。
     """
     root = gpu_runtime_dir(base_dir)
     marker = root / _PENDING_UNINSTALL_NAME
@@ -842,7 +861,13 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
     except (OSError, ValueError):
         data = None
     if not isinstance(data, dict):
-        _set_prepare_failure("pending uninstall marker is unreadable; leaving gpu_runtime/ as-is")
+        _set_prepare_failure(
+            "pending uninstall marker was unreadable and has been removed; "
+            "gpu_runtime/ contents were left as-is")
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
         return False
     _marker_kinds = data.get("kinds")
     if isinstance(_marker_kinds, list) and _marker_kinds:
@@ -854,7 +879,7 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
     names = [n for n in (data.get("files") or []) if _is_safe_filename(n)]
     capi_names = [n for n in (data.get("capi") or []) if _is_safe_filename(n)]
     ok = True
-    failure_reason: str | None = None
+    degraded_reason: str | None = None
     capi = capi_dir(_ORT_DEFAULT)
     for name in capi_names:
         if capi is None:
@@ -868,15 +893,20 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
                     os.replace(backup, dst)
                     _drop_backup(backup)  # stampだけ残るので消す（backup本体は移動済み）
                 else:
-                    # 使えない .bak を黙って捨てて成功扱いにしない: marker/.bak/root を
-                    # 残したまま失敗として記録し、回復路（ORT再インストール後に
-                    # スタンプを直す／手で marker と .bak を除去する）を残す。
-                    ok = False
-                    failure_reason = (
-                        f"pending uninstall: backup for {name} is stale or unstamped, so the "
-                        f"original core cannot be restored safely; cleanup deferred "
-                        f"(reinstall onnxruntime to repair, then remove "
-                        f"{_PENDING_UNINSTALL_NAME} and the .bak to finish)")
+                    ours = _same_file(dst, root / name) or _is_known_component_copy(root, dst, name)
+                    _drop_backup(backup)
+                    if ours:
+                        # 差し替え済みコアを安全には戻せない。後始末は完了させるが
+                        # コアは残るため、この起動は失敗として理由を記録する
+                        # （次回起動では marker が無いので通常どおり進む）。
+                        degraded_reason = (
+                            f"pending uninstall finished but the swapped {name} was left in "
+                            "place because its backup is stale or unstamped; reinstall "
+                            "onnxruntime to repair")
+                        log_dbg(f"prepare_runtime: {degraded_reason}")
+                    else:
+                        log_dbg(f"prepare_runtime: pending uninstall: discarding stale "
+                                f"backup for {name} (current file is not our copy)")
             elif dst.is_file() and _same_file(dst, root / name):
                 dst.unlink()
         except OSError as exc:
@@ -895,29 +925,43 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
         except OSError:
             ok = False
     if not ok:
-        _set_prepare_failure(failure_reason
-                             or "pending uninstall cleanup failed; will retry on next launch")
-    return ok
+        _set_prepare_failure("pending uninstall cleanup failed; will retry on next launch")
+        return False
+    if degraded_reason:
+        _set_prepare_failure(degraded_reason)
+        return False
+    return True
 
 
 def _restore_original_core(base_dir: Path | None) -> str | None:
-    """DirectMLコアが capi/ に残っていれば原本（.bak）へ戻す。失敗理由か None。"""
+    """DirectMLコアが capi/ に残っていれば原本（.bak）へ戻す。失敗理由か None。
+
+    「我々の差し替えコアが残っている」判定は、root側コピーとの一致か
+    manifest登録shaとの一致で行う。判定対象なら、.bak が無い／古い／
+    dstが欠けている／dstが旧コピーに入れ替わっている場合も無言で成功にせず、
+    理由を返す（呼び出し側が記録してGUIに出す）。判定外（他者のコア・
+    通常の原本）には触らず None を返す。
+    """
     capi = capi_dir(_ORT_DEFAULT)
     if capi is None:
         return "cannot locate onnxruntime capi/ to restore the original core"
+    root = gpu_runtime_dir(base_dir)
     dst = capi / "onnxruntime.dll"
     backup = dst.with_name(dst.name + ".bak")
     try:
-        if not backup.is_file():
-            return None
-    except OSError:
+        dst_exists = dst.is_file()
+        backup_exists = backup.is_file()
+    except OSError as exc:
+        return f"cannot inspect the onnxruntime core files ({exc!r})"
+    ours = bool(dst_exists and (_same_file(dst, root / "onnxruntime.dll")
+                                or _is_known_component_copy(root, dst, "onnxruntime.dll")))
+    if not backup_exists:
+        if ours:
+            return ("a swapped onnxruntime core is in place but no backup exists to "
+                    "restore the original from; reinstall onnxruntime to repair")
         return None
-    own_copy = gpu_runtime_dir(base_dir) / "onnxruntime.dll"
-    try:
-        if own_copy.is_file() and not _same_file(dst, own_copy):
-            return None  # 誰か別のコアが置かれている。触らない。
-    except OSError:
-        return None
+    if dst_exists and not ours:
+        return None  # 誰か別のコア（再インストール済みの原本など）。触らない。
     if _ort_loaded():
         return "directml core restore deferred: onnxruntime already loaded"
     if not _backup_usable(backup):
@@ -980,7 +1024,11 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
         if reason:
             _set_prepare_failure(reason)
             return False
-    _mirror_capi_files(files, root, _ORT_DEFAULT)
+    if not _mirror_capi_files(files, root, _ORT_DEFAULT):
+        _set_prepare_failure(
+            f"{kind} GPU components could not be mirrored into onnxruntime capi/; "
+            "GPU unavailable")
+        return False
     _prepend_dll_search([str(root)])
     if kind != "directml":
         _set_prepare_failure(None)
@@ -1135,46 +1183,104 @@ def _prepend_dll_search(dirs: list[str]) -> None:
             os.environ["PATH"] = os.pathsep.join(new + ([current] if current else []))
 
 
-def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> None:
-    """gpu_runtime/ 内の location="capi" ファイルを、実行中の onnxruntime の capi/ に
-    複製する。ONNX Runtime は provider DLL を自分（onnxruntime.dll / *.pyd）と同じ
-    ディレクトリからしか探さないため、gpu_runtime/ に置くだけでは足りない。
+def _manifest_component_shas(root: Path, name: str) -> set[str]:
+    """gpu_runtime/manifest の全種別エントリから、name の既知sha256を集める。"""
+    shas: set[str] = set()
+    try:
+        data = json.loads((root / _MANIFEST_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return shas
+    if not isinstance(data, dict):
+        return shas
+    pools: list = []
+    if isinstance(data.get("files"), list):
+        pools.append(data["files"])
+    kinds_data = data.get("kinds")
+    if isinstance(kinds_data, dict):
+        for entry in kinds_data.values():
+            if isinstance(entry, dict) and isinstance(entry.get("files"), list):
+                pools.append(entry["files"])
+    for pool in pools:
+        for item in pool:
+            if isinstance(item, dict) and item.get("name") == name:
+                sha = item.get("sha256")
+                if isinstance(sha, str) and sha:
+                    shas.add(sha.lower())
+    return shas
 
-    毎起動呼ぶことで、`_internal/` がアプリ更新で再生成されても、あるいは
-    gpu_runtime/ フォルダを別ビルドの exe 隣にコピーしただけでも、自動で復元される。
-    サイズ一致なら複製済みとみなしてスキップ（200MB 級を毎起動ハッシュ化しない）。
-    capi/ の場所が特定できない・書き込めない環境では黙って諦める
-    （CPU フォールバックで動くだけ）。
+
+def _is_known_component_copy(root: Path, path: Path, name: str) -> bool:
+    """path が manifest に登録されたコンポーネントコピー（差し替え済み）か。"""
+    if not path.is_file():
+        return False
+    shas = _manifest_component_shas(root, name)
+    if not shas:
+        return False
+    try:
+        return _file_sha256(path).lower() in shas
+    except OSError:
+        return False
+
+
+def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> bool:
+    """gpu_runtime/ 内の location="capi" ファイルを onnxruntime の capi/ に複製する。
+
+    ONNX Runtime は provider DLL を自分と同じディレクトリからしか探さないため、
+    gpu_runtime/ に置くだけでは足りない。毎起動呼ぶことで再インストールや
+    フォルダコピーでも復元される。
+
+    スキップは内容一致（manifestのsha256、無ければ実ファイル同士の照合）で判定し、
+    サイズ一致だけではスキップしない。戻り値は「全capiファイルが内容一致で
+    配置済みか」。配置に失敗したファイルがあれば False を返し、呼び出し側が
+    成功扱いにせず理由を記録できるようにする。
     """
     capi = capi_dir(ort_module)
+    capi_entries = [e for e in files if e.get("location") == "capi"]
     if capi is None:
-        return
-    for entry in files:
-        if entry.get("location") != "capi":
-            continue
+        return not capi_entries
+    ok = True
+    for entry in capi_entries:
         name = entry.get("name")
         if not isinstance(name, str) or not _is_safe_filename(name):
-            # Defense in depth: `_read_ready_files` already rejects unsafe names
-            # before this is ever called with a live manifest, but this function
-            # takes a bare `files` list and shouldn't trust it on its own (cubic
-            # review, PR #22) - `capi / name` below is a write, not just a read.
+            # Defense in depth: `_read_ready_files` already rejects unsafe names,
+            # but this function takes a bare `files` list and shouldn't trust it
+            # (cubic review, PR #22) - `capi / name` below is a write.
+            log_dbg(f"preload_gpu_dlls: skipping unsafe capi entry {name!r}")
+            ok = False
             continue
         src = root / name
         dst = capi / name
         try:
-            if dst.is_file() and dst.stat().st_size == src.stat().st_size:
+            if not src.is_file():
+                log_dbg(f"preload_gpu_dlls: mirror source missing: {src}")
+                ok = False
                 continue
+            expected_sha = entry.get("sha256")
+            if dst.is_file():
+                # 内容一致でのみスキップする（サイズ一致だけでは不十分）。
+                if isinstance(expected_sha, str) and expected_sha:
+                    try:
+                        same = _file_sha256(dst).lower() == expected_sha.lower()
+                    except OSError:
+                        same = False
+                else:
+                    same = _same_file(dst, src)
+                if same:
+                    continue
             capi.mkdir(parents=True, exist_ok=True)
-            # REQ-9.5 / U-10: 上書き前に既存ファイル（多くは pip 管理下の DLL）を
-            # `.bak` へ退避する。復元は uninstall／修復導線で、かつ「現在の dst が
-            # 我々のコピーと一致するときだけ」行う（他者が上書きしていたら触らない）。
+            # REQ-9.5 / U-10: 上書き前に既存ファイルを `.bak` へ退避する。
+            # 退避するのは「現在のdstが我々の差し替えコピーでない」場合だけ。
+            # 差し替え済みコアを現行版スタンプで退避してしまうと、復元時に
+            # それが原本として復活してしまうため、manifest登録shaに一致する
+            # dst は退避しない（古い .bak も上書きしない）。
             backup = dst.with_name(dst.name + ".bak")
-            if dst.is_file() and (not backup.exists()
-                                  or not _backup_usable(backup, ort_module)):
-                # 途中で失敗した .bak を次回「退避済み」と誤認しないよう、完コピーして
-                # から公開する。退避できないなら上書きしない（原本を守る）。
-                # 版スタンプも併記する: 復元時に「いつの版の原本か」を保証するため
-                # （スタンプが無い旧 .bak は復元しない側に倒す）。
+            need_backup = dst.is_file() and not _is_known_component_copy(root, dst, name)
+            if need_backup and (not backup.exists()
+                                or not _backup_usable(backup, ort_module)):
+                # 途中で失敗した .bak を次回「退避済み」と誤認しないよう完コピーから
+                # 公開する。退避できないなら上書きしない（原本を守る）。
+                # 公開順序は .bak 本体 → スタンプ。中断しても「新しいスタンプ＋
+                # 古い中身」の組み合わせは生まれない（スタンプなし/旧スタンプ側に倒れる）。
                 tmp_backup = backup.with_name(backup.name + ".part")
                 stamp = _backup_stamp_path(backup)
                 tmp_stamp = stamp.with_name(stamp.name + ".part")
@@ -1182,8 +1288,8 @@ def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> None:
                     shutil.copy2(dst, tmp_backup)
                     tmp_stamp.write_text(_installed_ort_version(ort_module) or "",
                                          encoding="utf-8")
-                    os.replace(tmp_stamp, stamp)
                     os.replace(tmp_backup, backup)
+                    os.replace(tmp_stamp, stamp)
                 except OSError as exc:
                     log_dbg(f"preload_gpu_dlls: could not back up {name} before replacing it ({exc!r}); skipping")
                     for tmp_file in (tmp_backup, tmp_stamp):
@@ -1191,12 +1297,18 @@ def _mirror_capi_files(files: list[dict], root: Path, ort_module: Any) -> None:
                             tmp_file.unlink()
                         except OSError:
                             pass
+                    ok = False
                     continue
             tmp = dst.with_name(dst.name + ".part")
             shutil.copy2(src, tmp)
             os.replace(tmp, dst)
+            if not _same_file(dst, src):
+                log_dbg(f"preload_gpu_dlls: mirrored {name} does not match its source")
+                ok = False
         except OSError as exc:
             log_dbg(f"preload_gpu_dlls: could not mirror {name} into capi/ ({exc!r})")
+            ok = False
+    return ok
 
 
 def _pip_nvidia_bin_dirs() -> list[str]:
