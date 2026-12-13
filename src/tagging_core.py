@@ -1212,6 +1212,126 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
         return None, {}
 
 
+def _write_tag_outcome(
+    *,
+    results,
+    tagger,
+    settings,
+    output_path,
+    existed: bool,
+    decision,
+    mode: ExistingFileMode,
+    current_index_str: str,
+    relative_path,
+    core_log_gui,
+    _get_string_internal,
+) -> ItemOutcome:
+    """推論結果1件分の書込側処理（直列経路とパイプライン経路で共有）。
+
+    空結果・全カテゴリ上限0の扱い、solo判定、整形、APPEND/OVERWRITE の分岐、
+    既存内容の読込、原子書込、FileChange 生成までをここに集約する。
+    呼び出し側は推論結果と適格判定の文脈だけを渡し、複製実装を持たない。
+    """
+    # 追記かどうかは「既存があり、かつモードか ASK の決定が APPEND」で決まる
+    # （新規ファイルに対しては常に False。現行どおり）。
+    will_append = existed and (
+        mode is ExistingFileMode.APPEND
+        or decision is OverwriteDecision.APPEND)
+
+    if not results or not results[0].tags:
+        # REQ-A8: 全カテゴリの上限が 0 のときは hard_cap=0 で結果が必ず空になる。
+        # これを推論失敗として数えると「失敗分のみ」モードで同じ画像を無限に
+        # 再試行してしまうため、上限0による空は「成功（タグ無し）」として扱う。
+        # 判別はループ側が保持している設定値だけで行い、推論後処理の外部
+        # シグネチャは変えない。
+        limits = settings.get('MAX_TAGS_PER_CATEGORY') or {}
+        limits_all_zero = bool(limits) and all(int(limit) == 0 for limit in limits.values())
+        if not limits_all_zero:
+            log_dbg(_get_string_internal("TaggerCore", "Tag_Acquisition_Failed", current_index_str=current_index_str, relative_path=str(relative_path)))
+            core_log_gui(_get_string_internal("TaggerCore", "Tag_Acquisition_Failed_Short", current_index_str=current_index_str, relative_path_name=relative_path.name), "orange")
+            return ItemOutcome.error()
+        log_dbg(f"tags: all per-category limits are 0 for {relative_path}; treating the empty "
+                f"result as success (no tags) rather than a failure.")
+        tag_result = results[0] if results else TagResult()
+    else:
+        tag_result = results[0]
+
+    final_tags, all_series_tags = filter_tags_by_solo_rule(
+        tag_result, tagger, settings['ENABLE_SOLO_LIMIT']
+    )
+    tag_result.tags = final_tags
+    tag_result.series_tags = tuple(sorted(list(all_series_tags)))
+
+    formatted_tags = format_tags(tag_result, settings['CONVERT_UNDERSCORE'])
+
+    previous_content: str | None = None
+    added_tags: tuple[str, ...] = ()
+    if will_append:
+        try:
+            # REQ-B2 / REQ-B4: 長パス変換を通し、BOM 付きでも先頭タグを別タグ扱いしない。
+            previous_content = read_text(output_path, encoding='utf-8-sig')
+        except Exception as e:
+            # 既存内容が読めないファイルは触らずスキップする（spec.md 3.3節）
+            log_dbg(f"append: 既存ファイルの読み込みに失敗したためスキップします {output_path.name}: {type(e).__name__}: {e}")
+            core_log_gui(_get_string_internal("TaggerCore", "Save_Failed_Short", current_index_str=current_index_str, output_path_name=output_path.name), "red")
+            return ItemOutcome.error()
+        existing_tags = [t.strip() for t in previous_content.split(",") if t.strip()]
+        generated_tags = [t.strip() for t in formatted_tags.split(",") if t.strip()]
+        merged = merge_tags(existing_tags, generated_tags)
+        if merged == existing_tags:
+            # 追加できる新規タグが無い場合は mtime も変えない（spec.md 3.3節）
+            # ルーチン結果なので GUI へは出さず debug log のみ（issue #10）。
+            log_dbg(_get_string_internal("TaggerCore", "Log_No_New_Tags", current_index_str=current_index_str, file_name=output_path.name))
+            return ItemOutcome.unchanged()
+        added_tags = tuple(merged[len(existing_tags):])
+        new_content = ", ".join(merged)
+    else:
+        # 新規作成（previous_content=None）または上書き
+        # REQ-B2: 存在判定も長パス変換を通す。素の is_file() が 260 文字超で
+        # False になると、既存ファイルを「新規」と誤認して previous_content を
+        # 読まずに上書きし、undo で原本ごと削除してしまう。
+        if Path(long_path_str(output_path)).is_file():
+            try:
+                # REQ-B2 / REQ-B4: APPEND 分岐と同じく長パス変換と BOM 除去を通す。
+                previous_content = read_text(output_path, encoding='utf-8-sig')
+            except Exception as e:
+                # 既存だが読めないファイル（非UTF-8等）はここで previous_content=None
+                # のまま書くと「元は存在しなかった」と undo に誤認され、undo で
+                # ファイルごと削除して原本を復元不能に破壊する（PR#16 レビュー指摘）。
+                # APPEND 分岐と同様、触らずスキップする。
+                log_dbg(f"overwrite: 既存ファイルの読み込みに失敗したためスキップします {output_path.name}: {type(e).__name__}: {e}")
+                core_log_gui(_get_string_internal("TaggerCore", "Save_Failed_Short", current_index_str=current_index_str, output_path_name=output_path.name), "red")
+                return ItemOutcome.error()
+        new_content = formatted_tags
+        if previous_content is not None and new_content == previous_content:
+            # REQ-C7: OVERWRITE でも内容が同じなら書かない。毎回書くと mtime が
+            # 更新され、no-op の Undo エントリが履歴（最大50件）を消費する。
+            # APPEND 分岐と Florence（および VLM）と同じ形に揃える。
+            log_dbg(_get_string_internal("TaggerCore", "Log_No_New_Tags", current_index_str=current_index_str, file_name=output_path.name))
+            return ItemOutcome.unchanged()
+
+    try:
+        # REQ-2.3: 一時ファイル + os.replace で原子的に書く（REQ-2.7 の (iii) 段）。
+        # 現行の直接書きも fsync していないため耐久性は据え置き、原子性だけを得る
+        # （計測: 0.10 → 0.33 ms/ファイル、fsync を足すと +7 ms/ファイル）。
+        atomic_write_text(output_path, new_content, fsync=False, verify=False)
+    except Exception as e:
+        log_dbg(_get_string_internal("TaggerCore", "Save_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
+        core_log_gui(_get_string_internal("TaggerCore", "Save_Failed_Short", current_index_str=current_index_str, output_path_name=output_path.name), "red")
+        return ItemOutcome.error()
+
+    change = FileChange(
+        path=output_path, previous_content=previous_content,
+        new_content=new_content, was_append=will_append, added_tags=added_tags)
+    # 個々の追記／出力成功は debug log のみ。件数は末尾サマリで GUI へ（issue #10）。
+    if will_append:
+        log_dbg(_get_string_internal("TaggerCore", "Log_Appended", current_index_str=current_index_str, count=len(added_tags), file_name=output_path.name))
+    else:
+        log_dbg(_get_string_internal("TaggerCore", "Tag_Output_Success", current_index_str=current_index_str, output_path_name=output_path.name))
+    log_dbg(_get_string_internal("TaggerCore", "Tagging_Result_Output", current_index_str=current_index_str, output_path_name=output_path.name))
+    return ItemOutcome.written(change)
+
+
 def process_image_loop(
     tagger: OnnxTagger,
     settings: dict[str, Any],
@@ -1223,6 +1343,8 @@ def process_image_loop(
     progress_cb: Callable[[int, int], None] | None = None,
     failed_paths: list[Path] | None = None,
     changes_out: list[FileChange] | None = None,
+    stats: dict[str, Any] | None = None,
+    force_legacy: bool = False,
 ) -> list[FileChange]:
     """設定に従って画像へタグを付け、既存 .txt の扱いを EXISTING_FILE_MODE で分岐する。
 
@@ -1250,6 +1372,20 @@ def process_image_loop(
 
     _get_string_internal = get_string if get_string else _get_string
     mode: ExistingFileMode = settings.get('EXISTING_FILE_MODE', ExistingFileMode.ASK)
+
+    # 計測フック（既定では使わない）。キーの初期化はループ側の責務とし、値は秒。
+    # legacy（直列）経路では eligibility/preprocess は未計測（0）として残す。
+    if stats is not None:
+        stats.setdefault('eligibility_s', 0.0)
+        stats.setdefault('load_s', 0.0)
+        stats.setdefault('preprocess_worker_s', 0.0)
+        stats.setdefault('preprocess_wall_s', 0.0)
+        stats.setdefault('inference_s', 0.0)
+        stats.setdefault('postprocess_s', 0.0)
+        stats.setdefault('write_s', 0.0)
+        stats.setdefault('halved', False)
+        stats.setdefault('inference_errors', 0)
+        stats.setdefault('final_cap', 1)
 
     def index_str(context: ItemContext) -> str:
         return f"[{context.index+1}/{context.total}]"
@@ -1282,15 +1418,10 @@ def process_image_loop(
         output_path = context.output_path
         relative_path = context.relative_path
         current_index_str = index_str(context)
-        # 追記かどうかは「既存があり、かつモードか ASK の決定が APPEND」で決まる
-        # （新規ファイルに対しては常に False。現行どおり）。
-        will_append = context.existed and (
-            context.mode is ExistingFileMode.APPEND
-            or context.decision is OverwriteDecision.APPEND)
-
         # ルーチンの「処理中」表示は GUI へ流さず debug log のみ（issue #10）。GUI は progress_cb 経由。
         log_dbg(_get_string_internal("TaggerCore", "Processing_Image", current_index_str=current_index_str, relative_path=str(relative_path)))
 
+        _load_start = perf_counter()
         try:
             # REQ-B2: 読み取りも書き込みと同じ正本の長パス変換を通す（260文字超・UNC）。
             with Image.open(long_path_str(image_path)) as opened_image:
@@ -1301,8 +1432,13 @@ def process_image_loop(
         except Exception as e:
             log_dbg(_get_string_internal("TaggerCore", "Image_Load_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
             core_log_gui(_get_string_internal("TaggerCore", "Image_Load_Failed_Short", current_index_str=current_index_str, relative_path_name=relative_path.name), "red")
+            if stats is not None:
+                stats['load_s'] = float(stats.get('load_s', 0.0)) + (perf_counter() - _load_start)
             return ItemOutcome.error()
+        if stats is not None:
+            stats['load_s'] = float(stats.get('load_s', 0.0)) + (perf_counter() - _load_start)
 
+        _infer_start = perf_counter()
         try:
             results = tagger.infer_batch(
                 images=[image],
@@ -1312,100 +1448,25 @@ def process_image_loop(
         except Exception as e:
             log_dbg(_get_string_internal("TaggerCore", "Tag_Inference_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
             core_log_gui(_get_string_internal("TaggerCore", "Tag_Inference_Failed_Short", current_index_str=current_index_str, relative_path_name=relative_path.name), "red")
+            if stats is not None:
+                stats['inference_s'] = float(stats.get('inference_s', 0.0)) + (perf_counter() - _infer_start)
+                stats['inference_errors'] = int(stats.get('inference_errors', 0)) + 1
             return ItemOutcome.error()
+        if stats is not None:
+            stats['inference_s'] = float(stats.get('inference_s', 0.0)) + (perf_counter() - _infer_start)
 
-        if not results or not results[0].tags:
-            # REQ-A8: 全カテゴリの上限が 0 のときは hard_cap=0 で結果が必ず空になる。
-            # これを推論失敗として数えると「失敗分のみ」モードで同じ画像を無限に
-            # 再試行してしまうため、上限0による空は「成功（タグ無し）」として扱う。
-            # 判別はループ側が保持している設定値だけで行い、推論後処理の外部
-            # シグネチャは変えない。
-            limits = settings.get('MAX_TAGS_PER_CATEGORY') or {}
-            limits_all_zero = bool(limits) and all(int(limit) == 0 for limit in limits.values())
-            if not limits_all_zero:
-                log_dbg(_get_string_internal("TaggerCore", "Tag_Acquisition_Failed", current_index_str=current_index_str, relative_path=str(relative_path)))
-                core_log_gui(_get_string_internal("TaggerCore", "Tag_Acquisition_Failed_Short", current_index_str=current_index_str, relative_path_name=relative_path.name), "orange")
-                return ItemOutcome.error()
-            log_dbg(f"tags: all per-category limits are 0 for {relative_path}; treating the empty "
-                    f"result as success (no tags) rather than a failure.")
-            tag_result = results[0] if results else TagResult()
-        else:
-            tag_result = results[0]
-
-        final_tags, all_series_tags = filter_tags_by_solo_rule(
-            tag_result, tagger, settings['ENABLE_SOLO_LIMIT']
-        )
-        tag_result.tags = final_tags
-        tag_result.series_tags = tuple(sorted(list(all_series_tags)))
-
-        formatted_tags = format_tags(tag_result, settings['CONVERT_UNDERSCORE'])
-
-        previous_content: str | None = None
-        added_tags: tuple[str, ...] = ()
-        if will_append:
-            try:
-                # REQ-B2 / REQ-B4: 長パス変換を通し、BOM 付きでも先頭タグを別タグ扱いしない。
-                previous_content = read_text(output_path, encoding='utf-8-sig')
-            except Exception as e:
-                # 既存内容が読めないファイルは触らずスキップする（spec.md 3.3節）
-                log_dbg(f"append: 既存ファイルの読み込みに失敗したためスキップします {output_path.name}: {type(e).__name__}: {e}")
-                core_log_gui(_get_string_internal("TaggerCore", "Save_Failed_Short", current_index_str=current_index_str, output_path_name=output_path.name), "red")
-                return ItemOutcome.error()
-            existing_tags = [t.strip() for t in previous_content.split(",") if t.strip()]
-            generated_tags = [t.strip() for t in formatted_tags.split(",") if t.strip()]
-            merged = merge_tags(existing_tags, generated_tags)
-            if merged == existing_tags:
-                # 追加できる新規タグが無い場合は mtime も変えない（spec.md 3.3節）
-                # ルーチン結果なので GUI へは出さず debug log のみ（issue #10）。
-                log_dbg(_get_string_internal("TaggerCore", "Log_No_New_Tags", current_index_str=current_index_str, file_name=output_path.name))
-                return ItemOutcome.unchanged()
-            added_tags = tuple(merged[len(existing_tags):])
-            new_content = ", ".join(merged)
-        else:
-            # 新規作成（previous_content=None）または上書き
-            # REQ-B2: 存在判定も長パス変換を通す。素の is_file() が 260 文字超で
-            # False になると、既存ファイルを「新規」と誤認して previous_content を
-            # 読まずに上書きし、undo で原本ごと削除してしまう。
-            if Path(long_path_str(output_path)).is_file():
-                try:
-                    # REQ-B2 / REQ-B4: APPEND 分岐と同じく長パス変換と BOM 除去を通す。
-                    previous_content = read_text(output_path, encoding='utf-8-sig')
-                except Exception as e:
-                    # 既存だが読めないファイル（非UTF-8等）はここで previous_content=None
-                    # のまま書くと「元は存在しなかった」と undo に誤認され、undo で
-                    # ファイルごと削除して原本を復元不能に破壊する（PR#16 レビュー指摘）。
-                    # APPEND 分岐と同様、触らずスキップする。
-                    log_dbg(f"overwrite: 既存ファイルの読み込みに失敗したためスキップします {output_path.name}: {type(e).__name__}: {e}")
-                    core_log_gui(_get_string_internal("TaggerCore", "Save_Failed_Short", current_index_str=current_index_str, output_path_name=output_path.name), "red")
-                    return ItemOutcome.error()
-            new_content = formatted_tags
-            if previous_content is not None and new_content == previous_content:
-                # REQ-C7: OVERWRITE でも内容が同じなら書かない。毎回書くと mtime が
-                # 更新され、no-op の Undo エントリが履歴（最大50件）を消費する。
-                # APPEND 分岐と Florence（および VLM）と同じ形に揃える。
-                log_dbg(_get_string_internal("TaggerCore", "Log_No_New_Tags", current_index_str=current_index_str, file_name=output_path.name))
-                return ItemOutcome.unchanged()
-
+        _write_start = perf_counter()
         try:
-            # REQ-2.3: 一時ファイル + os.replace で原子的に書く（REQ-2.7 の (iii) 段）。
-            # 現行の直接書きも fsync していないため耐久性は据え置き、原子性だけを得る
-            # （計測: 0.10 → 0.33 ms/ファイル、fsync を足すと +7 ms/ファイル）。
-            atomic_write_text(output_path, new_content, fsync=False, verify=False)
-        except Exception as e:
-            log_dbg(_get_string_internal("TaggerCore", "Save_Failed", current_index_str=current_index_str, relative_path=str(relative_path), type_e_name=type(e).__name__, e=str(e)))
-            core_log_gui(_get_string_internal("TaggerCore", "Save_Failed_Short", current_index_str=current_index_str, output_path_name=output_path.name), "red")
-            return ItemOutcome.error()
-
-        change = FileChange(
-            path=output_path, previous_content=previous_content,
-            new_content=new_content, was_append=will_append, added_tags=added_tags)
-        # 個々の追記／出力成功は debug log のみ。件数は末尾サマリで GUI へ（issue #10）。
-        if will_append:
-            log_dbg(_get_string_internal("TaggerCore", "Log_Appended", current_index_str=current_index_str, count=len(added_tags), file_name=output_path.name))
-        else:
-            log_dbg(_get_string_internal("TaggerCore", "Tag_Output_Success", current_index_str=current_index_str, output_path_name=output_path.name))
-        log_dbg(_get_string_internal("TaggerCore", "Tagging_Result_Output", current_index_str=current_index_str, output_path_name=output_path.name))
-        return ItemOutcome.written(change)
+            return _write_tag_outcome(
+                results=results, tagger=tagger, settings=settings,
+                output_path=output_path, existed=context.existed,
+                decision=context.decision, mode=context.mode,
+                current_index_str=current_index_str, relative_path=relative_path,
+                core_log_gui=core_log_gui, _get_string_internal=_get_string_internal,
+            )
+        finally:
+            if stats is not None:
+                stats['write_s'] = float(stats.get('write_s', 0.0)) + (perf_counter() - _write_start)
 
     result = run_batch(
         image_paths,
