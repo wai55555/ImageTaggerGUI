@@ -791,8 +791,13 @@ def test_validate_spec_gate():
     good_dml = {
         "schema": 1, "ort_version": "1.23.0", "direct": [], "wheels": [],
         "directml": {"direct": [], "wheels": [
-            {"url": "https://example.invalid/d.whl", "sha256": "b" * 64,
-             "members": [{"arcname": "x", "name": "onnxruntime.dll"}]}]},
+            {"url": "https://example.invalid/onnxruntime_directml-1.23.0-cp310-cp310-win_amd64.whl",
+             "sha256": "b" * 64,
+             "members": [
+                 {"arcname": "onnxruntime/capi/onnxruntime.dll",
+                  "name": "onnxruntime.dll", "location": "capi"},
+                 {"arcname": "onnxruntime/capi/DirectML.dll",
+                  "name": "DirectML.dll", "location": "gpu_runtime"}]}]},
     }
     assert mod.validate_spec(good_dml, "1.23.0") == []
     assert mod.validate_spec(good_dml, "9.9.9")  # 版ずれ
@@ -911,3 +916,47 @@ def test_manifest_less_uninstall_only_cleans_requested_kind(tmp_path):
     assert not (root / "cudnn64_9.dll").exists()
     assert (root / "DirectML.dll").is_file()
     assert (root / "onnxruntime.dll").is_file()
+
+
+def test_gpu_components_example_passes_validation():
+    import json
+    from pathlib import Path
+
+    mod = _load_gen_module(None)
+    data = json.loads((Path(__file__).resolve().parent.parent /
+                       "gpu_components.example.json").read_text(encoding="utf-8"))
+    assert mod.validate_spec(data, "1.23.0") == []
+
+
+def test_validate_spec_rejects_missing_required_members_and_version_url():
+    mod = _load_gen_module(None)
+    spec = {"schema": 1, "ort_version": "1.23.0", "direct": [], "wheels": []}
+    assert mod.validate_spec(spec, None)
+    bad = {
+        "schema": 1, "ort_version": "1.23.0", "direct": [], "wheels": [],
+        "directml": {"direct": [], "wheels": [{
+            "url": "https://example.invalid/onnxruntime_directml-9.9.9-win_amd64.whl",
+            "sha256": "0" * 64,
+            "members": [{"arcname": "onnxruntime/capi/onnxruntime.dll",
+                         "name": "onnxruntime.dll", "location": "capi"}],
+        }]},
+    }
+    problems = mod.validate_spec(bad, "1.23.0")
+    assert any("DirectML.dll" in p for p in problems)
+    assert any("does not match ort_version" in p for p in problems)
+
+
+def test_fallback_reason_is_cleared_for_cpu_and_no_candidate(monkeypatch):
+    import tagger_engine.providers as prov
+
+    class _Ort:
+        __version__ = "1.23.0"
+        def get_available_providers(self):
+            return ["CPUExecutionProvider"]
+
+    prov._last_fallback_reason = "stale"
+    assert prov.resolve_providers("cpu", ort_module=_Ort()) == prov.CPU_ONLY
+    assert prov.last_runtime_fallback_reason() is None
+    prov._last_fallback_reason = "stale"
+    assert prov.resolve_providers("auto", ort_module=_Ort()) == prov.CPU_ONLY
+    assert prov.last_runtime_fallback_reason() is None

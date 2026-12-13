@@ -9,14 +9,13 @@
   "//7": "output - `direct` is always empty in a real generated manifest.",
   "//8": "onnx_providers.gpu_runtime_ready stays False until it is installed, and",
   "//9": "ort_version must match the running onnxruntime exactly or it is also False.",
-
   "schema": 1,
-  "ort_version": "1.23.2",
+  "ort_version": "1.23.0",
   "direct": [],
   "wheels": [
     {
-      "url": "https://files.pythonhosted.org/packages/.../onnxruntime_gpu-1.23.2-cp310-cp310-win_amd64.whl",
-      "sha256": "<sha256 of the .whl, from PyPI's own published digest>",
+      "url": "https://files.pythonhosted.org/packages/.../onnxruntime_gpu-1.23.0-cp310-cp310-win_amd64.whl",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "bytes": 0,
       "members": [
         {
@@ -28,21 +27,59 @@
     },
     {
       "url": "https://files.pythonhosted.org/packages/.../nvidia_cudnn_cu12-9.X.Y.Z-py3-none-win_amd64.whl",
-      "sha256": "<sha256 of the .whl>",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "bytes": 0,
       "members": [
-        { "arcname": "nvidia/cudnn/bin/cudnn64_9.dll", "name": "cudnn64_9.dll" },
-        { "arcname": "nvidia/cudnn/bin/cudnn_graph64_9.dll", "name": "cudnn_graph64_9.dll" }
+        {
+          "arcname": "nvidia/cudnn/bin/cudnn64_9.dll",
+          "name": "cudnn64_9.dll",
+          "location": "gpu_runtime"
+        },
+        {
+          "arcname": "nvidia/cudnn/bin/cudnn_graph64_9.dll",
+          "name": "cudnn_graph64_9.dll",
+          "location": "gpu_runtime"
+        }
       ]
     },
     {
       "url": "https://files.pythonhosted.org/packages/.../nvidia_cublas_cu12-12.X.Y.Z-py3-none-win_amd64.whl",
-      "sha256": "<sha256 of the .whl>",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "bytes": 0,
       "members": [
-        { "arcname": "nvidia/cublas/bin/cublas64_12.dll", "name": "cublas64_12.dll" },
-        { "arcname": "nvidia/cublas/bin/cublasLt64_12.dll", "name": "cublasLt64_12.dll" }
+        {
+          "arcname": "nvidia/cublas/bin/cublas64_12.dll",
+          "name": "cublas64_12.dll",
+          "location": "gpu_runtime"
+        },
+        {
+          "arcname": "nvidia/cublas/bin/cublasLt64_12.dll",
+          "name": "cublasLt64_12.dll",
+          "location": "gpu_runtime"
+        }
       ]
     }
-  ]
+  ],
+  "directml": {
+    "direct": [],
+    "wheels": [
+      {
+        "url": "https://files.pythonhosted.org/packages/.../onnxruntime_directml-1.23.0-cp310-cp310-win_amd64.whl",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "bytes": 0,
+        "members": [
+          {
+            "arcname": "onnxruntime/capi/onnxruntime.dll",
+            "name": "onnxruntime.dll",
+            "location": "capi"
+          },
+          {
+            "arcname": "onnxruntime/capi/DirectML.dll",
+            "name": "DirectML.dll",
+            "location": "gpu_runtime"
+          }
+        ]
+      }
+    ]
+  }
 }

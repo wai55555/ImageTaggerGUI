@@ -155,10 +155,6 @@ def prompt_kind_for_device(device, vendor_ids, *, has_nvidia: bool) -> str | Non
     return route_from_vendor_ids(vendor_ids)
 
 
-_UNSET: Any = object()
-_VENDOR_IDS_CACHE: Any = _UNSET
-
-
 def enumerate_gpu_vendor_ids() -> list[int] | None:
     """Windows のGPUアダプタ列挙でベンダーIDを得る（失敗時は None）。
 
@@ -654,6 +650,7 @@ def resolve_providers(
                 使えなければ CPU に落ち、理由を記録する。
     """
     global _last_fallback_reason
+    _last_fallback_reason = None
     device = _normalize_device(prefer)
     if device == "cpu":
         return list(CPU_ONLY)

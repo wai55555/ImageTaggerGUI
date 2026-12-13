@@ -169,38 +169,85 @@ def validate_spec(spec: object, ort_version: str | None = None) -> list[str]:
     elif ort_version and version != ort_version:
         problems.append(f"ort_version {version!r} != pinned {ort_version!r}")
 
-    def _check_section(label: str, section: object) -> bool:
-        """種別セクションを検証し、中身があれば True。"""
+    def _check_member(label: str, item: object, seen: set[str]) -> dict | None:
+        if not isinstance(item, dict):
+            problems.append(f"{label} member is not an object")
+            return None
+        name = item.get("name")
+        arc = item.get("arcname")
+        location = item.get("location")
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name:
+            problems.append(f"{label} member has an unsafe name")
+        if not isinstance(arc, str) or not arc or arc.startswith("/") or ".." in Path(arc).parts:
+            problems.append(f"{label} member has an unsafe arcname")
+        if location not in ("capi", "gpu_runtime"):
+            problems.append(f"{label} member has invalid location")
+        if isinstance(name, str):
+            if name in seen:
+                problems.append(f"{label} member name {name!r} is duplicated")
+            seen.add(name)
+        return item if isinstance(item, dict) else None
+
+    def _check_section(label: str, section: object, *, version: str | None) -> tuple[bool, list[dict]]:
         if section is None:
-            return False
+            return False, []
         if not isinstance(section, dict):
             problems.append(f"{label} section is not an object")
-            return False
+            return False, []
         direct = section.get("direct", [])
         wheels = section.get("wheels", [])
         if not isinstance(direct, list) or not isinstance(wheels, list):
             problems.append(f"{label} direct/wheels must be lists")
-            return False
+            return False, []
+        seen: set[str] = set()
+        members: list[dict] = []
         for item in direct:
-            if not isinstance(item, dict) or not item.get("name") or not item.get("url"):
-                problems.append(f"{label} direct entry needs name and url")
-            elif not _is_pinned_sha256(item.get("sha256")):
-                problems.append(f"{label} direct entry {item.get('name')!r} has no pinned sha256")
+            if not isinstance(item, dict) or not item.get("url"):
+                problems.append(f"{label} direct entry needs url")
+                continue
+            if not _is_pinned_sha256(item.get("sha256")):
+                problems.append(f"{label} direct entry has no pinned sha256")
+            member = _check_member(label, item, seen)
+            if member is not None:
+                members.append(member)
         for item in wheels:
             if not isinstance(item, dict) or not item.get("url"):
                 problems.append(f"{label} wheel entry needs url")
                 continue
             if not _is_pinned_sha256(item.get("sha256")):
                 problems.append(f"{label} wheel entry has no pinned sha256")
-            members = item.get("members")
-            if not isinstance(members, list) or not members:
+            url = str(item.get("url"))
+            base = url.rsplit("/", 1)[-1].lower()
+            if version and base.startswith(("onnxruntime_gpu-", "onnxruntime_directml-")) \
+                    and f"-{version}-" not in base:
+                problems.append(f"{label} wheel URL does not match ort_version {version!r}")
+            rows = item.get("members")
+            if not isinstance(rows, list) or not rows:
                 problems.append(f"{label} wheel entry needs members[]")
-        return bool(direct or wheels)
+                continue
+            for row in rows:
+                member = _check_member(label, row, seen)
+                if member is not None:
+                    members.append(member)
+        return bool(direct or wheels), members
 
-    has_cuda = _check_section("cuda", {"direct": spec.get("direct", []),
-                                       "wheels": spec.get("wheels", [])})
-    has_dml = _check_section("directml", spec.get("directml"))
-    if not has_cuda and not has_dml:
+    if ort_version is None:
+        problems.append("pinned ort_version is unavailable")
+    cuda_ok, cuda_members = _check_section(
+        "cuda", {"direct": spec.get("direct", []), "wheels": spec.get("wheels", [])},
+        version=version)
+    dml_ok, dml_members = _check_section("directml", spec.get("directml"), version=version)
+    if cuda_ok:
+        provider = [m for m in cuda_members if m.get("name") == "onnxruntime_providers_cuda.dll"]
+        if not provider or provider[0].get("location") != "capi":
+            problems.append("cuda section needs onnxruntime_providers_cuda.dll at capi")
+    if dml_ok:
+        if not any(m.get("name") == "onnxruntime.dll" and m.get("location") == "capi"
+                   for m in dml_members):
+            problems.append("directml section needs onnxruntime.dll at capi")
+        if not any(m.get("name") == "DirectML.dll" for m in dml_members):
+            problems.append("directml section needs DirectML.dll")
+    if not cuda_ok and not dml_ok:
         problems.append("no components for any kind (empty spec)")
     return problems
 

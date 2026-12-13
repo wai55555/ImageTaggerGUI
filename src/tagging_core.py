@@ -93,11 +93,13 @@ from tagger_engine.text_io import long_path_str
 # Attribute compatibility goes through module __getattr__/__setattr__ below:
 # a patch on this shim's ``ort``/``np``/``Image``/``log_dbg`` must reach the engine.
 _COMPAT_ATTRS = ("ort", "np", "Image", "ImageOps", "log_dbg")
-ort = _engine_core.ort
-np = _engine_core.np
-Image = _engine_core.Image
-ImageOps = _engine_core.ImageOps
-log_dbg = _engine_core.log_dbg
+# Keep the names for __all__, but resolve their values lazily through
+# __getattribute__ so importing this shim does not load onnxruntime.
+ort = None
+np = None
+Image = None
+ImageOps = None
+log_dbg = None
 
 
 def __getattr__(self_or_name, name=None):

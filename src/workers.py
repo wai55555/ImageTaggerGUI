@@ -922,10 +922,7 @@ class TaggerThreadWorker(QObject):
             # （解決側のデバッグログだけでは理由が届かない）。
             _pref = str(getattr(self._settings.behavior, "onnx_device", "auto") or "auto").lower()
             _expected_ep = {"cuda": "CUDAExecutionProvider", "directml": "DmlExecutionProvider"}.get(_pref)
-            if _expected_ep and (_actual_providers[:1] != [_expected_ep]):
-                _actual = _actual_providers[0] if _actual_providers else "none"
-                self.log_message.emit(
-                    f"requested { _pref} unavailable; using {_actual}", "orange")
+            _fb_reason = None
             if not on_gpu:
                 # CPUに落ちた理由（セッション生成失敗・EP不一致など）をGUIログに出す。
                 try:
@@ -934,10 +931,14 @@ class TaggerThreadWorker(QObject):
                     _fb_reason = _op_fb.last_runtime_fallback_reason()
                 except ImportError:
                     _fb_reason = None
-                if _fb_reason:
-                    self.log_message.emit(
-                        self.get_string("Gpu", "Runtime_Fallback_Log", reason=_fb_reason),
-                        "orange")
+            if _expected_ep and (_actual_providers[:1] != [_expected_ep]) and not _fb_reason:
+                _actual = _actual_providers[0] if _actual_providers else "none"
+                self.log_message.emit(
+                    f"requested { _pref} unavailable; using {_actual}", "orange")
+            if _fb_reason:
+                self.log_message.emit(
+                    self.get_string("Gpu", "Runtime_Fallback_Log", reason=_fb_reason),
+                    "orange")
 
             # 非対応モデルの理由表示・未検証化は、画像0件でもここで行う（列挙前）。
             # 非対応時は共有タグCSVの取得も行わない。
