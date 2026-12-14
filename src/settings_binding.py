@@ -4,15 +4,16 @@ main_window.py から切り出した。既定値の決定は ModelModeController
 from __future__ import annotations
 
 import sys
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtWidgets import QGridLayout, QLabel, QSlider
+from tagger_engine.registry import config_mapping
 
 import app_settings
 from app_settings import save_config
 from custom_dialogs import CategoryTagSettingsDialog
-from model_registry import config_mapping
 from utils import write_debug_log
 
 

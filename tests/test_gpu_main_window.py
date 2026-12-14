@@ -14,9 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QThread
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QThread
 from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog
-from PySide6.QtCore import Qt
 
 _APP = QApplication.instance() or QApplication([])
 
@@ -39,8 +38,8 @@ def _isolated_config(monkeypatch, tmp_path):
     """
     import app_settings as _A
     import constants as _C
-    import utils as _U
     import tagging_core as _TC
+    import utils as _U
     config_path = tmp_path / "config.ini"
     monkeypatch.setattr(_A, "CONFIG_PATH", config_path)
     monkeypatch.setattr(_C, "CONFIG_PATH", config_path)
@@ -57,7 +56,7 @@ def _no_gpu_prompt(monkeypatch):
     default; test_never_on_repair_prompt_clears_broken_gpu_runtime overrides this
     back to True for the one test that specifically exercises the prompt flow
     (cubic review, PR #21: was duplicated ad hoc in three tests before)."""
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
     monkeypatch.setattr(OP, "has_nvidia_gpu", lambda *a, **k: False)
     # 判定一本化後は列挙証拠でもCUDA提案に届くため、列挙も止めてプロンプトを抑止する。
     monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: None)
@@ -185,7 +184,8 @@ def test_never_on_repair_prompt_clears_broken_gpu_runtime(monkeypatch, tmp_path)
     at that point would show a real modal and hang the (offscreen) test forever.
     """
     import onnxruntime
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
+
     import gpu_runtime as GR
 
     monkeypatch.setattr(onnxruntime, "get_available_providers",
@@ -243,7 +243,7 @@ def _patch_gpu_usable(monkeypatch, *, usable: bool):
     """Controls the "is GPU actually usable" check ui_main_window._create_input_group
     runs once at construction time to decide use_gpu_check's visibility."""
     import onnxruntime
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
     providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if usable else ["CPUExecutionProvider"]
     monkeypatch.setattr(onnxruntime, "get_available_providers", lambda: providers)
     monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: usable)
@@ -270,7 +270,7 @@ def test_gpu_checkbox_hidden_when_components_not_downloaded(monkeypatch):
     import onnxruntime
     monkeypatch.setattr(onnxruntime, "get_available_providers",
                         lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
     monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: False)
     w = _mw_ready()
     assert w.use_gpu_check.isHidden() is True
@@ -411,8 +411,7 @@ def test_detach_prunes_already_finished_threads():
 def test_gpu_checkbox_directml_kind_visible_and_toggle_writes_directml(monkeypatch, tmp_path):
     """DirectML利用者は再起動後もチェックボックスが見え、ONで directml を書く（#7）。"""
     import onnxruntime
-
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
 
     monkeypatch.setattr(onnxruntime, "get_available_providers",
                         lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
@@ -436,8 +435,7 @@ def test_gpu_checkbox_directml_kind_visible_and_toggle_writes_directml(monkeypat
 def test_gpu_checkbox_kind_follows_route_when_both_usable(monkeypatch, tmp_path):
     """両種別導入済みでも種別は route 基準。切替時は再起動要否を表示する（#7）。"""
     import onnxruntime
-
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
 
     monkeypatch.setattr(onnxruntime, "get_available_providers",
                         lambda: ["CUDAExecutionProvider", "DmlExecutionProvider",
@@ -461,8 +459,7 @@ def test_gpu_checkbox_kind_follows_route_when_both_usable(monkeypatch, tmp_path)
 def test_gpu_checkbox_visible_for_directml_components_even_when_cpu(monkeypatch, tmp_path):
     """cpu設定でDirectMLトグルが消えず、GUIから再有効化できる（#4）。"""
     import onnxruntime
-
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
 
     # cpu起動でコア復元済みの状態：EP一覧に DML が無い。
     monkeypatch.setattr(onnxruntime, "get_available_providers",
@@ -486,9 +483,9 @@ def test_gpu_checkbox_visible_for_directml_components_even_when_cpu(monkeypatch,
 def test_no_cuda_prompt_for_directml_only_spec(monkeypatch, tmp_path):
     """--directml-only なビルドではCUDA提案を出さない（#8）。"""
     import onnxruntime
+    from tagger_engine import providers as OP
 
     import gpu_runtime as GR
-    import onnx_providers as OP
 
     monkeypatch.setattr(onnxruntime, "get_available_providers",
                         lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
@@ -533,8 +530,7 @@ def test_no_cuda_prompt_for_directml_only_spec(monkeypatch, tmp_path):
 def test_gpu_checkbox_hidden_when_only_other_kind_usable(monkeypatch, tmp_path):
     """route種別が使えなければ、他種別だけusableでもトグルを出さない（#6）。"""
     import onnxruntime
-
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
 
     monkeypatch.setattr(onnxruntime, "get_available_providers",
                         lambda: ["CUDAExecutionProvider", "DmlExecutionProvider",
@@ -553,8 +549,7 @@ def test_gpu_checkbox_hidden_when_only_other_kind_usable(monkeypatch, tmp_path):
 def test_gpu_toggle_on_after_cpu_launch_shows_restart_notice(monkeypatch, tmp_path):
     """cpu起動からのONでは再起動要否を表示する（#4）。"""
     import onnxruntime
-
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
 
     monkeypatch.setattr(onnxruntime, "get_available_providers",
                         lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
@@ -572,8 +567,7 @@ def test_gpu_toggle_on_after_cpu_launch_shows_restart_notice(monkeypatch, tmp_pa
 def test_gpu_checkbox_kind_prefers_nvidia_smi_over_vendor(monkeypatch, tmp_path):
     """トグル種別もnvidia-smi優先で一本化する（#3）。"""
     import onnxruntime
-
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
 
     monkeypatch.setattr(onnxruntime, "get_available_providers",
                         lambda: ["CUDAExecutionProvider", "DmlExecutionProvider",

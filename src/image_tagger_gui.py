@@ -137,12 +137,12 @@ def main():
     # 前に CUDA/cuDNN DLL を明示ロードしておく（順序を誤るとシステム PATH 上の別
     # バージョン cuDNN を掴む）。未整備なら無害な no-op。例外は内部で握られる。
     try:
-        from onnx_providers import preload_gpu_dlls
+        from tagger_engine.providers import preload_gpu_dlls
 
         preload_gpu_dlls()
     except Exception as exc:
         # preload_gpu_dlls() itself already catches and logs its own failures, so
-        # reaching here means something outside that (e.g. the `from onnx_providers
+        # reaching here means something outside that (e.g. the `from tagger_engine.providers
         # import` line itself, if the module is missing from a broken build) went
         # wrong. In practice a missing onnx_providers would already have crashed the
         # process at import time via main_window's own top-level import chain, well

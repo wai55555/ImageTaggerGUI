@@ -25,8 +25,9 @@ def _qt_app():
 
 def _make_window(monkeypatch, tmp_path):
     app = _qt_app()
+    from tagger_engine import providers as onnx_providers
+
     import main_window
-    import onnx_providers
 
     monkeypatch.setattr(onnx_providers, "has_nvidia_gpu", lambda *a, **k: False)
     monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_gpu_setup", lambda self: None)
@@ -217,8 +218,9 @@ def test_redo_does_not_overwrite_content_written_by_someone_else(tmp_path):
 
 
 def test_batch_runner_uses_the_long_path_aware_existence_check():
+    from tagger_engine import text_io
+
     import batch_runner
-    import text_io
 
     assert batch_runner.text_is_file is text_io.is_file
     assert text_io.is_file(Path(__file__)) is True
@@ -294,7 +296,7 @@ def test_uninstall_leaves_capi_files_it_cannot_prove_ownership_of(monkeypatch, t
 
 
 def test_mirror_keeps_the_existing_dll_when_the_backup_fails(monkeypatch, tmp_path):
-    import onnx_providers
+    from tagger_engine import providers as onnx_providers
 
     root = tmp_path / "gpu_runtime"
     capi = tmp_path / "capi"

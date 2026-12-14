@@ -29,19 +29,13 @@ from PySide6.QtWidgets import QApplication
 _APP = QApplication.instance() or QApplication([])
 
 from PIL import Image
+from tagger_engine.core import TagCategory, TagPrediction, TagResult
 
 import app_settings as A
 import caption_core
 import vlm_worker
 import workers
-from tagging_core import (
-    ExistingFileMode,
-    FileChange,
-    TagCategory,
-    TagPrediction,
-    TagResult,
-)
-
+from batch_types import ExistingFileMode, FileChange
 
 # ---------------------------------------------------------------------------
 # 共通ハーネス

@@ -33,6 +33,9 @@ import threading
 import time
 from pathlib import Path
 
+from tagger_engine import core as engine_core
+from tagger_engine.providers import classify_provider
+
 # 直接起動時はスクリプトのディレクトリだけが sys.path に入るため、遅延 import
 # する src/ 配下のモジュールを cwd 非依存で解決できるよう src を足す。
 _SRC = Path(__file__).resolve().parents[1] / "src"
@@ -188,7 +191,6 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
     legacy: {(model, provider): {"throughput":..., "self_agreement":..., "valid":bool, "input_size":int, "fixed_dim":...}}
     meta: {"logical_cores": int, "onnx_threads": int}
     """
-    import tagging_core
 
     frozen_bands: set[tuple[str, str]] = set()
     frozen_worker_classes: set[str] = set()
@@ -244,7 +246,7 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
         leg = legacy.get(key)
         if leg is None or not leg.get("valid"):
             continue
-        provider_class = tagging_core.classify_provider(str(records[0].get("provider_effective") or ""))
+        provider_class = classify_provider(str(records[0].get("provider_effective") or ""))
         band = "small" if int(records[0].get("input_size") or 448) <= 512 else "large"
         if (provider_class, band) in frozen_bands:
             continue
@@ -286,8 +288,8 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
             selections[key] = {"batch": int(chosen["batch"]), "workers": int(chosen["workers"]),
                                "fallback": False, "provider_class": provider_class, "band": band}
 
-    batch_table = {pc: dict(vals) for pc, vals in tagging_core.AUTO_BATCH_TABLE.items()}
-    worker_table = dict(tagging_core.AUTO_WORKER_TABLE)
+    batch_table = {pc: dict(vals) for pc, vals in engine_core.AUTO_BATCH_TABLE.items()}
+    worker_table = dict(engine_core.AUTO_WORKER_TABLE)
     _band_values: dict = {}
     for key, sel in selections.items():
         pc, band = sel["provider_class"], sel["band"]
@@ -306,13 +308,13 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
 
     def _effective(model_key, bt, wt):
         leg = legacy.get(model_key, {})
-        pc = tagging_core.classify_provider(str(leg.get("provider_effective") or ""))
+        pc = classify_provider(str(leg.get("provider_effective") or ""))
         size = int(leg.get("input_size") or 448)
         band = "small" if size <= 512 else "large"
-        formula_b = tagging_core._formula_batch(pc, size)
-        eff_b = tagging_core._snap_down_to_grid(min(bt[pc][band], formula_b), tagging_core.AUTO_BATCH_GRID)
-        formula_w = tagging_core._formula_workers(pc, int(meta.get("logical_cores") or os.cpu_count() or 1), int(meta.get("onnx_threads") or 0))
-        eff_w = tagging_core._snap_down_to_grid(min(wt[pc], formula_w), tagging_core.AUTO_WORKER_GRID)
+        formula_b = engine_core._formula_batch(pc, size)
+        eff_b = engine_core._snap_down_to_grid(min(bt[pc][band], formula_b), engine_core.AUTO_BATCH_GRID)
+        formula_w = engine_core._formula_workers(pc, int(meta.get("logical_cores") or os.cpu_count() or 1), int(meta.get("onnx_threads") or 0))
+        eff_w = engine_core._snap_down_to_grid(min(wt[pc], formula_w), engine_core.AUTO_WORKER_GRID)
         return eff_b, eff_w, pc, band
 
     _gates = {
@@ -364,7 +366,7 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
             _pc_has_fallback = any(
                 s.get("fallback") and s["provider_class"] == pc
                 for s in selections.values())
-            wgrid = list(tagging_core.AUTO_WORKER_GRID)
+            wgrid = list(engine_core.AUTO_WORKER_GRID)
             # 候補は現在の共有表の一段上（実効値基準では表を下げてしまう）。
             _cur_w = worker_table[pc]
             wi = wgrid.index(_cur_w) if _cur_w in wgrid else -1
@@ -393,7 +395,7 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
                     revalidation.append(f"{key}: ワーカーを{eff_w}→{_target_new_w}へ引上げて再検証")
             _fallback_bands = {(s["provider_class"], s["band"]) for s in selections.values() if s.get("fallback")}
             if not raised and (pc, band) not in _fallback_bands:
-                bgrid = list(tagging_core.AUTO_BATCH_GRID)
+                bgrid = list(engine_core.AUTO_BATCH_GRID)
                 _cur_b = batch_table[pc][band]
                 bi = bgrid.index(_cur_b) if _cur_b in bgrid else -1
                 if bi >= 0 and bi + 1 < len(bgrid):
@@ -443,10 +445,10 @@ def build_selection(groups: dict, legacy: dict, meta: dict) -> dict:
         pc = selections[key]["provider_class"]
         band = selections[key]["band"]
         size = int(legacy.get(key, {}).get("input_size") or 448)
-        formula_b = tagging_core._formula_batch(pc, size)
-        formula_w = tagging_core._formula_workers(pc, int(meta.get("logical_cores") or os.cpu_count() or 1), int(meta.get("onnx_threads") or 0))
-        bgrid = list(tagging_core.AUTO_BATCH_GRID)
-        wgrid = list(tagging_core.AUTO_WORKER_GRID)
+        formula_b = engine_core._formula_batch(pc, size)
+        formula_w = engine_core._formula_workers(pc, int(meta.get("logical_cores") or os.cpu_count() or 1), int(meta.get("onnx_threads") or 0))
+        bgrid = list(engine_core.AUTO_BATCH_GRID)
+        wgrid = list(engine_core.AUTO_WORKER_GRID)
         at_grid_max = eff_b >= bgrid[-1] and eff_w >= wgrid[-1]
         batch_capped = eff_b >= formula_b and batch_table[pc][band] >= formula_b
         worker_capped = eff_w >= formula_w and worker_table[pc] >= formula_w
@@ -594,13 +596,15 @@ def _image_paths(images_dir: Path):
 
 def _build_tagger(args):
     """本番と同じ解決経路でタガーと設定を構築する。検証失敗は例外。"""
+    from tagger_engine.providers import preload_gpu_dlls
+    from tagger_engine.registry import get_model_entry
+
     import app_settings as aps
-    import model_registry
+    import constants
     import tagging_core
-    from onnx_providers import preload_gpu_dlls
 
     entry_model_id = args.model_id
-    entry = model_registry.get_model_entry(entry_model_id)
+    entry = get_model_entry(entry_model_id, constants.model_roots(), constants.pixai_model_dir())
     if entry is None:
         raise SystemExit(f"unknown model-id: {entry_model_id}")
     if getattr(entry, "model_type", None) == "captioner":
@@ -618,7 +622,7 @@ def _build_tagger(args):
     # モデル別シード（全カテゴリ未touched）を共有純粋関数で適用する。
     from utils import config_mapping
     ui_cfg = config_mapping(entry.config, "ui")
-    from tagging_core import seed_thresholds_limits
+    from tagger_engine.core import seed_thresholds_limits
     seed_thr, seed_lim = seed_thresholds_limits(ui_cfg)
     for category, value in seed_thr.items():
         if hasattr(settings.thresholds, category):
@@ -677,8 +681,9 @@ def _warmup(tagger, settings_dict, images_dir: Path, batch_eff: int, warmup_imag
 
 
 def _child_record(args, mode: str) -> dict:
+    from tagger_engine.providers import classify_provider
+
     import tagging_core
-    from onnx_providers import classify_provider
 
     record: dict = {
         "mode": mode,
@@ -742,7 +747,7 @@ def _child_record(args, mode: str) -> dict:
             return record
 
         _clear_txts(images_dir)
-        batch_eff, workers_eff = tagging_core.resolve_batch_workers(
+        batch_eff, workers_eff = engine_core.resolve_batch_workers(
             provider_class=provider_class,
             input_size=record["input_size"],
             batch_setting=int(args.batch or 0),
@@ -949,7 +954,7 @@ def _child_score(args, record, tagger, settings_dict, image_paths, sampler):
         return record
 
     thresholds = settings_dict.get('TAG_THRESHOLDS') or {}
-    from tagging_core import TagCategory
+    from tagger_engine.core import TagCategory
     tag_thresholds = []
     for tag in tagger.tags:
         cat = TagCategory(tag.category)
@@ -1197,7 +1202,6 @@ def _child_argv(mode, model_id, images_dir, provider, batch, workers, onnx_threa
 
 
 def run_matrix(args) -> dict:
-    import tagging_core
 
     work_root = Path(tempfile.mkdtemp(prefix="onnx-bench-"))
     fixture_dir, fixture_meta = _prepare_fixture(Path(args.images), int(args.target_images or 100), work_root)
@@ -1368,8 +1372,8 @@ def run_matrix(args) -> dict:
             "planned": _planned_map, "dropped_conditions": plan.get("unmeasured_conditions") or []}
     selection = build_selection(flat_groups, legacy_agg, meta) if not args.onnx_threads else {
         "note": "onnx_threads明示指定のため自動値表へは書き戻さない",
-        "batch_table": tagging_core.AUTO_BATCH_TABLE,
-        "worker_table": tagging_core.AUTO_WORKER_TABLE,
+        "batch_table": engine_core.AUTO_BATCH_TABLE,
+        "worker_table": engine_core.AUTO_WORKER_TABLE,
         "selections": {}, "effective": {}, "frozen_bands": [], "frozen_worker_classes": [],
         "revalidation": [], "unreached": [], "formula_limited": [], "unmeasured": ["onnx_threads明示指定"],
     }
@@ -1532,8 +1536,10 @@ def main(argv=None) -> int:
 
     # モデルID検証（単一条件）
     if not args.matrix:
-        import model_registry
-        entry = model_registry.get_model_entry(args.model_id)
+        from tagger_engine.registry import get_model_entry
+
+        import constants
+        entry = get_model_entry(args.model_id, constants.model_roots(), constants.pixai_model_dir())
         if entry is None or getattr(entry, "model_type", None) == "captioner":
             print(f"BENCH_JSON {json.dumps({'error': f'unknown or captioner model-id: {args.model_id}', 'valid': False}, ensure_ascii=False)}")
             return 2

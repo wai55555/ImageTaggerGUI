@@ -16,10 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import numpy as np
 import pytest
 from PIL import Image, ImageOps
-
-import tagging_core
-from batch_types import ExistingFileMode, OverwriteDecision
-from tagging_core import (
+from tagger_engine import core as engine_core
+from tagger_engine.core import (
     InferenceConfig,
     OnnxTagger,
     PreparedItem,
@@ -27,6 +25,10 @@ from tagging_core import (
     TagPrediction,
     TagResult,
 )
+from tagger_engine.pipeline import _pipeline_compatible, _TaggingPipeline
+
+import tagging_core
+from batch_types import ExistingFileMode, OverwriteDecision
 
 
 def _result_for(idx: int) -> TagResult:
@@ -513,19 +515,19 @@ def _bare_tagger(input_size=16, extra_inputs=("padding_mask",)):
     tagger = object.__new__(OnnxTagger)
     tagger.inference_config = InferenceConfig(
         input_size=input_size, extra_inputs=extra_inputs)
-    tagger.get_string = tagging_core._get_string
+    tagger.get_string = engine_core._get_string
     return tagger
 
 
 def _legacy_tensor(tagger, path: Path):
-    with Image.open(tagging_core.long_path_str(path)) as opened:
+    with Image.open(engine_core.long_path_str(path)) as opened:
         image = ImageOps.exif_transpose(opened)
         image.load()
     cfg = tagger.inference_config
     if cfg.alpha_background_rgb is None:
         image = image.convert("RGB")
     else:
-        image = tagging_core.flatten_alpha_to_rgb(image, cfg.alpha_background_rgb)
+        image = engine_core.flatten_alpha_to_rgb(image, cfg.alpha_background_rgb)
     return tagger.prepare_batch_from_rgb_np([np.asarray(image, dtype=np.uint8)])
 
 
@@ -611,20 +613,20 @@ def test_hidden_settings_parse_and_defaults():
 
 
 def test_auto_value_formulas():
-    assert tagging_core.auto_batch_value("gpu", 448) == 16
-    assert tagging_core.auto_batch_value("gpu", 512) == 16
-    assert tagging_core.auto_batch_value("gpu", 1008) == 4
-    assert tagging_core.auto_batch_value("cpu", 448) == 4
-    assert tagging_core.auto_workers_value("gpu", logical_cores=20) == 4
-    assert tagging_core.auto_workers_value("gpu", logical_cores=1) == 1
-    assert tagging_core.auto_workers_value("cpu", logical_cores=20) == 2
-    assert tagging_core.auto_workers_value("cpu", logical_cores=4) == 1
-    assert tagging_core.auto_workers_value("cpu", logical_cores=8, onnx_threads=6) == 2
-    batch, workers = tagging_core.resolve_batch_workers(
+    assert engine_core.auto_batch_value("gpu", 448) == 16
+    assert engine_core.auto_batch_value("gpu", 512) == 16
+    assert engine_core.auto_batch_value("gpu", 1008) == 4
+    assert engine_core.auto_batch_value("cpu", 448) == 4
+    assert engine_core.auto_workers_value("gpu", logical_cores=20) == 4
+    assert engine_core.auto_workers_value("gpu", logical_cores=1) == 1
+    assert engine_core.auto_workers_value("cpu", logical_cores=20) == 2
+    assert engine_core.auto_workers_value("cpu", logical_cores=4) == 1
+    assert engine_core.auto_workers_value("cpu", logical_cores=8, onnx_threads=6) == 2
+    batch, workers = engine_core.resolve_batch_workers(
         provider_class="gpu", input_size=448, batch_setting=0, workers_setting=0,
         logical_cores=20)
     assert (batch, workers) == (16, 4)
-    batch, workers = tagging_core.resolve_batch_workers(
+    batch, workers = engine_core.resolve_batch_workers(
         provider_class="cpu", input_size=448, batch_setting=70, workers_setting=99,
         logical_cores=20)
     assert (batch, workers) == (64, 16)
@@ -640,7 +642,7 @@ def test_seed_pure_function_matches_controller(tmp_path):
         "default_thresholds": {"rating": 0.77},
         "default_limits": {"general": 42},
     }
-    thresholds, limits = tagging_core.seed_thresholds_limits(ui_cfg)
+    thresholds, limits = engine_core.seed_thresholds_limits(ui_cfg)
     controller = object.__new__(mmc.ModelModeController)
     for category in ui_cfg["categories"]:
         assert thresholds[category] == controller._model_default_threshold(ui_cfg, category)
@@ -651,7 +653,7 @@ def test_seed_pure_function_matches_controller(tmp_path):
 
 
 def test_build_inference_config_unsupported_fields_fall_back():
-    cfg = tagging_core.build_inference_config({"inference": {
+    cfg = engine_core.build_inference_config({"inference": {
         "input_size": -5,
         "extra_inputs": "padding_mask",
         "pad_color_rgb": [0, 0, 999],
@@ -672,7 +674,7 @@ def test_build_inference_config_unsupported_fields_fall_back():
 
 def test_build_inference_config_length_errors_still_raise():
     with pytest.raises(ValueError):
-        tagging_core.build_inference_config({"inference": {"normalize_mean": [0.5, 0.5]}})
+        engine_core.build_inference_config({"inference": {"normalize_mean": [0.5, 0.5]}})
 
 
 def _fake_input(name, shape, dtype="tensor(float)"):
@@ -985,7 +987,7 @@ def test_failed_paths_initial_entries_are_deduped(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_provider_classification_includes_tensorrt_real_name():
-    from onnx_providers import classify_provider
+    from tagger_engine.providers import classify_provider
     assert classify_provider("TensorrtExecutionProvider") == "gpu"
     assert classify_provider("TensorRTExecutionProvider") == "gpu"
     assert classify_provider("CUDAExecutionProvider") == "gpu"
@@ -1007,7 +1009,7 @@ def test_fixed_batch_model_also_emits_effective_debug_log(tmp_path, monkeypatch)
 def test_onnx_threads_normalization(monkeypatch):
     # CPU数に依存しない形で上限を検証する（実行環境の論理コア数に左右されない）。
     monkeypatch.setattr(os, "cpu_count", lambda: 2)
-    norm = tagging_core._normalize_onnx_threads
+    norm = engine_core._normalize_onnx_threads
     assert norm("4") == 2
     assert norm(4) == 2
     assert norm("1") == 1
@@ -1028,8 +1030,8 @@ def test_pipeline_compatible_rejects_positional_only_infer_prepared():
             return super().infer_prepared(
                 prepared_list, thresholds=thresholds, max_tags=max_tags, stats=stats)
 
-    assert tagging_core._pipeline_compatible(_FakePipelineTagger())
-    assert not tagging_core._pipeline_compatible(_PositionalOnlyTagger())
+    assert _pipeline_compatible(_FakePipelineTagger())
+    assert not _pipeline_compatible(_PositionalOnlyTagger())
 
 
 def test_pipeline_accepts_string_onnx_threads(tmp_path):
@@ -1050,7 +1052,7 @@ def test_unsupported_pipeline_uses_base_batch_one(tmp_path):
         exists_fn=lambda path: False,
         write_fn=lambda ctx, result, account: ("written", None),
     )
-    pipeline = tagging_core._TaggingPipeline(
+    pipeline = _TaggingPipeline(
         tagger=tagger, image_paths=[], thresholds=None, max_tags=None,
         batch_setting=16, workers_setting=4, onnx_threads_setting=0,
         hooks=hooks, progress_cb=None, stop_checker=None,
@@ -1080,19 +1082,19 @@ def test_output_dtype_reason():
 
 def test_pipeline_compatible_checks_argument_shapes():
     good = _FakePipelineTagger()
-    assert tagging_core._pipeline_compatible(good) is True
+    assert _pipeline_compatible(good) is True
 
     bad_prepare = _FakePipelineTagger()
     bad_prepare.prepare_one = lambda: PreparedItem()
-    assert tagging_core._pipeline_compatible(bad_prepare) is False
+    assert _pipeline_compatible(bad_prepare) is False
 
     bad_scores = _FakePipelineTagger()
     bad_scores.infer_prepared_scores = lambda a, b: None
-    assert tagging_core._pipeline_compatible(bad_scores) is False
+    assert _pipeline_compatible(bad_scores) is False
 
     bad_infer = _FakePipelineTagger()
     bad_infer.infer_prepared = lambda items: []
-    assert tagging_core._pipeline_compatible(bad_infer) is False
+    assert _pipeline_compatible(bad_infer) is False
 
 
 def test_wrong_arity_tagger_falls_back_to_serial(tmp_path):
@@ -1135,7 +1137,7 @@ def test_stop_sweep_duplicate_accounting_invariant(tmp_path):
         write_fn=lambda ctx, result, account: ("written", None),
         mode="overwrite",
     )
-    pipeline = tagging_core._TaggingPipeline(
+    pipeline = _TaggingPipeline(
         tagger=tagger, image_paths=[p0, p1, p2, p3], thresholds=None, max_tags=None,
         batch_setting=2, workers_setting=2, onnx_threads_setting=0, hooks=hooks,
         progress_cb=None, stop_checker=lambda: True, failed_paths=[], stats={},

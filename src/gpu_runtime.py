@@ -26,8 +26,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from onnx_providers import _ORT_DEFAULT as _ORT_SENTINEL
-from onnx_providers import _backup_usable, capi_dir, gpu_runtime_dir
+from tagger_engine.providers import _ORT_DEFAULT as _ORT_SENTINEL
+from tagger_engine.providers import _backup_usable, capi_dir, gpu_runtime_dir
+
 from utils import calculate_sha256, log_dbg
 
 SCHEMA = 1

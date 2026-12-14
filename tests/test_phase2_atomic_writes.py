@@ -1,6 +1,6 @@
 """Phase 2（書き込みの原子性統一）のテスト。
 
-対象: `src/text_io.py` の共通部品と、それへ移行した各書き込み経路。
+対象: `tagger_engine.text_io` の共通部品と、それへ移行した各書き込み経路。
 
 固定すること（仕様書 §2.3）:
 - 書き込み途中の失敗では対象ファイルが変更前のまま残り、一時ファイルも残らない
@@ -19,12 +19,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tagger_engine import text_io
+from tagger_engine.text_io import atomic_write_text, is_link_target, long_path_str
 
-import text_io
 import undo_manager
 import utils
 import vlm_persistence
-from text_io import atomic_write_text, is_link_target, long_path_str
+
+SRC = Path(__file__).resolve().parent.parent / "src"
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +253,7 @@ def test_non_vlm_sites_do_not_override_newline(module_name):
     Windows で LF のファイルが CRLF へ化ける。他の undo/redo 書き戻し（8 箇所）は
     従来どおり `newline` を渡さない。
     """
-    source_path = Path(text_io.__file__).with_name(f"{module_name}.py")
+    source_path = SRC / f"{module_name}.py"
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
 
     allowed_newline_calls: set[int] = set()
@@ -292,7 +294,7 @@ def test_vlm_site_passes_detected_newline(monkeypatch, tmp_path: Path):
     vlm_persistence.save_caption(fresh, "caption", "OVERWRITE")
 
     crlf = tmp_path / "crlf.txt"
-    crlf.write_bytes("existing\r\ncaption".encode("utf-8"))
+    crlf.write_bytes(b"existing\r\ncaption")
     vlm_persistence.save_caption(crlf, "more", "APPEND")
 
     assert recorded == ["\n", "\r\n"]
@@ -615,6 +617,7 @@ def test_add_tags_writes_atomically(tmp_path: Path):
 def test_read_tags_failure_returns_empty_without_print(monkeypatch, tmp_path: Path, debug_log_on: Path):
     """windowed ビルド相当（print が例外）でもフォールバックの return [] に到達する。"""
     import builtins
+
     import tag_utils
 
     txt = tmp_path / "bad.txt"
@@ -632,7 +635,7 @@ def test_read_tags_failure_returns_empty_without_print(monkeypatch, tmp_path: Pa
 
 def test_grid_view_guards_on_write_result():
     """REQ-2.10(b): グリッドは書き込み失敗時に成功前提の後処理（emit）をしない。"""
-    source = Path(text_io.__file__).with_name("grid_view_widget.py").read_text(encoding="utf-8")
+    source = (SRC / "grid_view_widget.py").read_text(encoding="utf-8")
     assert "if tag_utils.add_tags_to_file(" in source
     assert "if tag_utils.remove_tag_from_file(" in source
 
@@ -692,10 +695,9 @@ def _qt_app():
 
 def test_grid_caption_save_uses_atomic_writer(tmp_path: Path, monkeypatch):
     app = _qt_app()
-    from locale_manager import LocaleManager
-
     import caption_core
     import grid_view_widget
+    from locale_manager import LocaleManager
 
     img = _make_image(tmp_path / "a.png")
     txt = img.with_suffix(".txt")
@@ -728,10 +730,9 @@ def test_grid_caption_save_uses_atomic_writer(tmp_path: Path, monkeypatch):
 
 def test_grid_caption_save_failure_keeps_file_and_skips_signal(tmp_path: Path, monkeypatch):
     app = _qt_app()
-    from locale_manager import LocaleManager
-
     import caption_core
     import grid_view_widget
+    from locale_manager import LocaleManager
 
     img = _make_image(tmp_path / "a.png")
     txt = img.with_suffix(".txt")
@@ -762,10 +763,11 @@ def test_grid_caption_save_failure_keeps_file_and_skips_signal(tmp_path: Path, m
 def test_main_window_caption_save_uses_atomic_writer(tmp_path: Path, monkeypatch):
     """main_window._save_current_caption も共有部品を通り、成功後にだけ Undo を積む。"""
     app = _qt_app()
+    from tagger_engine import providers as OP
+
     import app_settings as A
     import constants as C
     import main_window
-    import onnx_providers as OP
     import tagging_core as TC
     import utils as U
 

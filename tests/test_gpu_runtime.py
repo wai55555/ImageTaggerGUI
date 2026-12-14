@@ -17,9 +17,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-import gpu_runtime as GR
-import onnx_providers as OP
+from tagger_engine import providers as OP
 
+import gpu_runtime as GR
 
 PROV_BYTES = b"FAKE-onnxruntime_providers_cuda.dll-" + b"x" * 500
 CUDNN_BYTES = b"FAKE-cudnn64_9.dll-" + b"y" * 400

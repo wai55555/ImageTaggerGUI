@@ -28,8 +28,9 @@ def _worker():
 def test_run_does_not_uninstall_when_only_staging_exists(monkeypatch, tmp_path):
     """gpu_runtime/ present with only a .staging/ subdirectory (no manifest.json) -
     the exact state a resumable prior attempt leaves behind - must NOT be wiped."""
+    from tagger_engine import providers as OP
+
     import gpu_runtime as GR
-    import onnx_providers as OP
 
     root = tmp_path / OP.GPU_RUNTIME_DIRNAME
     (root / GR._STAGING_DIRNAME).mkdir(parents=True)
@@ -57,8 +58,9 @@ def test_run_uninstalls_stale_completed_install(monkeypatch, tmp_path):
     """gpu_runtime/ with an existing manifest.json means a full install already
     completed before (for a since-changed spec/ORT version) - that stale, fully
     installed state should still be cleared before a fresh install()."""
+    from tagger_engine import providers as OP
+
     import gpu_runtime as GR
-    import onnx_providers as OP
 
     root = tmp_path / OP.GPU_RUNTIME_DIRNAME
     root.mkdir(parents=True)

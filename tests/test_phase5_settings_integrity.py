@@ -246,8 +246,9 @@ def test_hand_edited_language_is_not_reset_to_en(monkeypatch):
 
 def _make_window(monkeypatch, tmp_path):
     app = _qt_app()
+    from tagger_engine import providers as onnx_providers
+
     import main_window
-    import onnx_providers
 
     monkeypatch.setattr(onnx_providers, "has_nvidia_gpu", lambda *a, **k: False)
     monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_gpu_setup", lambda self: None)

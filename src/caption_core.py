@@ -2,36 +2,40 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import traceback
-from pathlib import Path
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from tagger_engine.core import (
+    DEFAULT_ALPHA_BACKGROUND_RGB,
+    _normalize_np_chw,
+    flatten_alpha_to_rgb,
+    make_cpu_session_options,
+    resampling_filter,
+)
+from tagger_engine.text_io import atomic_write_text, long_path_str, read_text
 
 import constants
-from text_io import atomic_write_text, long_path_str, read_text
-from utils import log_dbg, GetString
 from app_settings import AppSettings
-from batch_types import ExistingFileMode, FileChange, OverwriteDecision
 from batch_runner import ItemContext, ItemOutcome, run_batch
-from tagging_core import (
-    _normalize_np_chw, BASE_DIR, DEFAULT_ALPHA_BACKGROUND_RGB, ExistingFileMode,
-    FileChange, OverwriteDecision, flatten_alpha_to_rgb, make_cpu_session_options,
-    parse_existing_file_mode, resampling_filter,
-)
+from batch_types import ExistingFileMode, FileChange, OverwriteDecision
+from tagging_core import parse_existing_file_mode
+from utils import GetString, log_dbg
 
 if TYPE_CHECKING:
     import numpy as np
+    import onnxruntime as ort  # type: ignore
     from numpy.typing import NDArray
     from PIL import Image, ImageOps
-    import onnxruntime as ort  # type: ignore
     from tokenizers import Tokenizer  # type: ignore
 else:
     try:
         import numpy as np
+        import onnxruntime as ort  # type: ignore
         from numpy.typing import NDArray
         from PIL import Image, ImageOps
-        import onnxruntime as ort  # type: ignore
         from tokenizers import Tokenizer  # type: ignore
     except ImportError:
         np = None
@@ -199,7 +203,7 @@ class Florence2Captioner:
         return [ort.InferenceSession(str(p), sess_options=sess_options,
                                      providers=["CPUExecutionProvider"]) for p in paths]
 
-    def _preprocess_image(self, image: "Image.Image") -> "NDArray[np.float32]":
+    def _preprocess_image(self, image: Image.Image) -> NDArray[np.float32]:
         size = self.config.image_size
         # REQ-A5: VLM 経路と同じく EXIF Orientation を適用する。REQ-A9: 透過画像は
         # タガーと同じ既定背景（白）で合成する。
@@ -215,7 +219,7 @@ class Florence2Captioner:
         normalized = _normalize_np_chw(chw, mean, std)
         return np.expand_dims(normalized, axis=0)
 
-    def generate(self, image: "Image.Image", task_prompt: str,
+    def generate(self, image: Image.Image, task_prompt: str,
                  stop_checker: Callable[[], bool] | None = None) -> tuple[str, bool]:
         """
         1. vision_encoder(pixel_values) -> image_features
@@ -249,7 +253,7 @@ class Florence2Captioner:
         text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
         return text.strip(), cancelled
 
-    def _greedy_decode(self, encoder_hidden_states: "NDArray[np.float32]", encoder_attention_mask: "NDArray[np.int64]",
+    def _greedy_decode(self, encoder_hidden_states: NDArray[np.float32], encoder_attention_mask: NDArray[np.int64],
                        stop_checker: Callable[[], bool] | None = None) -> tuple[list[int], bool]:
         batch_size = encoder_hidden_states.shape[0]
         current_token = self.config.decoder_start_token_id
@@ -259,7 +263,7 @@ class Florence2Captioner:
         # fresh from encoder_hidden_states. The past_key_values.* inputs are still
         # required by the graph even though unused on this branch, so feed zero-length
         # placeholders for all of them.
-        past_kv: dict[str, "NDArray[np.float32]"] = {}
+        past_kv: dict[str, NDArray[np.float32]] = {}
         empty = np.zeros((batch_size, self.config.decoder_attention_heads, 0,
                           self.config.decoder_head_dim), dtype=np.float32)
         for i in range(self.config.decoder_layers):
@@ -294,7 +298,7 @@ class Florence2Captioner:
                 break
             generated.append(next_token)
 
-            new_past_kv: dict[str, "NDArray[np.float32]"] = {}
+            new_past_kv: dict[str, NDArray[np.float32]] = {}
             for i in range(self.config.decoder_layers):
                 new_past_kv[f"past_key_values.{i}.decoder.key"] = output_map[f"present.{i}.decoder.key"]
                 new_past_kv[f"past_key_values.{i}.decoder.value"] = output_map[f"present.{i}.decoder.value"]
@@ -312,14 +316,14 @@ class Florence2Captioner:
         return generated, False
 
 
-def setup_captioner_from_settings(app_settings: AppSettings, get_string: GetString | None) -> tuple["Florence2Captioner | None", dict[str, Any]]:
+def setup_captioner_from_settings(app_settings: AppSettings, get_string: GetString | None) -> tuple[Florence2Captioner | None, dict[str, Any]]:
     """Mirrors tagging_core.setup_tagger_from_settings, but for captioner (model_type="captioner") models."""
     _get_string_internal = get_string if get_string else _get_string
     try:
-        import model_registry
+        from tagger_engine.registry import get_model_entry
 
         model_id = app_settings.model.model_id
-        entry = model_registry.get_model_entry(model_id)
+        entry = get_model_entry(model_id, constants.model_roots(), constants.pixai_model_dir())
         if entry is None or entry.model_type != "captioner":
             log_dbg(f"setup_captioner_from_settings: model_id={model_id} is not a captioner entry.")
             return None, {}

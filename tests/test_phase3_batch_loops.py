@@ -10,22 +10,15 @@ VLM（`VlmCaptionWorker._run_batch`）は接続枯渇・stop_job・finally で�
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tagger_engine.core import TagCategory, TagPrediction, TagResult
 
 import caption_core
 import tagging_core
-from tagging_core import (
-    ExistingFileMode,
-    FileChange,
-    OverwriteDecision,
-    TagCategory,
-    TagPrediction,
-    TagResult,
-)
+from batch_types import ExistingFileMode, OverwriteDecision
 
 # ---------------------------------------------------------------------------
 # ハーネス
