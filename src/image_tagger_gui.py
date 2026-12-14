@@ -1,12 +1,5 @@
 import contextlib
 import sys
-from pathlib import Path as _Path
-
-# ソース起動（python src/image_tagger_gui.py）でもリポジトリ直下の
-# tagger_engine を解決できるよう、ルートをパスへ足す（cwd 非依存）。
-_ROOT = str(_Path(__file__).resolve().parent.parent)
-if _ROOT not in sys.path:
-    sys.path.insert(0, _ROOT)
 
 # onnxruntime を import する前に、DirectML コア差し替えを含む
 # ランタイム準備（capi/ へのミラー）だけを先に済ませる。
@@ -17,9 +10,6 @@ _PREPARE_FAILURE_REASON: str | None = None
 try:
     import configparser as _configparser
 
-    _SRC_DIR = str(_Path(__file__).resolve().parent)
-    if _SRC_DIR not in sys.path:
-        sys.path.insert(0, _SRC_DIR)
     from constants import WRITABLE_BASE_DIR as _WRITABLE_BASE_DIR
 
     _prepare_device = "auto"

@@ -14,7 +14,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np
 import pytest
@@ -28,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def _run_fresh_python(code: str, cwd: Path) -> subprocess.CompletedProcess:
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = env.get("PYTHONPATH", "")
     return subprocess.run(
         [sys.executable, "-c", code], cwd=str(cwd), env=env,
         capture_output=True, text=True, encoding="utf-8", timeout=120,
@@ -45,7 +44,7 @@ def test_engine_imports_without_pyside6(tmp_path):
         cwd=tmp_path,
     )
     assert proc.returncode == 0, proc.stderr
-    assert "0.1.0" in proc.stdout
+    assert "0.2.1" in proc.stdout
 
 
 def test_engine_import_has_no_file_side_effects(tmp_path):
@@ -165,12 +164,12 @@ def test_public_api_stop_cancels_remaining(tmp_path):
 
 
 def test_version_and_effective_values_are_retrievable():
-    assert tagger_engine.__version__ == "0.1.0"
-    assert tagger_engine.engine_version() == "0.1.0"
+    assert tagger_engine.__version__ == "0.2.1"
+    assert tagger_engine.engine_version() == "0.2.1"
     assert tagger_engine.preprocess_version()
     assert isinstance(tagger_engine.ort_version(), str)
     identity = tagger_engine.tagger_identity(_FakeTagger())
-    assert identity["engine_version"] == "0.1.0"
+    assert identity["engine_version"] == "0.2.1"
     assert identity["effective_provider"] == "CPUExecutionProvider"
     assert identity["tag_count"] == 1
     assert identity["input_size"] == 8
@@ -349,12 +348,40 @@ def test_item_status_reasons_distinguish_skip_kinds(tmp_path):
     assert by_path["b_1.png"].reason
 
 
+def test_engine_dependency_pin_matches_installed_version():
+    import re
+
+    req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    match = re.search(r"tagger_engine\[gpu\]\s*@\s*git\+[^@\s]+@v([0-9][^#\s]*)", req)
+    assert match, "requirements.txt must pin tagger_engine[gpu] to a tag"
+    assert tagger_engine.__version__ == match.group(1)
+
+
+def test_bench_direct_launch_can_import_src_modules(tmp_path):
+    """Direct execution must resolve src/ modules used by lazy imports."""
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    code = (
+        "import runpy\n"
+        "from pathlib import Path\n"
+        f"ns = runpy.run_path({str(ROOT / 'tools' / 'bench_onnx_pipeline.py')!r}, "
+        "run_name='bench_probe')\n"
+        f"print(len(ns['_image_paths'](Path({str(tmp_path)!r}))))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(tmp_path), env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "0"
+
+
 def test_import_survives_broken_onnxruntime(tmp_path):
     stub = tmp_path / "stub"
     stub.mkdir()
     (stub / "onnxruntime.py").write_text("raise OSError('dll broken')\n", encoding="utf-8")
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(stub) + os.pathsep + str(ROOT)
+    env["PYTHONPATH"] = str(stub)
     proc = subprocess.run(
         [sys.executable, "-c",
          ("import tagger_engine; print('import-ok'); "
@@ -856,7 +883,7 @@ def test_tagging_core_import_does_not_load_onnxruntime(tmp_path):
         "raise AssertionError('tagging_core imported onnxruntime at module load')\n",
         encoding="utf-8")
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(stub) + os.pathsep + str(ROOT) + os.pathsep + str(ROOT / "src")
+    env["PYTHONPATH"] = str(stub) + os.pathsep + str(ROOT / "src")
     code = (
         "import sys\n"
         "import tagging_core\n"
