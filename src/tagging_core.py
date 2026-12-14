@@ -16,12 +16,6 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-# tagger_engine はリポジトリ直下のパッケージ。src/ から実行されても
-# 見つかるよう、リポジトリルートをパスへ足す（凍結時は spec の pathex が効く）。
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
 import constants
 from constants import BASE_DIR
 
@@ -147,7 +141,6 @@ __all__ = [
     "_INFERENCE_CHANNEL_ORDERS",
     "_INFERENCE_LAYOUTS",
     "_NORMALIZE_VECTOR_LENGTH",
-    "_REPO_ROOT",
     "EngineItemContext",
     "Image",
     "ImageOps",

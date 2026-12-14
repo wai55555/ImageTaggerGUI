@@ -207,7 +207,9 @@ def test_default_tag_output_cap_is_named():
 def test_default_tag_output_cap_applies_only_without_per_category_limits():
     """max_tags を渡さない呼び出し（テスト・スクリプト利用）だけに効くこと。"""
     # 後処理はエンジン（tagger_engine/core.py）へ移設したため、ピン先も追随する。
-    source = (SRC.parent / "tagger_engine" / "core.py").read_text(encoding="utf-8")
+    import tagger_engine
+
+    source = (Path(tagger_engine.__file__).parent / "core.py").read_text(encoding="utf-8")
     # Recognized per-category limits are summed; unknown keys do not become a cap.
     assert "recognized_limits" in source
     assert "DEFAULT_TAG_OUTPUT_CAP" in source
