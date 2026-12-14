@@ -8,7 +8,6 @@ import sys as _sys
 
 import os
 import sys
-import sys as _sys
 
 from tagger_engine import providers as _impl
 from tagger_engine.providers import (

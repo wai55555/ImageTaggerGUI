@@ -115,6 +115,26 @@ if _gpu_datas:
             + '; '.join(_problems)
             + '. Regenerate with tools/gen_gpu_components.py.')
 
+# The engine now comes from an installed, tag-pinned distribution rather than
+# the repository tree. PyInstaller would otherwise only warn about a missing
+# module and still produce an executable that cannot import tagger_engine.
+_engine_req = open(os.path.join(_project_root, 'requirements.txt'), encoding='utf-8').read()
+_engine_pin = re.search(
+    r"tagger_engine\[gpu\]\s*@\s*git\+[^@\s]+@v([0-9][^#\s]*)", _engine_req)
+if not _engine_pin:
+    raise SystemExit('ImageTaggerGUI.spec: requirements.txt has no tag-pinned tagger_engine[gpu]')
+_expected_engine = _engine_pin.group(1)
+try:
+    import tagger_engine as _installed_engine
+except Exception as _exc:
+    raise SystemExit(
+        'ImageTaggerGUI.spec: tagger_engine is not installed; '
+        f'install requirements.txt before building ({_exc!r})')
+if getattr(_installed_engine, '__version__', None) != _expected_engine:
+    raise SystemExit(
+        'ImageTaggerGUI.spec: installed tagger_engine '
+        f"{getattr(_installed_engine, '__version__', None)!r} != pinned {_expected_engine!r}")
+
 a = Analysis(
     [os.path.join(_source_dir, 'image_tagger_gui.py')],
     pathex=[_source_dir],

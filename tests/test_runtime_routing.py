@@ -9,8 +9,6 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 
 import pytest
 
@@ -328,7 +326,7 @@ def _prepare_runtime_subprocess(tmp_path: Path, *, preload_ort_first: bool) -> s
                   {"name": "DirectML.dll", "location": "gpu_runtime"}],
     }), encoding="utf-8")
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(site) + os.pathsep + str(ROOT)
+    env["PYTHONPATH"] = str(site)
     first = "import onnxruntime\n" if preload_ort_first else ""
     code = (
         first

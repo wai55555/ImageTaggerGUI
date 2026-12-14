@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import sys as _sys
-
 
 __all__ = [
     "DEFAULT_CHARACTER_THRESHOLD",
