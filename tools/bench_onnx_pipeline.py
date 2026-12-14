@@ -33,14 +33,14 @@ import threading
 import time
 from pathlib import Path
 
-from tagger_engine import core as engine_core
-from tagger_engine.providers import classify_provider
-
 # 直接起動時はスクリプトのディレクトリだけが sys.path に入るため、遅延 import
 # する src/ 配下のモジュールを cwd 非依存で解決できるよう src を足す。
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+
+from tagger_engine import core as engine_core
+from tagger_engine.providers import classify_provider
 
 TARGET_MODELS = ("pixai-tagger-v1.0", "wd_eva02_large_v3", "pixai-tagger-v0.9")
 BATCH_GRID = (1, 2, 4, 8, 16)

@@ -392,6 +392,34 @@ def test_import_survives_broken_onnxruntime(tmp_path):
     assert "unknown_model" in proc.stdout
 
 
+def test_tagging_core_initializes_engine_log_and_base_dir(tmp_path):
+    """Importing the app adapter wires the engine log and default base directory."""
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "import utils\n"
+        "calls = []\n"
+        "utils.write_debug_log = lambda message, *a, **k: calls.append(str(message))\n"
+        "import tagging_core\n"
+        "import constants\n"
+        "from tagger_engine import registry\n"
+        "from tagger_engine.providers import gpu_runtime_dir\n"
+        "assert gpu_runtime_dir() == constants.WRITABLE_BASE_DIR / 'gpu_runtime'\n"
+        f"root = Path({str(tmp_path)!r})\n"
+        "bad = root / 'bad'\n"
+        "bad.mkdir()\n"
+        "(bad / 'model_config.json').write_text('{', encoding='utf-8')\n"
+        "registry.discover_models([root], root / 'pixai')\n"
+        "assert calls, 'registry log was not routed to the app logger'\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(tmp_path), env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_source_launch_forms_resolve_engine(tmp_path):
     # ベンチスクリプトは cwd がルートでなくても --help が通る。
     env = dict(os.environ)

@@ -2,7 +2,8 @@
 
 エンジン（tagger_engine）の公開APIを使い、アプリ側の責務
 （既存 .txt の扱い・ASK・書込・Undo 用 FileChange 収集・設定からの構築）
-だけをここに残す。旧来の名前は薄い再輸出として互換を保つ。
+だけをここに残す。エンジン名は再輸出せず、利用側は tagger_engine.* を
+直接 import する。
 """
 from __future__ import annotations
 

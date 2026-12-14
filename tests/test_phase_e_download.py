@@ -28,6 +28,7 @@ _APP = QApplication.instance() or QApplication([])
 from tagger_engine.registry import ModelEntry
 
 import app_settings
+import constants
 import workers
 
 
@@ -128,6 +129,17 @@ def _record_verification(monkeypatch) -> list[tuple[str, bool]]:
 
 
 # --- REQ-E1: ポインタ解決失敗で DL を中断する ---------------------------------------
+
+def test_downloader_passes_app_model_roots_in_order(monkeypatch):
+    """Registry calls receive the app roots and PixAI directory in order."""
+    calls = []
+    monkeypatch.setattr(workers, "get_model_entry",
+                        lambda *args: calls.append(args) or None)
+    work = _Worker()
+    work.worker.run_download()
+    assert calls == [(work.worker.model_id, constants.model_roots(),
+                      constants.pixai_model_dir())]
+
 
 def test_req_e1_pointer_failure_aborts_before_downloading(monkeypatch, tmp_path, no_side_fetches):
     work = _Worker()
