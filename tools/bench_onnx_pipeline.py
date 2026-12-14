@@ -33,13 +33,6 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
 TARGET_MODELS = ("pixai-tagger-v1.0", "wd_eva02_large_v3", "pixai-tagger-v0.9")
 BATCH_GRID = (1, 2, 4, 8, 16)
 WORKER_GRID = (1, 2, 4)
