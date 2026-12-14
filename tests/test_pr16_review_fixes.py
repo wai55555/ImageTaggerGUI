@@ -138,8 +138,8 @@ def test_long_path_str_idempotent_on_extended_paths():
     # Exercise the win32 branch logic on any host: os.path.abspath is platform-specific
     # (posix on Linux mangles backslashes), so stub it to identity - every test input
     # below is already absolute.
-    real_platform, real_abspath = U.sys.platform, U.os.path.abspath
-    U.sys.platform = "win32"
+    real_platform, real_abspath = sys.platform, U.os.path.abspath
+    sys.platform = "win32"
     U.os.path.abspath = lambda x: str(x)
     try:
         assert U._long_path_str("\\\\?\\C:\\a\\b") == "\\\\?\\C:\\a\\b"
@@ -150,7 +150,7 @@ def test_long_path_str_idempotent_on_extended_paths():
         unc = U._long_path_str("\\\\srv\\share\\f")
         assert U._long_path_str(unc) == unc == "\\\\?\\UNC\\srv\\share\\f"
     finally:
-        U.sys.platform, U.os.path.abspath = real_platform, real_abspath
+        sys.platform, U.os.path.abspath = real_platform, real_abspath
     print("  _long_path_str idempotent on \\\\?\\ / UNC paths: OK")
 
 

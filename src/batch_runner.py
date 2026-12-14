@@ -26,13 +26,15 @@ Qt 非依存。シグナル発行は呼び出し側（Worker）の責務のま�
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+
+from tagger_engine.text_io import is_file as text_is_file
 
 import constants
 from batch_types import ExistingFileMode, OverwriteDecision
-from text_io import is_file as text_is_file
 
 # 1 件処理の結果種別。
 # - written:   書き込み成功（change に FileChange 相当を入れる）
@@ -53,19 +55,19 @@ class ItemOutcome:
     change: Any = None
 
     @classmethod
-    def written(cls, change: Any) -> "ItemOutcome":
+    def written(cls, change: Any) -> ItemOutcome:
         return cls(WRITTEN, change)
 
     @classmethod
-    def unchanged(cls) -> "ItemOutcome":
+    def unchanged(cls) -> ItemOutcome:
         return cls(UNCHANGED)
 
     @classmethod
-    def error(cls) -> "ItemOutcome":
+    def error(cls) -> ItemOutcome:
         return cls(ERROR)
 
     @classmethod
-    def abort(cls) -> "ItemOutcome":
+    def abort(cls) -> ItemOutcome:
         return cls(ABORT)
 
 

@@ -17,22 +17,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tagger_engine import text_io
+from tagger_engine.core import TagCategory, TagPrediction, TagResult
 
 import app_settings
 import caption_core
 import constants
 import tagging_core
-import text_io
 import undo_manager
 import utils
 import vlm_persistence
 import workers
-from tagging_core import (
-    ExistingFileMode,
-    TagCategory,
-    TagPrediction,
-    TagResult,
-)
+from batch_types import ExistingFileMode
 
 # ---------------------------------------------------------------------------
 # 共通ハーネス

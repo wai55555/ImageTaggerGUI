@@ -4,16 +4,18 @@ Manages the history of tag editing operations and provides undo/redo functionali
 """
 
 from __future__ import annotations
+
 import os
-import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Protocol
 
+from tagger_engine.text_io import atomic_write_text, long_path_str, read_text
+from tagger_engine.text_io import is_file as text_is_file
+
 from utils import write_debug_log
-from text_io import atomic_write_text, is_file as text_is_file, long_path_str, read_text
 
 
 def _desc(key: str, **kwargs: object) -> str:
@@ -56,13 +58,13 @@ def _long_path_str(path: Path) -> str:
     - 既に `\\\\?\\` 付き（拡張長パス）が渡された場合はそのまま返す。二重に前置すると
       `\\\\?\\UNC\\?\\...` のような不正パスになる（PR#16 レビュー第2ラウンド指摘）。
     """
-    # REQ-2.9: 実装は共通部品（src/text_io.py）へ一本化した。名前は既存テスト
+    # REQ-2.9: 実装は共通部品（tagger_engine.text_io）へ一本化した。名前は既存テスト
     # （tests/test_pr16_review_fixes.py）が直接参照しているため薄い委譲として残す。
     return long_path_str(path)
 
 class GetString(Protocol):
     """Protocol for localization function."""
-    def __call__(self, section: str, key: str, **kwargs: str | int | float) -> str:
+    def __call__(self, section: str, key: str, **kwargs: str | float) -> str:
         ...
 
 
@@ -163,7 +165,6 @@ class UndoAction(ABC):
         Undo this action.
         Returns True if successful, False otherwise.
         """
-        pass
     
     @abstractmethod
     def redo(self) -> bool:
@@ -171,14 +172,12 @@ class UndoAction(ABC):
         Redo this action.
         Returns True if successful, False otherwise.
         """
-        pass
     
     @abstractmethod
     def description(self) -> str:
         """
         Returns a human-readable description of this action.
         """
-        pass
 
 
 @dataclass

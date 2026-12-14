@@ -12,7 +12,8 @@ from tagger_engine.registry import (
     DEFAULT_CHARACTER_THRESHOLD,
     normalize_hidden_onnx_value,
 )
-from text_io import atomic_write_text
+from tagger_engine.text_io import atomic_write_text
+
 from utils import GetString, default_get_string_fallback, write_debug_log
 from vlm_profiles import DEFAULT_MAX_OUTPUT_TOKENS
 

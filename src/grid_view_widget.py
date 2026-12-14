@@ -1,21 +1,30 @@
 from pathlib import Path
-from typing import List
 
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QPixmap, QResizeEvent, QWheelEvent
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QGridLayout, QSizePolicy, QScrollArea, QFrame, QToolTip,
-    QApplication, QTextEdit
+    QApplication,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QTextEdit,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
 )
-from PySide6.QtCore import Qt, Signal, Slot, QRect, QObject, QEvent, QTimer
-from PySide6.QtGui import QPixmap, QWheelEvent, QResizeEvent
+from tagger_engine.text_io import atomic_write_text
 
-import tag_utils
-from text_io import atomic_write_text
 import constants
-from utils import write_debug_log
-from locale_manager import LocaleManager
+import tag_utils
 from app_settings import AppSettings
 from custom_dialogs import ClickableLabel, ImageViewerDialog
+from locale_manager import LocaleManager
+from utils import write_debug_log
 
 TAGS_PER_PAGE_GRID = 14
 
@@ -71,7 +80,7 @@ class ImageEditCellWidget(QWidget):
         super().__init__(parent)
         self.locale_manager = locale_manager
         self._image_path: Path | None = None
-        self.tag_buttons: List[QPushButton] = []
+        self.tag_buttons: list[QPushButton] = []
         self._current_tag_page = 0
         self._global_index = -1  # To store the image's index in the main list
 
@@ -494,8 +503,8 @@ class ImageEditCellWidget(QWidget):
     
     def _copy_tag_to_clipboard(self, tag_name: str):
         """Copies the tag with a trailing comma to clipboard."""
-        from PySide6.QtGui import QCursor
         from PySide6.QtCore import QTimer
+        from PySide6.QtGui import QCursor
         clipboard = QApplication.clipboard()
         clipboard.setText(tag_name + ", ")
         # Show a tooltip to indicate success at the current cursor position
@@ -574,7 +583,7 @@ class GridViewWidget(QWidget):
         super().__init__(parent)
         self.settings = settings
         self.locale_manager = locale_manager
-        self._image_paths: List[Path] = []
+        self._image_paths: list[Path] = []
         self._filtered_image_paths: list[Path] = []
         self._current_page = 0
         self._tag_cache: dict[str, set[str]] = {}
@@ -584,7 +593,7 @@ class GridViewWidget(QWidget):
         self._tag_cache_lower: dict[str, set[str]] = {}
         self._caption_mode: bool = False
         self._editing_enabled: bool = True
-        self.cells: List[ImageEditCellWidget] = []
+        self.cells: list[ImageEditCellWidget] = []
         
         # --- ADDED: State management for the dialog ---
         self._image_viewer_dialog: ImageViewerDialog | None = None
@@ -874,7 +883,7 @@ class GridViewWidget(QWidget):
             event.accept()
         else:
             super().wheelEvent(event)
-    def load_images(self, image_paths: List[Path], tag_cache: dict[str, set[str]] | None = None, base_dir: Path | None = None):
+    def load_images(self, image_paths: list[Path], tag_cache: dict[str, set[str]] | None = None, base_dir: Path | None = None):
         self._image_paths = image_paths
         if tag_cache is not None:
             self._tag_cache = tag_cache

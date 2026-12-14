@@ -25,8 +25,9 @@ from PySide6.QtWidgets import QApplication
 
 _APP = QApplication.instance() or QApplication([])
 
+from tagger_engine.registry import ModelEntry
+
 import app_settings
-import model_registry
 import workers
 
 
@@ -101,8 +102,8 @@ class _Worker:
         self.worker.download_finished.connect(self.finished.append)
 
 
-def _entry(model_dir: Path, config: dict, model_id: str = "test-model") -> model_registry.ModelEntry:
-    return model_registry.ModelEntry(
+def _entry(model_dir: Path, config: dict, model_id: str = "test-model") -> ModelEntry:
+    return ModelEntry(
         model_id=model_id, model_name=model_id, model_type="tagger",
         model_dir=model_dir, config=config,
     )
@@ -130,8 +131,8 @@ def _record_verification(monkeypatch) -> list[tuple[str, bool]]:
 
 def test_req_e1_pointer_failure_aborts_before_downloading(monkeypatch, tmp_path, no_side_fetches):
     work = _Worker()
-    monkeypatch.setattr(workers.model_registry, "get_model_entry",
-                        lambda model_id: _entry(tmp_path, {
+    monkeypatch.setattr(workers, "get_model_entry",
+                        lambda model_id, *a, **k: _entry(tmp_path, {
                             "network": {
                                 "files": {"model.onnx": "https://huggingface.co/test/model/resolve/main/model.onnx"},
                                 "hash_verified_file": "model.onnx",
@@ -167,7 +168,7 @@ def _manifest_two_files(tmp_path: Path) -> tuple[dict, dict[str, bytes]]:
 def test_req_e2_partial_failure_does_not_mark_verified(monkeypatch, tmp_path, no_side_fetches):
     work = _Worker()
     config, bodies = _manifest_two_files(tmp_path)
-    monkeypatch.setattr(workers.model_registry, "get_model_entry", lambda model_id: _entry(tmp_path, config))
+    monkeypatch.setattr(workers, "get_model_entry", lambda model_id, *a, **k: _entry(tmp_path, config))
     monkeypatch.setattr(
         workers, "get_model_info_from_pointer",
         lambda url, gs=None: (_sha(bodies[url.rsplit("/", 1)[-1]]), len(bodies[url.rsplit("/", 1)[-1]])),
@@ -189,7 +190,7 @@ def test_req_e2_partial_failure_does_not_mark_verified(monkeypatch, tmp_path, no
 def test_req_e2_full_success_marks_verified_once(monkeypatch, tmp_path, no_side_fetches):
     work = _Worker()
     config, bodies = _manifest_two_files(tmp_path)
-    monkeypatch.setattr(workers.model_registry, "get_model_entry", lambda model_id: _entry(tmp_path, config))
+    monkeypatch.setattr(workers, "get_model_entry", lambda model_id, *a, **k: _entry(tmp_path, config))
     monkeypatch.setattr(
         workers, "get_model_info_from_pointer",
         lambda url, gs=None: (_sha(bodies[url.rsplit("/", 1)[-1]]), len(bodies[url.rsplit("/", 1)[-1]])),
@@ -320,7 +321,7 @@ def test_req_e4_a_second_416_gives_up_instead_of_looping(monkeypatch, tmp_path, 
 
 def test_req_e5_unknown_model_still_finishes_once(monkeypatch, tmp_path, no_side_fetches):
     work = _Worker(model_id="does-not-exist")
-    monkeypatch.setattr(workers.model_registry, "get_model_entry", lambda model_id: None)
+    monkeypatch.setattr(workers, "get_model_entry", lambda model_id, *a, **k: None)
 
     work.worker.run_download()
 
@@ -330,8 +331,8 @@ def test_req_e5_unknown_model_still_finishes_once(monkeypatch, tmp_path, no_side
 def test_req_e5_unexpected_exception_finishes_once(monkeypatch, tmp_path, no_side_fetches):
     work = _Worker()
     # network.files が dict でない → 想定外例外（旧実装では download_finished が出なかった）
-    monkeypatch.setattr(workers.model_registry, "get_model_entry",
-                        lambda model_id: _entry(tmp_path, {"network": {"files": ["model.onnx"]}}))
+    monkeypatch.setattr(workers, "get_model_entry",
+                        lambda model_id, *a, **k: _entry(tmp_path, {"network": {"files": ["model.onnx"]}}))
 
     work.worker.run_download()
 
@@ -369,7 +370,7 @@ def test_req_e6_manifest_does_not_mark_verified_when_a_sidecar_is_suspected(monk
         },
         "tags_csv": {"format": "pixai6col"},
     }
-    monkeypatch.setattr(workers.model_registry, "get_model_entry", lambda model_id: _entry(tmp_path, config))
+    monkeypatch.setattr(workers, "get_model_entry", lambda model_id, *a, **k: _entry(tmp_path, config))
     monkeypatch.setattr(workers, "get_model_info_from_pointer",
                         lambda url, gs=None: (_sha(model_body), len(model_body)))
     monkeypatch.setattr(workers.requests, "get", _FakeGet({
@@ -495,7 +496,7 @@ def _tagger_settings():
 def test_req_e11_missing_libraries_keep_verified(monkeypatch, tmp_path):
     tagger = workers.TaggerThreadWorker(_tagger_settings(), None, get_string=_get_string)
     monkeypatch.setattr(workers, "setup_tagger_from_settings", lambda settings, gs: (None, {}))
-    monkeypatch.setattr(workers.tagging_core, "ort", None)
+    monkeypatch.setattr(workers.engine_core, "ort", None)
     verified = _record_verification(monkeypatch)
 
     tagger.run_tagging()
@@ -504,7 +505,7 @@ def test_req_e11_missing_libraries_keep_verified(monkeypatch, tmp_path):
 
 
 def test_req_e11_model_file_problem_still_clears_verified(monkeypatch, tmp_path):
-    if workers.tagging_core.ort is None:
+    if workers.engine_core.ort is None:
         pytest.skip("この環境には onnxruntime が無い（ライブラリ不足側の分岐になる）")
     tagger = workers.TaggerThreadWorker(_tagger_settings(), None, get_string=_get_string)
     monkeypatch.setattr(workers, "setup_tagger_from_settings", lambda settings, gs: (None, {}))

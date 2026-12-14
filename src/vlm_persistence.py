@@ -10,10 +10,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-# REQ-2.2: 原子的書き込みと拡張長パス変換は VLM 非依存の共通部品（src/text_io.py）へ移した。
+# REQ-2.2: 原子的書き込みと拡張長パス変換は VLM 非依存の共通部品（tagger_engine.text_io）へ移した。
 # ここは従来どおり (i) fsync + 読み直し検証 + replace、親ディレクトリ作成ありで呼ぶ。
-from text_io import atomic_write_text, long_path_str, read_text
-
+from tagger_engine.text_io import atomic_write_text, long_path_str, read_text
 
 VLM_PLACEMENTS = ("PREPEND", "APPEND", "OVERWRITE")
 

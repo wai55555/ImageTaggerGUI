@@ -1,8 +1,8 @@
 import os
 import shutil
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Mapping
 
 # 表示名。ウィンドウタイトル・spec の exe 名・エラーダイアログ等の単一ソース。
 # リポジトリ slug（update_checker.REPO）や keyring のサービス名（vlm_secrets._SERVICE）は
@@ -203,6 +203,16 @@ if not (_NEW_PIXAI_DIR / "model.onnx").is_file() and (_LEGACY_PIXAI_DIR / "model
 else:
     _PIXAI_DIR = _NEW_PIXAI_DIR
 MODEL_PATH = _PIXAI_DIR / "model.onnx"
+
+
+def model_roots() -> list[Path]:
+    """Model search order: user-writable models/ before the bundled resource copy."""
+    return [MODELS_DIR, MODELS_RESOURCE_DIR]
+
+
+def pixai_model_dir() -> Path:
+    """Directory of the PixAI v0.9 pseudo entry (its model.onnx location)."""
+    return MODEL_PATH.parent
 MODEL_POINTER_PATH = _PIXAI_DIR / "model_pointer.txt"
 TAGS_CSV_PATH = _PIXAI_DIR / "selected_tags.csv"
 DOWNLOAD_URLS: Mapping[Path, str] = {

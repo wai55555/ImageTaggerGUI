@@ -6,18 +6,15 @@ only as a frozen fallback table in ``vlm_model_equivalents``.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import threading
-from datetime import datetime, timezone
-from collections.abc import Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
+from datetime import datetime, timezone
 
-from constants import BASE_DIR, RESOURCE_DIR, WRITABLE_BASE_DIR
-from text_io import atomic_write_text
-from update_checker import parse_version as _parse_version
+from tagger_engine.text_io import atomic_write_text
+
+from constants import WRITABLE_BASE_DIR
 
 _TOKEN_SPLIT = re.compile(r"[/:@_.\-\s]+")
 # 日付様トークン（8桁の数字のみ）。canonical ID の日付（例: claude-opus-4-5-20251101）は
@@ -321,7 +318,7 @@ def is_live_model(provider_id: str, model_id: str) -> bool:
 def _live_model_key(model_id: object) -> str:
     """Compare live/binding ids without the free-tier modifier."""
     low = str(model_id or "").strip().lower()
-    return low[:-len(":free")] if low.endswith(":free") else low
+    return low.removesuffix(":free")
 
 
 def _mechanical_display_name(model_id: str) -> str:

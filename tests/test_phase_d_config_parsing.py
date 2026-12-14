@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -26,7 +25,6 @@ import app_settings
 import constants
 import vlm_config
 import vlm_secrets
-
 
 # ---------------------------------------------------------------------------
 # helpers / fixtures
@@ -229,10 +227,12 @@ def test_character_threshold_has_a_single_source_of_truth(config_path):
     assert settings.thresholds.character == app_settings.DEFAULT_CHARACTER_THRESHOLD
 
     # モデル側の既定（model_registry）と UI フォールバック（model_mode_controller）も同じ。
-    import model_mode_controller
-    import model_registry
+    from tagger_engine.registry import get_model_entry
 
-    entry = model_registry.get_model_entry("pixai-tagger-v0.9")
+    import constants
+    import model_mode_controller
+
+    entry = get_model_entry("pixai-tagger-v0.9", constants.model_roots(), constants.pixai_model_dir())
     assert entry is not None
     assert entry.config["ui"]["default_character_threshold"] == pytest.approx(0.85)
     assert (model_mode_controller.ModelModeController._FALLBACK_THRESHOLDS["character"]
@@ -247,9 +247,11 @@ def test_character_threshold_has_a_single_source_of_truth(config_path):
 
 def test_default_model_effective_character_threshold_stays_085():
     """既定モデルでの実効値が従来どおり 0.85 であること（R18-4 の意図的変更なし）。"""
-    import model_registry
+    from tagger_engine.registry import get_model_entry
 
-    ui = model_registry.get_model_entry("pixai-tagger-v0.9").config["ui"]
+    import constants
+
+    ui = get_model_entry("pixai-tagger-v0.9", constants.model_roots(), constants.pixai_model_dir()).config["ui"]
     assert float(ui["default_character_threshold"]) == pytest.approx(0.85)
 
 

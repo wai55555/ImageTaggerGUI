@@ -55,10 +55,11 @@ def main() -> int:
 
     app = QApplication.instance() or QApplication([])
 
+    from tagger_engine import providers as onnx_providers
+
     import app_settings
     import constants
     import main_window
-    import onnx_providers
     import utils
     import vlm_config
 

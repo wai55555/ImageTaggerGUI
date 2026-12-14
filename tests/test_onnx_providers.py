@@ -15,9 +15,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-import onnx_providers as OP
-import app_settings as A
+from tagger_engine import providers as OP
 
+import app_settings as A
 
 # --- fakes -----------------------------------------------------------------
 

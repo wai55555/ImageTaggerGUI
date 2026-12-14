@@ -34,8 +34,8 @@ def _isolated_config(monkeypatch, tmp_path):
     CONFIG_PATH independently rather than importing it from constants)."""
     import app_settings as _A
     import constants as _C
-    import utils as _U
     import tagging_core as _TC
+    import utils as _U
     config_path = tmp_path / "config.ini"
     monkeypatch.setattr(_A, "CONFIG_PATH", config_path)
     monkeypatch.setattr(_C, "CONFIG_PATH", config_path)
@@ -48,7 +48,7 @@ def _no_gpu_prompt(monkeypatch):
     """This file only cares about the update-check prompt; keep the unrelated GPU
     prompt from ever firing a real QMessageBox (same trick as
     test_gpu_main_window.py's fixture of the same name)."""
-    import onnx_providers as OP
+    from tagger_engine import providers as OP
     monkeypatch.setattr(OP, "has_nvidia_gpu", lambda *a, **k: False)
 
 
@@ -600,8 +600,9 @@ def test_tag_display_language_order_matches_combo():
 
 def test_bulk_page_restore_clamps_and_changes_within_bounds():
     from types import SimpleNamespace
-    from tag_panel import TagPanel
+
     import constants
+    from tag_panel import TagPanel
 
     panel = object.__new__(TagPanel)
     mw = SimpleNamespace(_current_page=0, _all_tags=[], displayed=0,
@@ -621,6 +622,7 @@ def test_bulk_page_restore_clamps_and_changes_within_bounds():
 
 def test_startup_stop_all_detaches_when_wait_fails():
     from types import SimpleNamespace
+
     import startup_prompts
 
     calls = []

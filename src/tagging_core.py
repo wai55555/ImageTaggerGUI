@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import configparser
 import os
-import sys
 import traceback
 from collections.abc import Callable, Sequence
 from enum import Enum, auto
@@ -24,201 +23,64 @@ LOG_FILE_PATH = BASE_DIR / "debug_log.txt"
 
 import tagger_engine
 from tagger_engine import core as _engine_core
-from tagger_engine import pipeline as _engine_pipeline
 from tagger_engine.core import (
-    _FALLBACK_LIMITS,
-    _FALLBACK_THRESHOLDS,
-    AUTO_BATCH_GRID,
-    AUTO_BATCH_TABLE,
-    AUTO_WORKER_GRID,
-    AUTO_WORKER_TABLE,
     CATEGORY_NAME_TO_ENUM,
-    DEFAULT_ALPHA_BACKGROUND_RGB,
-    DEFAULT_TAG_OUTPUT_CAP,
-    TAGS_CSV_COLUMN_COUNTS,
-    InferenceConfig,
     OnnxTagger,
-    PreparedItem,
     TagCategory,
-    TagMeta,
     TagPrediction,
     TagResult,
-    _first_missing_indices,
-    _formula_batch,
-    _formula_workers,
     _get_string,
-    _is_blank_csv_row,
-    _load_selected_tags_pixai6col,
-    _load_selected_tags_simple3col,
-    _normalize_np_chw,
     _normalize_onnx_threads,
-    _sigmoid,
-    _snap_down_to_grid,
-    _tensor_bytes_estimate,
-    _validated_numeric_keys,
-    auto_batch_value,
-    auto_workers_value,
-    build_inference_config,
-    discover_labels_csv,
     filter_tags_by_solo_rule,
-    flatten_alpha_to_rgb,
-    load_selected_tags,
-    make_cpu_session_options,
-    model_default_limit,
-    model_default_threshold,
     normalize_hidden_onnx_value,
-    resampling_filter,
-    resolve_batch_workers,
-    seed_thresholds_limits,
 )
-from tagger_engine.pipeline import (
-    EngineItemContext,
-    PipelineHooks,
-    PipelineResult,
-    _pipeline_compatible,
-    _run_serial,
-    _TaggingPipeline,
-    run_tagging,
-)
-from tagger_engine.providers import classify_provider
+from tagger_engine.pipeline import PipelineHooks, _pipeline_compatible, run_tagging
 from tagger_engine.registry import config_mapping
 from tagger_engine.text_io import long_path_str
 
-# Attribute compatibility goes through module __getattr__/__setattr__ below:
-# a patch on this shim's ``ort``/``np``/``Image``/``log_dbg`` must reach the engine.
-_COMPAT_ATTRS = ("ort", "np", "Image", "ImageOps", "log_dbg")
-# Keep the names for __all__, but resolve their values lazily through
-# __getattribute__ so importing this shim does not load onnxruntime.
-ort = None
-np = None
-Image = None
-ImageOps = None
 log_dbg = None
 
-
-def __getattr__(self_or_name, name=None):
-    # Module subclass calls __getattr__(self, name); plain calls use one arg.
-    attr = name if name is not None else self_or_name
-    if attr in _COMPAT_ATTRS:
-        return getattr(_engine_core, attr)
-    raise AttributeError(attr)
-
-
-def __getattribute__(self, name):
-    if name in _COMPAT_ATTRS:
-        return getattr(_engine_core, name)
-    return object.__getattribute__(self, name)
-
-
-def __setattr__(self, name, value):
-    if name in _COMPAT_ATTRS:
-        setattr(_engine_core, name, value)
-        globals()[name] = value
-    else:
-        object.__setattr__(self, name, value)
-
-
-if _engine_core is not None:
-    sys.modules[__name__].__class__ = type(
-        "TaggingCoreShimModule", (type(sys.modules[__name__]),),
-        {"__setattr__": __setattr__, "__getattr__": __getattr__,
-         "__getattribute__": __getattribute__})
-
 __all__ = [
-    "AUTO_BATCH_GRID",
-    "AUTO_BATCH_TABLE",
-    "AUTO_WORKER_GRID",
-    "AUTO_WORKER_TABLE",
-    "CATEGORY_NAME_TO_ENUM",
     "CONFIG_PATH",
-    "DEFAULT_ALPHA_BACKGROUND_RGB",
-    "DEFAULT_TAG_OUTPUT_CAP",
     "LOG_FILE_PATH",
-    "TAGS_CSV_COLUMN_COUNTS",
-    "_FALLBACK_LIMITS",
-    "_FALLBACK_THRESHOLDS",
     "_INFERENCE_ACTIVATIONS",
     "_INFERENCE_CHANNEL_ORDERS",
     "_INFERENCE_LAYOUTS",
     "_NORMALIZE_VECTOR_LENGTH",
-    "EngineItemContext",
-    "Image",
-    "ImageOps",
-    "InferenceConfig",
-    "OnnxTagger",
-    "PipelineHooks",
-    "PipelineResult",
-    "PreparedItem",
-    "TagCategory",
-    "TagMeta",
-    "TagPrediction",
-    "TagResult",
     "TargetMode",
-    "_TaggingPipeline",
     "__all__",
-    "_engine_core",
-    "_engine_pipeline",
-    "_first_missing_indices",
-    "_formula_batch",
-    "_formula_workers",
-    "_get_string",
-    "_is_blank_csv_row",
-    "_load_selected_tags_pixai6col",
-    "_load_selected_tags_simple3col",
-    "_normalize_np_chw",
-    "_normalize_onnx_threads",
-    "_pipeline_compatible",
-    "_run_serial",
-    "_sigmoid",
-    "_snap_down_to_grid",
-    "_tensor_bytes_estimate",
-    "_validated_numeric_keys",
     "_write_tag_outcome",
-    "auto_batch_value",
-    "auto_workers_value",
-    "build_inference_config",
-    "classify_provider",
-    "config_mapping",
-    "discover_labels_csv",
-    "filter_tags_by_solo_rule",
     "filter_target_images",
-    "flatten_alpha_to_rgb",
     "format_tags",
     "get_image_paths_recursive",
-    "load_selected_tags",
     "log_dbg",
-    "long_path_str",
     "main",
-    "make_cpu_session_options",
     "merge_tags",
-    "model_default_limit",
-    "model_default_threshold",
-    "normalize_hidden_onnx_value",
-    "np",
     "parse_existing_file_mode",
     "parse_target_mode",
     "process_image_loop",
-    "resampling_filter",
-    "resolve_batch_workers",
-    "run_tagging",
-    "seed_thresholds_limits",
     "setup_tagger_from_settings",
 ]
 
 
 from utils import GetString
-
-
 from utils import log_dbg as _app_log_dbg
+from utils import write_debug_log as _app_write_debug_log
 
 tagger_engine.set_log_fn(_app_log_dbg)
+from tagger_engine import registry as _engine_registry
+from tagger_engine.providers import set_default_base_dir as _set_engine_base_dir
+
+_engine_registry.set_log_fn(_app_write_debug_log)
+_set_engine_base_dir(lambda: constants.WRITABLE_BASE_DIR)
 log_dbg = _app_log_dbg
+
+from tagger_engine.text_io import atomic_write_text, read_text
+from tagger_engine.text_io import is_file as text_is_file
 
 from app_settings import AppSettings, load_settings
 from batch_runner import ItemContext, ItemOutcome, is_ask_target, run_batch
 from batch_types import ExistingFileMode, FileChange, OverwriteDecision
-from text_io import atomic_write_text, read_text
-from text_io import is_file as text_is_file
 
 EXISTING_FILE_MODE_MAP: dict[str, ExistingFileMode] = {
     "ASK": ExistingFileMode.ASK,
@@ -311,10 +173,10 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
     """
     _get_string_internal = get_string if get_string else _get_string
     try:
-        import model_registry  # local import to avoid a hard import-time dependency for callers that never tag
+        from tagger_engine.registry import get_model_entry
 
         model_id = app_settings.model.model_id
-        entry = model_registry.get_model_entry(model_id)
+        entry = get_model_entry(model_id, constants.model_roots(), constants.pixai_model_dir())
 
         # Per-category thresholds / limits.
         #

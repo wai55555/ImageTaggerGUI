@@ -49,8 +49,9 @@ def test_broken_placeholder_returns_the_raw_text(tmp_path):
 
 
 def test_log_messages_are_html_escaped(monkeypatch, tmp_path):
+    from tagger_engine import providers as onnx_providers
+
     import main_window
-    import onnx_providers
 
     app = _qt_app()
     monkeypatch.setattr(onnx_providers, "has_nvidia_gpu", lambda *a, **k: False)

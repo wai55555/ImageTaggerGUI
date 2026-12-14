@@ -4,24 +4,26 @@ import os
 import re
 import threading
 from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
 from urllib.parse import urlparse
 
 import requests
 from PySide6.QtCore import QObject, Signal, Slot
+from tagger_engine import core as engine_core
+from tagger_engine.core import TAGS_CSV_COLUMN_COUNTS
+from tagger_engine.providers import classify_provider
+from tagger_engine.registry import config_mapping, get_model_entry
+from tagger_engine.text_io import atomic_write_text, read_text
 
 import caption_core
-import model_registry
+import constants
 import tag_utils
-import tagging_core
 from app_settings import AppSettings, update_model_verification_status
 from constants import DOWNLOAD_URLS, MODEL_PATH, MODEL_POINTER_PATH, TAGS_CSV_PATH
 from get_pointer_huggingface import get_model_info_from_pointer
 from tagging_core import (
-    TAGS_CSV_COLUMN_COUNTS,
-    FileChange,
     OverwriteDecision,
     filter_target_images,
     get_image_paths_recursive,
@@ -29,7 +31,6 @@ from tagging_core import (
     process_image_loop,
     setup_tagger_from_settings,
 )
-from text_io import atomic_write_text, read_text
 from utils import (
     GetString,
     calculate_sha256,
@@ -469,10 +470,11 @@ class DownloaderWorker(QObject):
         write_debug_log(str(self.get_string("Workers", "DownloaderWorker_Download_Thread_Exit")), self.get_string)
 
     def _download(self) -> bool:
-        entry = model_registry.get_model_entry(self.model_id)
+        entry = get_model_entry(
+            self.model_id, constants.model_roots(), constants.pixai_model_dir())
         if entry is not None:
             # REQ-E3/E6: CSV サイドカーの形式確認に、そのモデルの tags_csv.format を使う。
-            self._tags_csv_format = model_registry.config_mapping(entry.config, "tags_csv").get("format")
+            self._tags_csv_format = config_mapping(entry.config, "tags_csv").get("format")
 
         if self.model_id == "pixai-tagger-v0.9":
             return self._run_download_pixai_legacy()
@@ -482,7 +484,7 @@ class DownloaderWorker(QObject):
             self.log_message.emit(self.get_string("Workers", "DownloaderWorker_Error_NoPointerURL"), "red")
             return False
 
-        return self._download_from_manifest(entry.model_dir, model_registry.config_mapping(entry.config, "network"))
+        return self._download_from_manifest(entry.model_dir, config_mapping(entry.config, "network"))
 
     def _run_download_pixai_legacy(self) -> bool:
         """Unchanged PixAI download path (design.md 5章, NFR-3) - except REQ-E2/E6."""
@@ -748,8 +750,9 @@ class GpuRuntimeDownloadWorker(QObject):
         self.download_finished.emit(ok)
 
     def _run(self) -> bool:
+        from tagger_engine import providers as onnx_providers
+
         import gpu_runtime
-        import onnx_providers
 
         spec = gpu_runtime.load_component_spec()
         if spec is None:
@@ -891,7 +894,7 @@ class TaggerThreadWorker(QObject):
             tagger, settings_dict = setup_tagger_from_settings(self._settings, self.get_string)
             if not tagger or not settings_dict:
                 self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_Error_Tagger_Init_Failed"), "red")
-                if tagging_core.ort is None or tagging_core.np is None or tagging_core.Image is None:
+                if engine_core.ort is None or engine_core.np is None or engine_core.Image is None:
                     # REQ-E11: ライブラリ不足はモデルファイルの問題ではない。Captioner 側と同じく
                     # 環境要因を区別し、数百 MB の再 DL を強いる unverified 化をしない。
                     write_debug_log("TaggerThreadWorker: required libraries are missing; keeping the model's verified flag.")
@@ -910,7 +913,7 @@ class TaggerThreadWorker(QObject):
             # file. onnx_providers already handled any fallback; this is just a report.
             try:
                 _actual_providers = tagger.session.get_providers() or []
-                on_gpu = bool(_actual_providers) and tagging_core.classify_provider(_actual_providers[0]) == "gpu"
+                on_gpu = bool(_actual_providers) and classify_provider(_actual_providers[0]) == "gpu"
             except Exception:
                 _actual_providers = []
                 on_gpu = False
@@ -926,7 +929,7 @@ class TaggerThreadWorker(QObject):
             if not on_gpu:
                 # CPUに落ちた理由（セッション生成失敗・EP不一致など）をGUIログに出す。
                 try:
-                    import onnx_providers as _op_fb
+                    from tagger_engine import providers as _op_fb
 
                     _fb_reason = _op_fb.last_runtime_fallback_reason()
                 except ImportError:

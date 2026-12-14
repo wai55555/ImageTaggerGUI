@@ -19,9 +19,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from tagger_engine.registry import discover_models
 
 import constants
-import model_registry
 from custom_dialogs import ClickableLabel
 from custom_widgets import PathLineEdit, TagListWidget
 from grid_view_widget import GridViewWidget
@@ -173,7 +173,8 @@ class Ui_MainWindow:
         current_model_id = main_window.settings.model.model_id
         selected_index = 0
         selected_description = ""
-        for i, entry in enumerate(model_registry.discover_models()):
+        for i, entry in enumerate(
+                discover_models(constants.model_roots(), constants.pixai_model_dir())):
             main_window.model_combo.addItem(entry.model_name, entry.model_id)
             description = main_window.locale_manager.get_string("ModelDescriptions", entry.model_id)
             main_window.model_combo.setItemData(i, description, Qt.ItemDataRole.ToolTipRole)
@@ -238,8 +239,7 @@ class Ui_MainWindow:
         gpu_usable = False
         try:
             import onnxruntime
-
-            import onnx_providers as _op_for_route
+            from tagger_engine import providers as _op_for_route
             _device_pref = main_window.settings.behavior.onnx_device
             _available = set(onnxruntime.get_available_providers())
             _cuda_usable = bool("CUDAExecutionProvider" in _available

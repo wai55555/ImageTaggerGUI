@@ -30,8 +30,9 @@ def _make_image(path: Path) -> Path:
 
 def _make_window(monkeypatch, tmp_path: Path):
     app = _qt_app()
+    from tagger_engine import providers as onnx_providers
+
     import main_window
-    import onnx_providers
 
     monkeypatch.setattr(onnx_providers, "has_nvidia_gpu", lambda *a, **k: False)
     monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_gpu_setup", lambda self: None)

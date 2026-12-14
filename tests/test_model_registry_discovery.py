@@ -1,4 +1,4 @@
-"""`model_registry.discover_models()` 自体のテスト（REQ-1.5 / R3-F6）。
+"""`model_registry.discover_models(constants.model_roots(), constants.pixai_model_dir())` 自体のテスト（REQ-1.5 / R3-F6）。
 
 同梱 model_config.json 群を「読めること」は 77 件側 Phase A の
 tests/test_phase_a_inference_input.py が既に固定している。ここで埋めるのは、
@@ -11,9 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tagger_engine import registry as model_registry
 
 import constants
-import model_registry
 
 
 def _write_manifest(root: Path, dir_name: str, payload) -> Path:
@@ -55,7 +55,7 @@ def test_pixai_pseudo_entry_always_comes_first(models_dirs):
     user_root, _ = models_dirs
     _write_manifest(user_root, "zzz_unlisted", _manifest("zzz-model"))
 
-    entries = model_registry.discover_models()
+    entries = model_registry.discover_models(constants.model_roots(), constants.pixai_model_dir())
 
     assert entries[0].model_id == "pixai-tagger-v0.9"
     assert entries[0].config == model_registry._PIXAI_CONFIG
@@ -70,7 +70,7 @@ def test_display_order_then_alphabetical_for_unlisted(models_dirs):
     _write_manifest(user_root, "camie", _manifest("camie_tagger_v2"))
     _write_manifest(user_root, "pixai_v1", _manifest("pixai-tagger-v1.0"))
 
-    ids = [e.model_id for e in model_registry.discover_models()]
+    ids = [e.model_id for e in model_registry.discover_models(constants.model_roots(), constants.pixai_model_dir())]
 
     # キュレーション順（pixai-v1.0 → pixai-v0.9 → camie）→ 未掲載は model_id 昇順。
     # REQ-12.3: v1.0 が既定として先頭、v0.9 は2番目。
@@ -83,7 +83,7 @@ def test_unknown_model_id_fallback_stays_the_v09_pseudo_entry(models_dirs):
     user_root, _ = models_dirs
     _write_manifest(user_root, "pixai_v1", _manifest("pixai-tagger-v1.0"))
 
-    fallback = model_registry.pixai_fallback_entry()
+    fallback = model_registry.pixai_fallback_entry(constants.pixai_model_dir())
 
     assert fallback.model_id == "pixai-tagger-v0.9"
     assert fallback.config == model_registry._PIXAI_CONFIG
@@ -102,7 +102,7 @@ def test_model_dir_is_the_user_writable_models_dir(models_dirs):
     user_root, resource_root = models_dirs
     _write_manifest(resource_root, "florence", _manifest("florence2_base_ft", "captioner"))
 
-    entry = model_registry.get_model_entry("florence2_base_ft")
+    entry = model_registry.get_model_entry("florence2_base_ft", constants.model_roots(), constants.pixai_model_dir())
 
     assert entry is not None
     # 設定は同梱側から読んでも、DL 済みファイルの置き場はユーザー側。
@@ -114,7 +114,7 @@ def test_user_side_wins_over_resource_side_for_the_same_directory(models_dirs):
     _write_manifest(user_root, "same_dir", _manifest("user-version"))
     _write_manifest(resource_root, "same_dir", _manifest("resource-version"))
 
-    ids = [e.model_id for e in model_registry.discover_models()]
+    ids = [e.model_id for e in model_registry.discover_models(constants.model_roots(), constants.pixai_model_dir())]
 
     assert "user-version" in ids
     assert "resource-version" not in ids
@@ -129,7 +129,7 @@ def test_invalid_manifests_are_skipped(models_dirs):
     _write_manifest(user_root, "bad_model_type", _manifest("bad-type", "embedder"))
     _write_manifest(user_root, "valid", _manifest("valid-model"))
 
-    ids = [e.model_id for e in model_registry.discover_models()]
+    ids = [e.model_id for e in model_registry.discover_models(constants.model_roots(), constants.pixai_model_dir())]
 
     assert ids == ["pixai-tagger-v0.9", "valid-model"]
 
@@ -139,7 +139,7 @@ def test_duplicate_model_id_keeps_the_first_alphabetical_directory(models_dirs):
     _write_manifest(user_root, "a_first", _manifest("dup-model", model_name="first"))
     _write_manifest(user_root, "b_second", _manifest("dup-model", model_name="second"))
 
-    entries = [e for e in model_registry.discover_models() if e.model_id == "dup-model"]
+    entries = [e for e in model_registry.discover_models(constants.model_roots(), constants.pixai_model_dir()) if e.model_id == "dup-model"]
 
     assert len(entries) == 1
     assert entries[0].model_name == "first"
@@ -153,14 +153,14 @@ def test_manual_download_model_is_hidden_until_all_files_exist(models_dirs):
                         network={"files": files})
     directory = _write_manifest(user_root, "manual", payload)
 
-    assert "manual-model" not in [e.model_id for e in model_registry.discover_models()]
+    assert "manual-model" not in [e.model_id for e in model_registry.discover_models(constants.model_roots(), constants.pixai_model_dir())]
 
     # 必須ファイルが揃えば通常モデルと同じく現れる。
     (directory / "onnx").mkdir()
     (directory / "onnx" / "encoder.onnx").write_bytes(b"x")
     (directory / "model.onnx").write_bytes(b"y")
 
-    entry = model_registry.get_model_entry("manual-model")
+    entry = model_registry.get_model_entry("manual-model", constants.model_roots(), constants.pixai_model_dir())
     assert entry is not None
     assert entry.model_dir == directory
 
@@ -170,14 +170,14 @@ def test_manifest_without_network_files_stays_hidden_when_manual(models_dirs):
     user_root, _ = models_dirs
     _write_manifest(user_root, "manual_empty", _manifest("manual-empty", manual_download=True))
 
-    assert "manual-empty" not in [e.model_id for e in model_registry.discover_models()]
+    assert "manual-empty" not in [e.model_id for e in model_registry.discover_models(constants.model_roots(), constants.pixai_model_dir())]
 
 
 def test_missing_models_dirs_do_not_raise(monkeypatch, tmp_path):
     monkeypatch.setattr(constants, "MODELS_DIR", tmp_path / "missing_models")
     monkeypatch.setattr(constants, "MODELS_RESOURCE_DIR", tmp_path / "missing_resource")
 
-    assert [e.model_id for e in model_registry.discover_models()] == ["pixai-tagger-v0.9"]
+    assert [e.model_id for e in model_registry.discover_models(constants.model_roots(), constants.pixai_model_dir())] == ["pixai-tagger-v0.9"]
 
 
 def test_primary_onnx_file_name_falls_back_for_multi_onnx_manifests(models_dirs):
@@ -189,7 +189,7 @@ def test_primary_onnx_file_name_falls_back_for_multi_onnx_manifests(models_dirs)
     }
     _write_manifest(user_root, "multi", payload)
 
-    entry = model_registry.get_model_entry("multi-onnx")
+    entry = model_registry.get_model_entry("multi-onnx", constants.model_roots(), constants.pixai_model_dir())
 
     assert entry is not None
     assert model_registry.primary_onnx_file_name(entry) == "model.onnx"
