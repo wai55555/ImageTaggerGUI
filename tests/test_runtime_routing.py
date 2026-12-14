@@ -67,7 +67,10 @@ class _FakeOrt:
 def test_resolve_providers_directml_explicit(monkeypatch):
     ort = _FakeOrt(["DmlExecutionProvider", "CPUExecutionProvider"])
     assert prov.resolve_providers("directml", ort_module=ort) == [
-        "DmlExecutionProvider", "CPUExecutionProvider"]
+        ("DmlExecutionProvider", {"performance_preference": "high_performance"}),
+        ("DmlExecutionProvider", {"device_id": 0}),
+        "CPUExecutionProvider",
+    ]
 
 
 def test_resolve_providers_auto_amd_requires_ready_component(monkeypatch):
@@ -79,7 +82,10 @@ def test_resolve_providers_auto_amd_requires_ready_component(monkeypatch):
     monkeypatch.setattr(prov, "has_nvidia_gpu", lambda: False)
     monkeypatch.setattr(prov, "enumerate_gpu_vendor_ids", lambda: [0x1002])
     assert prov.resolve_providers("auto", ort_module=ort) == [
-        "DmlExecutionProvider", "CPUExecutionProvider"]
+        ("DmlExecutionProvider", {"performance_preference": "high_performance"}),
+        ("DmlExecutionProvider", {"device_id": 0}),
+        "CPUExecutionProvider",
+    ]
 
 
 def test_make_session_directml_failure_falls_back_to_cpu(monkeypatch):
@@ -933,6 +939,8 @@ def test_leftover_core_provenance_prevents_rebackup_as_original(tmp_path, monkey
     data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     data["kinds"]["directml"] = {"ort_version": "1.23.0", "files": [
         {"name": "onnxruntime.dll", "location": "capi"},
+        {"name": "onnxruntime_pybind11_state.pyd", "location": "capi"},
+        {"name": "onnxruntime_providers_shared.dll", "location": "capi"},
         {"name": "DirectML.dll", "location": "gpu_runtime"}]}
     data["kind"] = "directml"
     data["files"] = data["kinds"]["directml"]["files"]
