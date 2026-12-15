@@ -138,23 +138,45 @@ def test_tagging_loop_reads_and_writes_under_long_path(monkeypatch, tmp_path: Pa
     txt = image.with_suffix(".txt")
     txt.write_text("solo", encoding="utf-8")
 
-    opened: list[object] = []
+    events: list[tuple[str, Path]] = []
+    suppress_exists_log = [False]
     real_long = text_io.long_path_str
-    monkeypatch.setattr(text_io, "long_path_str",
-                        lambda p: opened.append(p) or real_long(p))
-    reads: list[Path] = []
+
+    def record_long(path):
+        if not suppress_exists_log[0]:
+            events.append(("long", Path(path)))
+        return real_long(path)
+
+    monkeypatch.setattr(text_io, "long_path_str", record_long)
     real_read = text_io.read_text
     monkeypatch.setattr(text_io, "read_text",
-                        lambda p, **kw: reads.append(Path(p)) or real_read(p, **kw))
+                        lambda p, **kw: events.append(("read", Path(p))) or real_read(p, **kw))
+
+    # The batch runner's pre-write existence probe is not the write-time existence
+    # check; don't let its internal conversion mask the ordering assertion below.
+    import batch_runner
+
+    real_is_file = batch_runner.text_is_file
+
+    def quiet_is_file(path):
+        suppress_exists_log[0] = True
+        try:
+            return real_is_file(path)
+        finally:
+            suppress_exists_log[0] = False
+
+    monkeypatch.setattr(tagging_core, "text_is_file", quiet_is_file)
+    monkeypatch.setattr(batch_runner, "text_is_file", quiet_is_file)
 
     changed, failed = _run_tagging([image], mode=ExistingFileMode.OVERWRITE)
 
     assert not failed
     assert len(changed) == 1
-    recorded = [Path(p) for p in opened]
-    assert image in recorded, "Image.open は長パス変換を通す"
-    assert txt in recorded, "既存 .txt の存在判定も長パス変換を通す"
-    assert txt in reads, "既存 .txt の読み取りも長パス変換を通す"
+    assert ("long", image) in events, "Image.open は長パス変換を通す"
+    assert ("long", txt) in events, "既存 .txt の存在判定も長パス変換を通す"
+    assert ("read", txt) in events, "既存 .txt の読み取りも長パス変換を通す"
+    assert events.index(("long", txt)) < events.index(("read", txt)), \
+        "存在判定の長パス変換が読み取りより前に来る"
     assert txt.read_text(encoding="utf-8") == "1girl"
 
 
