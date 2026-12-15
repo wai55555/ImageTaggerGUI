@@ -21,4 +21,4 @@ tokenizers==0.23.1
 keyring==25.5.0
 
 # Engine extracted as a standalone package, tag-pinned.
-tagger_engine[gpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.2.1
+tagger_engine[gpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.3.0

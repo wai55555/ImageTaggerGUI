@@ -43,7 +43,7 @@ def test_engine_imports_without_pyside6(tmp_path):
         cwd=tmp_path,
     )
     assert proc.returncode == 0, proc.stderr
-    assert "0.2.1" in proc.stdout
+    assert "0.3.0" in proc.stdout
 
 
 def test_engine_import_has_no_file_side_effects(tmp_path):
@@ -163,12 +163,12 @@ def test_public_api_stop_cancels_remaining(tmp_path):
 
 
 def test_version_and_effective_values_are_retrievable():
-    assert tagger_engine.__version__ == "0.2.1"
-    assert tagger_engine.engine_version() == "0.2.1"
+    assert tagger_engine.__version__ == "0.3.0"
+    assert tagger_engine.engine_version() == "0.3.0"
     assert tagger_engine.preprocess_version()
     assert isinstance(tagger_engine.ort_version(), str)
     identity = tagger_engine.tagger_identity(_FakeTagger())
-    assert identity["engine_version"] == "0.2.1"
+    assert identity["engine_version"] == "0.3.0"
     assert identity["effective_provider"] == "CPUExecutionProvider"
     assert identity["tag_count"] == 1
     assert identity["input_size"] == 8
