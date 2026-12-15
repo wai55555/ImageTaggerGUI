@@ -32,7 +32,7 @@ def _no_gpu_prompt(monkeypatch):
     mutation, since onnx_providers is a single shared module object across the
     whole pytest session/process - a bare assignment here would leak into other
     test files' own assertions about has_nvidia_gpu()."""
-    import onnx_providers as _OP
+    from tagger_engine import providers as _OP
     monkeypatch.setattr(_OP, "has_nvidia_gpu", lambda *a, **k: False)
 
 
@@ -162,12 +162,13 @@ def test_run_button_skips_model_download_when_vlm_enabled():
 
 def test_api_key_dialog_verify_and_save(monkeypatch):
     import time
-    import vlm_diagnostics as D
-    from vlm_diagnostics import DiagReport, DiagStatus
-    import vlm_secrets
+
     import api_key_dialog as AKD
+    import vlm_diagnostics as D
+    import vlm_secrets
     from api_key_dialog import ApiKeyDialog
-    from vlm_connections import VlmConnection, ConnectionKind, AuthSpec
+    from vlm_connections import AuthSpec, ConnectionKind, VlmConnection
+    from vlm_diagnostics import DiagReport, DiagStatus
 
     monkeypatch.setattr(AKD.QMessageBox, "information", staticmethod(lambda *a, **k: None))
     monkeypatch.setattr(AKD.QMessageBox, "exec", lambda self, *a, **k: 0)
@@ -554,6 +555,7 @@ def test_dotenv_loading(monkeypatch, tmp_path):
     必ず戻す）、``_load_dotenv()`` を直接呼んで本来の読み込み経路を通す。
     """
     import os
+
     import constants
     import vlm_secrets
 
@@ -645,6 +647,7 @@ def test_keyring_available_needs_a_real_backend(monkeypatch):
     """import keyring succeeding is not enough - a 'fail' backend (priority<=0)
     must report unavailable, or the key dialog lies about OS storage."""
     import types
+
     import vlm_secrets as vs
 
     class _FailKR:

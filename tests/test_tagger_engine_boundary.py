@@ -17,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import numpy as np
 import pytest
-
 import tagger_engine
 from tagger_engine import PipelineHooks, run_tagging
 from tagger_engine.core import PreparedItem, TagCategory, TagPrediction, TagResult
@@ -393,6 +392,34 @@ def test_import_survives_broken_onnxruntime(tmp_path):
     assert "unknown_model" in proc.stdout
 
 
+def test_tagging_core_initializes_engine_log_and_base_dir(tmp_path):
+    """Importing the app adapter wires the engine log and default base directory."""
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "import utils\n"
+        "calls = []\n"
+        "utils.write_debug_log = lambda message, *a, **k: calls.append(str(message))\n"
+        "import tagging_core\n"
+        "import constants\n"
+        "from tagger_engine import registry\n"
+        "from tagger_engine.providers import gpu_runtime_dir\n"
+        "assert gpu_runtime_dir() == constants.WRITABLE_BASE_DIR / 'gpu_runtime'\n"
+        f"root = Path({str(tmp_path)!r})\n"
+        "bad = root / 'bad'\n"
+        "bad.mkdir()\n"
+        "(bad / 'model_config.json').write_text('{', encoding='utf-8')\n"
+        "registry.discover_models([root], root / 'pixai')\n"
+        "assert calls, 'registry log was not routed to the app logger'\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(tmp_path), env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_source_launch_forms_resolve_engine(tmp_path):
     # ベンチスクリプトは cwd がルートでなくても --help が通る。
     env = dict(os.environ)
@@ -667,16 +694,6 @@ def test_tagger_identity_includes_output_hint_and_marks_unreadable_weights():
     assert identity["weights_fingerprint"] == "unavailable"
 
 
-def test_tagging_core_shim_patch_reaches_engine(monkeypatch):
-    import tagging_core
-    from tagger_engine import core as engine_core
-
-    sentinel = object()
-    monkeypatch.setattr(tagging_core, "ort", sentinel)
-    assert engine_core.ort is sentinel
-    assert tagging_core.ort is sentinel
-
-
 def test_write_stop_is_not_an_item_error(tmp_path, monkeypatch):
     paths = _paths(tmp_path, ["a_0.png"])
     # The single item is ASK-eligible; during write recheck the file appears and a
@@ -740,19 +757,6 @@ def test_string_relative_path_is_normalized(tmp_path):
 def test_pixai_missing_model_is_missing_not_unknown(tmp_path):
     built = tagger_engine.build_tagger("pixai-tagger-v0.9", tmp_path)
     assert built.kind == "missing"
-
-
-def test_shim_patch_reverse_direction():
-    import tagging_core
-    from tagger_engine import core as engine_core
-
-    sentinel = object()
-    old = engine_core.ort
-    try:
-        engine_core.ort = sentinel
-        assert tagging_core.ort is sentinel
-    finally:
-        engine_core.ort = old
 
 
 def test_core_threshold_and_limit_key_normalization():
@@ -847,16 +851,6 @@ def test_threshold_duplicate_alias_keys_are_unified():
     vec = tagger._threshold_vector({"general": 0.6, TagCategory.GENERAL: 0.9})
     assert vec[int(TagCategory.GENERAL)] == 0.9
     assert vec[int(TagCategory.RATING)] == 0.9
-
-
-def test_shim_internal_log_and_image_follow_engine_patch(monkeypatch):
-    import tagging_core
-    from tagger_engine import core as engine_core
-
-    calls: list[str] = []
-    monkeypatch.setattr(engine_core, "log_dbg", lambda msg, *a, **k: calls.append(str(msg)))
-    tagging_core._engine_core.log_dbg("probe")
-    assert calls == ["probe"]
 
 
 def test_serial_path_allows_missing_exists_fn(tmp_path):

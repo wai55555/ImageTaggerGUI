@@ -4,10 +4,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
+from tagger_engine.core import (
+    _FALLBACK_LIMITS as _ENGINE_FALLBACK_LIMITS,
+)
+from tagger_engine.core import (
+    _FALLBACK_THRESHOLDS as _ENGINE_FALLBACK_THRESHOLDS,
+)
+from tagger_engine.core import (
+    model_default_limit,
+    model_default_threshold,
+)
+from tagger_engine.registry import ModelEntry, config_mapping
 
 import app_settings
-import tagging_core
-from model_registry import ModelEntry, config_mapping
 from utils import write_debug_log
 
 if TYPE_CHECKING:
@@ -24,7 +33,7 @@ class ModelModeController:
     on_model_changed(); the branching logic itself does not live in MainWindow.
     """
 
-    def __init__(self, main_window: "MainWindow") -> None:
+    def __init__(self, main_window: MainWindow) -> None:
         self.mw = main_window
 
     def on_model_changed(self, entry: ModelEntry, *, seed_defaults: bool = True) -> None:
@@ -59,15 +68,14 @@ class ModelModeController:
         self.mw._refresh_shared_tag_translation_map()
 
     # フォールバック表の正本は tagging_core の純粋関数側に置く（二重保持を解消）。
-    _FALLBACK_THRESHOLDS = tagging_core._FALLBACK_THRESHOLDS
-    _FALLBACK_LIMITS = tagging_core._FALLBACK_LIMITS
+    _FALLBACK_THRESHOLDS = _ENGINE_FALLBACK_THRESHOLDS
+    _FALLBACK_LIMITS = _ENGINE_FALLBACK_LIMITS
 
     def _model_default_threshold(self, ui_cfg: dict, category: str) -> float:
-        # シード規則の正本は tagging_core の純粋関数（計測スクリプトと共有する）。
-        return tagging_core.model_default_threshold(ui_cfg, category)
+        return model_default_threshold(ui_cfg, category)
 
     def _model_default_limit(self, ui_cfg: dict, category: str) -> int:
-        return tagging_core.model_default_limit(ui_cfg, category)
+        return model_default_limit(ui_cfg, category)
 
     def _apply_threshold_defaults(self, entry: ModelEntry) -> None:
         """Seed each category this model produces with its recommended threshold / max-tag

@@ -49,10 +49,11 @@ def test_real_state_guard_covers_the_user_files(real_state):
 
 def test_main_window_is_built_against_isolated_config_and_input_dir(monkeypatch, tmp_path):
     """MainWindow 構築が実 config.ini / 実 inputs/ を読まない（R11-2）。"""
+    from tagger_engine import providers as onnx_providers
+
     import app_settings
     import constants
     import main_window
-    import onnx_providers
     import tagging_core
     import utils
     import vlm_config
@@ -207,7 +208,7 @@ def _controller_stub():
 
 
 def _entry(config: dict):
-    from model_registry import ModelEntry
+    from tagger_engine.registry import ModelEntry
 
     return ModelEntry(model_id="test-model", model_name="Test", model_type="tagger",
                       model_dir=Path("/tmp/test-model"), config=config)
@@ -551,8 +552,8 @@ def test_prompt_preview_initial_empty_system_shows_raw_empty_preset():
 
 
 def test_prompt_preview_marks_only_nonempty_system_and_used_language():
-    from vlm_prompt_preview import build_prompt_preview
     from vlm_profiles import GenerationProfile, PromptMode
+    from vlm_prompt_preview import build_prompt_preview
 
     user_only = build_prompt_preview(GenerationProfile(
         prompt_mode=PromptMode.CUSTOM, custom_system_prompt="",
@@ -567,6 +568,7 @@ def test_prompt_preview_marks_only_nonempty_system_and_used_language():
 
 def test_save_current_config_is_blocked_for_a_broken_config(monkeypatch):
     from types import SimpleNamespace
+
     import settings_binding
 
     calls = []
@@ -580,10 +582,11 @@ def test_save_current_config_is_blocked_for_a_broken_config(monkeypatch):
 
 
 def test_main_window_keeps_the_seed_marker_from_startup(monkeypatch, tmp_path):
+    from tagger_engine import providers as onnx_providers
+
     import app_settings
     import constants
     import main_window
-    import onnx_providers
     import utils
 
     monkeypatch.setattr(onnx_providers, "has_nvidia_gpu", lambda *a, **k: False)
@@ -608,8 +611,8 @@ def test_main_window_keeps_the_seed_marker_from_startup(monkeypatch, tmp_path):
 
 
 def test_empty_custom_preview_keeps_detail_controls_used():
-    from vlm_prompt_preview import build_prompt_preview
     from vlm_profiles import GenerationProfile, PromptMode
+    from vlm_prompt_preview import build_prompt_preview
 
     preview = build_prompt_preview(GenerationProfile(
         prompt_mode=PromptMode.CUSTOM, custom_system_prompt="",
@@ -620,8 +623,8 @@ def test_empty_custom_preview_keeps_detail_controls_used():
 
 
 def test_prompt_preview_marks_language_replaced_by_custom_system():
-    from vlm_prompt_preview import build_prompt_preview
     from vlm_profiles import GenerationProfile, PromptMode
+    from vlm_prompt_preview import build_prompt_preview
 
     preview = build_prompt_preview(GenerationProfile(
         prompt_mode=PromptMode.CUSTOM, custom_system_prompt="SYS",

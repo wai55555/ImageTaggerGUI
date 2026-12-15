@@ -9,13 +9,13 @@
 from __future__ import annotations
 
 import itertools
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 import pytest
-
-import tagging_core
-from tagging_core import (
+from tagger_engine import core as engine_core
+from tagger_engine.core import (
     DEFAULT_TAG_OUTPUT_CAP,
     InferenceConfig,
     OnnxTagger,
@@ -34,7 +34,7 @@ class _StubSession:
     def __init__(self) -> None:
         self.arr: np.ndarray | None = None
 
-    def run(self, _names, _feed):  # noqa: ANN001 - onnxruntime のシグネチャに合わせる
+    def run(self, _names, _feed):
         return [self.arr]
 
 
@@ -396,7 +396,7 @@ def test_tag_category_ids_are_precomputed():
     tagger = make_tagger(_five_tags())
     assert tagger._tag_category_ids.dtype == np.intp
     assert tagger._tag_category_ids.tolist() == [int(tag.category) for tag in tagger.tags]
-    assert tagger._category_slots >= len(tagging_core.TagCategory)
+    assert tagger._category_slots >= len(engine_core.TagCategory)
 
 
 @pytest.mark.parametrize("seed", list(range(20)))

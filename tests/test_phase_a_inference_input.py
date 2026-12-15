@@ -16,9 +16,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PIL import Image, ImageOps
+from tagger_engine import core as engine_core
+from tagger_engine import registry
 
 import caption_core
-import model_registry
+import constants
 import tagging_core
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,8 +56,8 @@ def _bundled_tagger_configs() -> list[tuple[Path, dict]]:
 class _FakeTagger:
     """process_image_loop が使う最小のタガー。推論はせず入力画像を記録する。"""
 
-    def __init__(self, tag_result: tagging_core.TagResult | None = None):
-        self.tag_meta_lookup: dict[str, tagging_core.TagMeta] = {}
+    def __init__(self, tag_result: engine_core.TagResult | None = None):
+        self.tag_meta_lookup: dict[str, engine_core.TagMeta] = {}
         self.seen: list[Image.Image] = []
         self._tag_result = tag_result
 
@@ -64,11 +66,11 @@ class _FakeTagger:
         for image in images:
             self.seen.append(image)
             if self._tag_result is None:
-                results.append(tagging_core.TagResult(tags=[
-                    tagging_core.TagPrediction("sample_tag", 0.9, tagging_core.TagCategory.GENERAL)
+                results.append(engine_core.TagResult(tags=[
+                    engine_core.TagPrediction("sample_tag", 0.9, engine_core.TagCategory.GENERAL)
                 ]))
             else:
-                results.append(tagging_core.TagResult(tags=list(self._tag_result.tags)))
+                results.append(engine_core.TagResult(tags=list(self._tag_result.tags)))
         return results
 
 
@@ -76,7 +78,7 @@ def _loop_settings(base_dir: Path, **overrides) -> dict:
     settings = {
         "INPUT_DIR": base_dir,
         "TAG_THRESHOLDS": {},
-        "MAX_TAGS_PER_CATEGORY": {category: 5 for category in tagging_core.TagCategory},
+        "MAX_TAGS_PER_CATEGORY": {category: 5 for category in engine_core.TagCategory},
         "ENABLE_SOLO_LIMIT": False,
         "CONVERT_UNDERSCORE": False,
         "EXISTING_FILE_MODE": tagging_core.ExistingFileMode.OVERWRITE,
@@ -109,13 +111,13 @@ def test_req_a1_pixai6col_keeps_short_rows_and_index_alignment(tmp_path):
         ["2", "102", "beta", "general", "30", ""],
         [],                                                 # 末尾の空行はデータ行ではない
     ])
-    tags = tagging_core.load_selected_tags(path, "pixai6col")
+    tags = engine_core.load_selected_tags(path, "pixai6col")
     # 短い行を飛ばすと beta が short_tag のスコアに結び付いてしまう。
     assert [tag.name for tag in tags] == ["alpha", "short_tag", "beta"]
     assert [tag.category for tag in tags] == [
-        tagging_core.TagCategory.GENERAL,
-        tagging_core.TagCategory.CHARACTER,
-        tagging_core.TagCategory.GENERAL,
+        engine_core.TagCategory.GENERAL,
+        engine_core.TagCategory.CHARACTER,
+        engine_core.TagCategory.GENERAL,
     ]
     assert tags[1].count is None
 
@@ -127,10 +129,10 @@ def test_req_a1_simple3col_keeps_short_rows(tmp_path):
         ["1", "short_tag"],                                 # 3列未満
         ["2", "beta", "artist"],
     ])
-    tags = tagging_core.load_selected_tags(path, "simple3col")
+    tags = engine_core.load_selected_tags(path, "simple3col")
     assert [tag.name for tag in tags] == ["alpha", "short_tag", "beta"]
-    assert tags[1].category == tagging_core.TagCategory.GENERAL   # 行は保持し既定カテゴリへ
-    assert tags[2].category == tagging_core.TagCategory.ARTIST
+    assert tags[1].category == engine_core.TagCategory.GENERAL   # 行は保持し既定カテゴリへ
+    assert tags[2].category == engine_core.TagCategory.ARTIST
 
 
 def test_req_a1_wd4col_keeps_short_rows(tmp_path):
@@ -140,7 +142,7 @@ def test_req_a1_wd4col_keeps_short_rows(tmp_path):
         ["1", "short_tag", "character"],                    # 4列未満
         ["2", "beta", "general", "30"],
     ])
-    tags = tagging_core.load_selected_tags(path, "wd4col")
+    tags = engine_core.load_selected_tags(path, "wd4col")
     assert [tag.name for tag in tags] == ["alpha", "short_tag", "beta"]
     assert tags[1].count is None
     assert tags[2].count == 30
@@ -154,7 +156,7 @@ def test_req_a2_idx_json_v1_gap_fails_instead_of_shifting(tmp_path):
         "2": {"tag": "beta", "category": "General"},        # 1 が欠けている
     })
     with pytest.raises(ValueError, match="missing indices"):
-        tagging_core.load_selected_tags(path, "idx_json")
+        engine_core.load_selected_tags(path, "idx_json")
 
 
 def test_req_a2_idx_json_v2_gap_fails(tmp_path):
@@ -164,7 +166,7 @@ def test_req_a2_idx_json_v2_gap_fails(tmp_path):
         "tag_to_category": {"alpha": "General", "beta": "General"},
     })
     with pytest.raises(ValueError, match="missing indices"):
-        tagging_core.load_selected_tags(path, "idx_json")
+        engine_core.load_selected_tags(path, "idx_json")
 
 
 def test_req_a2_duplicate_index_keys_fail(tmp_path):
@@ -175,7 +177,7 @@ def test_req_a2_duplicate_index_keys_fail(tmp_path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="duplicate indices"):
-        tagging_core.load_selected_tags(path, "idx_json")
+        engine_core.load_selected_tags(path, "idx_json")
 
 
 def test_req_a2_camie_metadata_gap_fails(tmp_path):
@@ -186,7 +188,7 @@ def test_req_a2_camie_metadata_gap_fails(tmp_path):
         }},
     })
     with pytest.raises(ValueError, match="missing indices"):
-        tagging_core.load_selected_tags(path, "camie_metadata_json")
+        engine_core.load_selected_tags(path, "camie_metadata_json")
 
 
 def test_req_a2_contiguous_index_maps_still_load(tmp_path):
@@ -195,16 +197,16 @@ def test_req_a2_contiguous_index_maps_still_load(tmp_path):
         "0": {"tag": "alpha", "category": "General"},
         "1": {"tag": "beta", "category": "Character"},
     })
-    assert [tag.name for tag in tagging_core.load_selected_tags(v1, "idx_json")] == ["alpha", "beta"]
+    assert [tag.name for tag in engine_core.load_selected_tags(v1, "idx_json")] == ["alpha", "beta"]
 
     v2 = _write_json(tmp_path / "model_vocabulary.json", {
         "version": 2,
         "idx_to_tag": {"0": "alpha", "1": "beta"},
         "tag_to_category": {"alpha": "General", "beta": "Artist"},
     })
-    tags = tagging_core.load_selected_tags(v2, "idx_json")
+    tags = engine_core.load_selected_tags(v2, "idx_json")
     assert [tag.name for tag in tags] == ["alpha", "beta"]
-    assert tags[1].category == tagging_core.TagCategory.ARTIST
+    assert tags[1].category == engine_core.TagCategory.ARTIST
 
     camie = _write_json(tmp_path / "camie.json", {
         "dataset_info": {"tag_mapping": {
@@ -212,7 +214,7 @@ def test_req_a2_contiguous_index_maps_still_load(tmp_path):
             "tag_to_category": {"alpha": "General", "beta": "General"},
         }},
     })
-    assert [tag.name for tag in tagging_core.load_selected_tags(camie, "camie_metadata_json")] == [
+    assert [tag.name for tag in engine_core.load_selected_tags(camie, "camie_metadata_json")] == [
         "alpha", "beta",
     ]
 
@@ -225,9 +227,9 @@ def test_req_a3_unknown_csv_format_fails_without_fallback(tmp_path):
         ["0", "alpha", "general"],
     ])
     with pytest.raises(ValueError, match="Unsupported tags csv_format"):
-        tagging_core.load_selected_tags(path, "wd14-someday")
+        engine_core.load_selected_tags(path, "wd14-someday")
     # 既知の形式では従来どおり読める。
-    assert [tag.name for tag in tagging_core.load_selected_tags(path, "simple3col")] == ["alpha"]
+    assert [tag.name for tag in engine_core.load_selected_tags(path, "simple3col")] == ["alpha"]
 
 
 @pytest.mark.parametrize("inference, match", [
@@ -239,7 +241,7 @@ def test_req_a3_unknown_csv_format_fails_without_fallback(tmp_path):
 ])
 def test_req_a3_build_inference_config_rejects_invalid_values(inference, match):
     with pytest.raises(ValueError, match=match):
-        tagging_core.build_inference_config({"inference": inference})
+        engine_core.build_inference_config({"inference": inference})
 
 
 def test_req_a3_bundled_manifests_all_build(tmp_path):
@@ -247,7 +249,7 @@ def test_req_a3_bundled_manifests_all_build(tmp_path):
     configs = _bundled_tagger_configs()
     assert configs, "同梱マニフェストが見つからない"
     for path, cfg in configs:
-        built = tagging_core.build_inference_config(cfg)
+        built = engine_core.build_inference_config(cfg)
         assert built.layout in ("nchw", "nhwc"), path
         assert built.channel_order in ("rgb", "bgr"), path
         assert built.output_activation in ("sigmoid", "none"), path
@@ -264,34 +266,34 @@ def test_req_a3_bundled_manifests_all_build(tmp_path):
 
     # PixAI v0.9 はディスク上の model_config.json を持たない疑似エントリだが、
     # 同じ検証を通ること（同梱10モデル ＝ マニフェスト9件 ＋ 疑似エントリ1件）。
-    assert tagging_core.build_inference_config(model_registry._PIXAI_CONFIG).layout == "nchw"
+    assert engine_core.build_inference_config(registry._PIXAI_CONFIG).layout == "nchw"
     # REQ-1.7: 件数（9/10）を直書きしない。カタログの増減に追随できるよう、
     # ディスク上のマニフェストと擬似エントリの整合で固定する。
     manifest_ids = [json.loads(path.read_text(encoding="utf-8"))["model_id"]
                     for path in _bundled_manifest_paths()]
     assert manifest_ids, "同梱マニフェストが見つからない"
     assert len(manifest_ids) == len(set(manifest_ids)), f"model_id が重複している: {manifest_ids}"
-    assert model_registry._PIXAI_MODEL_ID not in manifest_ids, "擬似エントリと ID が衝突"
-    discovered = {entry.model_id for entry in model_registry.discover_models()}
-    assert discovered <= {model_registry._PIXAI_MODEL_ID, *manifest_ids}, discovered
+    assert registry._PIXAI_MODEL_ID not in manifest_ids, "擬似エントリと ID が衝突"
+    discovered = {entry.model_id for entry in registry.discover_models(constants.model_roots(), constants.pixai_model_dir())}
+    assert discovered <= {registry._PIXAI_MODEL_ID, *manifest_ids}, discovered
 
 
 # --- REQ-A4: ONNX ファイル名の正本 ------------------------------------------------
 
 def test_req_a4_primary_onnx_file_name_comes_from_the_manifest():
     for path, cfg in _bundled_tagger_configs():
-        entry = model_registry.ModelEntry(
+        entry = registry.ModelEntry(
             model_id=cfg["model_id"],
             model_name=cfg.get("model_name", cfg["model_id"]),
             model_type="tagger",
             model_dir=path.parent,
             config=cfg,
         )
-        name = model_registry.primary_onnx_file_name(entry)
+        name = registry.primary_onnx_file_name(entry)
         assert name in cfg["network"]["files"], path
         # 従来ハードコードしていた名前と一致すること（挙動不変）。
         assert name == "model.onnx", path
-    assert model_registry.primary_onnx_file_name(model_registry._pixai_entry()) == "model.onnx"
+    assert registry.primary_onnx_file_name(registry._pixai_entry(constants.pixai_model_dir())) == "model.onnx"
 
 
 def test_req_a4_no_hardcoded_model_onnx_in_tagger_setup():
@@ -334,12 +336,12 @@ def test_req_a5_taggers_without_exif_keep_pixels(tmp_path):
 
 
 def test_req_a9_default_alpha_background_is_white():
-    assert tagging_core.InferenceConfig().alpha_background_rgb == (255, 255, 255)
+    assert engine_core.InferenceConfig().alpha_background_rgb == (255, 255, 255)
 
 
 def test_req_a9_tagger_flattens_alpha_onto_the_default_background():
     source = Image.new("RGBA", (1, 1), (255, 0, 0, 128))
-    flattened = tagging_core.flatten_alpha_to_rgb(source, tagging_core.DEFAULT_ALPHA_BACKGROUND_RGB)
+    flattened = engine_core.flatten_alpha_to_rgb(source, engine_core.DEFAULT_ALPHA_BACKGROUND_RGB)
     assert flattened.mode == "RGB"
     red, green, blue = flattened.getpixel((0, 0))
     assert red == 255
@@ -391,9 +393,9 @@ def test_req_a9_florence_flattens_alpha_and_applies_exif(tmp_path):
 
 def _prepare(images: list[np.ndarray], input_size: int = 448):
     fake_self = types.SimpleNamespace(
-        inference_config=tagging_core.InferenceConfig(input_size=input_size),
+        inference_config=engine_core.InferenceConfig(input_size=input_size),
     )
-    return tagging_core.OnnxTagger.prepare_batch_from_rgb_np(fake_self, images)
+    return engine_core.OnnxTagger.prepare_batch_from_rgb_np(fake_self, images)
 
 
 def test_req_a6_extreme_aspect_ratio_does_not_collapse_to_zero():
@@ -408,9 +410,9 @@ def test_req_a6_normal_sizes_keep_the_previous_dimensions():
         ratio = min(448 / width, 448 / height)
         expected = (int(width * ratio), int(height * ratio))
         mask_cfg = types.SimpleNamespace(
-            inference_config=tagging_core.InferenceConfig(input_size=448, extra_inputs=("padding_mask",)),
+            inference_config=engine_core.InferenceConfig(input_size=448, extra_inputs=("padding_mask",)),
         )
-        _, extra = tagging_core.OnnxTagger.prepare_batch_from_rgb_np(
+        _, extra = engine_core.OnnxTagger.prepare_batch_from_rgb_np(
             mask_cfg, [np.zeros((height, width, 3), dtype=np.uint8)],
         )
         filled = ~extra["padding_mask"][0]
@@ -452,11 +454,11 @@ def test_req_a7_max_new_tokens_still_comes_from_model_config(tmp_path):
 # --- REQ-A8: 全カテゴリ上限0の扱い（意図的変更） ------------------------------------
 
 def _zero_limits() -> dict:
-    return {category: 0 for category in tagging_core.TagCategory}
+    return {category: 0 for category in engine_core.TagCategory}
 
 
 def test_req_a8_all_zero_limits_are_success_not_failure(tmp_path):
-    tagger = _FakeTagger(tag_result=tagging_core.TagResult())
+    tagger = _FakeTagger(tag_result=engine_core.TagResult())
     changed, failed = _run_loop(
         tmp_path, tagger, ["a.png"], MAX_TAGS_PER_CATEGORY=_zero_limits(),
     )
@@ -467,7 +469,7 @@ def test_req_a8_all_zero_limits_are_success_not_failure(tmp_path):
 
 
 def test_req_a8_empty_result_with_normal_limits_is_still_a_failure(tmp_path):
-    tagger = _FakeTagger(tag_result=tagging_core.TagResult())
+    tagger = _FakeTagger(tag_result=engine_core.TagResult())
     changed, failed = _run_loop(tmp_path, tagger, ["a.png"])
     assert changed == []
     assert [path.name for path in failed] == ["a.png"]

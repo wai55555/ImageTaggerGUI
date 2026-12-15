@@ -7,17 +7,16 @@ from __future__ import annotations
 
 import configparser
 import os
-import stat
 import sys
 import time
 from pathlib import Path
 
 import pytest
+from tagger_engine import text_io
+from tagger_engine.core import TagCategory
 
-import text_io
 import utils
 import vlm_scrub
-from tagging_core import TagCategory
 
 
 @pytest.fixture()
@@ -149,7 +148,7 @@ def test_existing_mode_helper_reads_mode(tmp_path: Path):
 
 
 def test_is_blank_csv_row_only_matches_truly_empty_lines():
-    import tagging_core as T
+    from tagger_engine import core as T
 
     assert T._is_blank_csv_row([]) is True
     assert T._is_blank_csv_row(["", "", ""]) is False       # `,,`
@@ -158,7 +157,7 @@ def test_is_blank_csv_row_only_matches_truly_empty_lines():
 
 
 def test_simple3col_loader_keeps_alignment_across_delimiter_only_record(tmp_path: Path):
-    import tagging_core as T
+    from tagger_engine import core as T
 
     csv_path = tmp_path / "selected_tags.csv"
     csv_path.write_text(
@@ -174,7 +173,7 @@ def test_simple3col_loader_keeps_alignment_across_delimiter_only_record(tmp_path
 
 
 def test_pixai6col_loader_keeps_delimiter_only_record(tmp_path: Path):
-    import tagging_core as T
+    from tagger_engine import core as T
 
     csv_path = tmp_path / "selected_tags.csv"
     csv_path.write_text(
@@ -194,7 +193,7 @@ def test_pixai6col_loader_keeps_delimiter_only_record(tmp_path: Path):
 
 
 def test_missing_index_diagnostics_do_not_allocate_by_index_value(tmp_path: Path):
-    import tagging_core as T
+    from tagger_engine import core as T
 
     mapping = {"0": {"name": "a"}, "1000000000": {"name": "b"}}
     started = time.monotonic()
@@ -206,7 +205,7 @@ def test_missing_index_diagnostics_do_not_allocate_by_index_value(tmp_path: Path
 
 
 def test_first_missing_indices_is_bounded():
-    import tagging_core as T
+    from tagger_engine import core as T
 
     assert T._first_missing_indices([0, 1, 4]) == [2, 3]
     assert T._first_missing_indices([0, 2, 4, 6, 8, 10, 12, 14, 16, 18]) == [1, 3, 5, 7, 9]
@@ -433,7 +432,6 @@ class _SlowSession:
 
 
 def test_total_deadline_is_enforced_during_slow_receive(monkeypatch):
-    import vlm_transport
     from vlm_errors import VlmAttemptError, VlmErrorReason
     from vlm_protocols import VlmHttpRequest
     from vlm_transport import execute_http

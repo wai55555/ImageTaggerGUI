@@ -59,9 +59,9 @@ class StartupPrompts:
             return
         try:
             import onnxruntime
+            from tagger_engine import providers as onnx_providers
 
             import gpu_runtime
-            import onnx_providers
 
             # 判定はセッション側と同一の prompt_kind_for_device に一本化する
             # （明示指定はその種別、auto は NVIDIA 実機確認→列挙の順）。

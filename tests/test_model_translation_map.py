@@ -16,10 +16,11 @@ import csv
 from pathlib import Path
 from types import SimpleNamespace
 
+from tagger_engine.registry import get_model_entry
+
 import constants
 import main_window
 import tag_utils
-from model_registry import get_model_entry
 
 PIXAI_MODEL_IDS = ("pixai-tagger-v0.9", "pixai-tagger-v1.0")
 
@@ -56,7 +57,7 @@ def _point_constants_at(monkeypatch, model_dir: Path, primary_root: Path,
 
 def test_pixai_models_use_the_shared_translation_map_not_a_per_model_config():
     for model_id in PIXAI_MODEL_IDS:
-        entry = get_model_entry(model_id)
+        entry = get_model_entry(model_id, constants.model_roots(), constants.pixai_model_dir())
         assert entry is not None, model_id
         assert "tag_translation" not in entry.config, (
             f"{model_id} は共有マップ前提（モデル個別の tag_translation を持たない）"

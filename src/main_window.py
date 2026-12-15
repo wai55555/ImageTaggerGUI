@@ -1,9 +1,10 @@
 import os
 import sys
 import time
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Protocol
 
 from PySide6.QtCore import (
     Q_ARG,
@@ -46,7 +47,6 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
-    QProgressDialog,
     QPushButton,
     QSlider,
     QSplitter,
@@ -54,6 +54,17 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QWidget,
 )
+from tagger_engine.registry import (
+    ModelEntry,
+    config_mapping,
+)
+from tagger_engine.registry import (
+    get_model_entry as _engine_get_model_entry,
+)
+from tagger_engine.registry import (
+    pixai_fallback_entry as _engine_pixai_fallback_entry,
+)
+from tagger_engine.text_io import atomic_write_text
 
 import app_settings  # Added import
 import constants
@@ -69,18 +80,11 @@ from locale_manager import (
     normalize_language_code,
 )
 from model_mode_controller import ModelModeController
-from model_registry import (
-    ModelEntry,
-    config_mapping,
-    get_model_entry,
-    pixai_fallback_entry,
-)
 from settings_binding import SettingsBinding
 from startup_prompts import StartupPrompts
 from tag_panel import TagPanel
 from tag_utils import load_pixai_v1_translation_map, load_tag_translation_map
 from tagging_core import ExistingFileMode, OverwriteDecision
-from text_io import atomic_write_text
 from ui_main_window import Ui_MainWindow
 from undo_manager import (
     AddTagsAction,
@@ -101,10 +105,8 @@ from workers import (
     BulkTagWorker,
     CaptionerThreadWorker,
     DownloaderWorker,
-    GpuRuntimeDownloadWorker,
     TaggerThreadWorker,
     TagLoader,
-    UpdateCheckWorker,
 )
 
 # GetUserDefaultUILanguage() の primary language ID → 言語コード。
@@ -424,7 +426,7 @@ class MainWindow(QMainWindow):
         知らせる。CPU で動き続けること自体は従来どおり（起動は止めない）。
         """
         try:
-            import onnx_providers
+            from tagger_engine import providers as onnx_providers
         except ImportError:
             return
         reason = onnx_providers.prepare_failure_reason()
@@ -1178,7 +1180,7 @@ class MainWindow(QMainWindow):
         # 種別切替（コア差し替えが要る）は再起動するまで効かないことを表示する。
         if checked:
             try:
-                import onnx_providers as _op_prepared
+                from tagger_engine import providers as _op_prepared
 
                 _prepared_kind = _op_prepared.prepared_kind()
             except ImportError:
@@ -2048,14 +2050,15 @@ class MainWindow(QMainWindow):
         Falls back to the PixAI v0.9 pseudo-entry for an unknown/stale model_id; that
         entry is the abnormal-case receptacle, not the first entry in the picker
         (pixai-tagger-v1.0 now sorts first)."""
-        entry = get_model_entry(self.settings.model.model_id)
+        entry = _engine_get_model_entry(
+            self.settings.model.model_id, constants.model_roots(), constants.pixai_model_dir())
         if entry is not None:
             return entry
         # Stale / hidden-manual-download model_id: normalize the setting to the fallback
         # so the downloader and every other consumer agree on which model is active.
         # REQ-12.3: this fallback is the PixAI v0.9 pseudo-entry (the abnormal-case
         # receptacle), NOT simply the first picker entry - v1.0 now sorts first.
-        fallback = pixai_fallback_entry()
+        fallback = _engine_pixai_fallback_entry(constants.pixai_model_dir())
         if self.settings.model.model_id != fallback.model_id:
             write_debug_log(f"Unknown model_id '{self.settings.model.model_id}'; falling back to '{fallback.model_id}'.")
             self.settings.model.model_id = fallback.model_id

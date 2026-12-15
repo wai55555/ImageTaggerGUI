@@ -18,6 +18,7 @@ sys.path.insert(0, str(SRC))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from tagger_engine import core as engine_core
 
 import constants
 import tagging_core
@@ -198,8 +199,8 @@ def test_custom_connection_id_round_trips_through_the_named_role():
 # --- タグ出力上限の暗黙値 -----------------------------------------------------------
 
 def test_default_tag_output_cap_is_named():
-    assert tagging_core.DEFAULT_TAG_OUTPUT_CAP == 100
-    source = _source("tagging_core.py")
+    assert engine_core.DEFAULT_TAG_OUTPUT_CAP == 100
+    source = Path(engine_core.__file__).read_text(encoding="utf-8")
     assert "DEFAULT_TAG_OUTPUT_CAP" in source
     assert "if cat_limits else 100" not in source
 

@@ -1,12 +1,15 @@
-from pathlib import Path
-from typing import Any, Sequence
 import csv
 import hashlib
 import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from tagger_engine.text_io import atomic_write_text, read_text
 
 import constants
-from text_io import atomic_write_text, read_text
 from utils import write_debug_log
+
 
 def get_txt_path(image_path: Path) -> Path:
     """Return the path to the txt file corresponding to the image path."""
