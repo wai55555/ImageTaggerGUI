@@ -343,10 +343,10 @@ class _FakeTagger:
     tag_meta_lookup: dict = {}
 
     def infer_batch(self, images, thresholds=None, max_tags=None):
-        import tagging_core as T
+        from tagger_engine.core import TagCategory, TagPrediction, TagResult
 
-        return [T.TagResult(tags=[T.TagPrediction(name="1girl", score=0.99,
-                                                  category=T.TagCategory.GENERAL)])]
+        return [TagResult(tags=[TagPrediction(name="1girl", score=0.99,
+                                              category=TagCategory.GENERAL)])]
 
 
 def _tagging_settings(input_dir: Path):

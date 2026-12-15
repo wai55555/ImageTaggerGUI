@@ -139,12 +139,12 @@ def test_tagging_loop_reads_and_writes_under_long_path(monkeypatch, tmp_path: Pa
     txt.write_text("solo", encoding="utf-8")
 
     opened: list[object] = []
-    real_long = tagging_core.long_path_str
-    monkeypatch.setattr(tagging_core, "long_path_str",
+    real_long = text_io.long_path_str
+    monkeypatch.setattr(text_io, "long_path_str",
                         lambda p: opened.append(p) or real_long(p))
     reads: list[Path] = []
-    real_read = tagging_core.read_text
-    monkeypatch.setattr(tagging_core, "read_text",
+    real_read = text_io.read_text
+    monkeypatch.setattr(text_io, "read_text",
                         lambda p, **kw: reads.append(Path(p)) or real_read(p, **kw))
 
     changed, failed = _run_tagging([image], mode=ExistingFileMode.OVERWRITE)

@@ -24,6 +24,7 @@ LOG_FILE_PATH = BASE_DIR / "debug_log.txt"
 
 import tagger_engine
 from tagger_engine import core as _engine_core
+from tagger_engine import text_io as _text_io
 from tagger_engine.core import (
     CATEGORY_NAME_TO_ENUM,
     OnnxTagger,
@@ -37,7 +38,8 @@ from tagger_engine.core import (
 )
 from tagger_engine.pipeline import PipelineHooks, _pipeline_compatible, run_tagging
 from tagger_engine.registry import config_mapping
-from tagger_engine.text_io import long_path_str
+from tagger_engine.text_io import atomic_write_text
+from tagger_engine.text_io import is_file as text_is_file
 
 log_dbg = None
 
@@ -76,8 +78,6 @@ _engine_registry.set_log_fn(_app_write_debug_log)
 _set_engine_base_dir(lambda: constants.WRITABLE_BASE_DIR)
 log_dbg = _app_log_dbg
 
-from tagger_engine.text_io import atomic_write_text, read_text
-from tagger_engine.text_io import is_file as text_is_file
 
 from app_settings import AppSettings, load_settings
 from batch_runner import ItemContext, ItemOutcome, is_ask_target, run_batch
@@ -317,7 +317,7 @@ def _write_tag_outcome(
     if will_append:
         try:
             # REQ-B2 / REQ-B4: 長パス変換を通し、BOM 付きでも先頭タグを別タグ扱いしない。
-            previous_content = read_text(output_path, encoding='utf-8-sig')
+            previous_content = _text_io.read_text(output_path, encoding='utf-8-sig')
         except Exception as e:
             # 既存内容が読めないファイルは触らずスキップする（spec.md 3.3節）
             _engine_core.log_dbg(f"append: 既存ファイルの読み込みに失敗したためスキップします {output_path.name}: {type(e).__name__}: {e}")
@@ -338,10 +338,10 @@ def _write_tag_outcome(
         # REQ-B2: 存在判定も長パス変換を通す。素の is_file() が 260 文字超で
         # False になると、既存ファイルを「新規」と誤認して previous_content を
         # 読まずに上書きし、undo で原本ごと削除してしまう。
-        if Path(long_path_str(output_path)).is_file():
+        if Path(_text_io.long_path_str(output_path)).is_file():
             try:
                 # REQ-B2 / REQ-B4: APPEND 分岐と同じく長パス変換と BOM 除去を通す。
-                previous_content = read_text(output_path, encoding='utf-8-sig')
+                previous_content = _text_io.read_text(output_path, encoding='utf-8-sig')
             except Exception as e:
                 # 既存だが読めないファイル（非UTF-8等）はここで previous_content=None
                 # のまま書くと「元は存在しなかった」と undo に誤認され、undo で
@@ -476,7 +476,7 @@ def process_image_loop(
         _load_start = perf_counter()
         try:
             # REQ-B2: 読み取りも書き込みと同じ正本の長パス変換を通す（260文字超・UNC）。
-            with _engine_core.Image.open(long_path_str(image_path)) as opened_image:
+            with _engine_core.Image.open(_text_io.long_path_str(image_path)) as opened_image:
                 # REQ-A5: VLM 経路と同じく EXIF Orientation を適用してから推論する
                 # （横向きのまま推論して黙って精度が落ちるのを防ぐ）。alpha は
                 # exif_transpose 後も保持されるので、モデル側の合成にそのまま渡せる。
