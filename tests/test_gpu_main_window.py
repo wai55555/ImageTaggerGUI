@@ -62,6 +62,91 @@ def _no_gpu_prompt(monkeypatch):
     monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: None)
 
 
+def test_all_ui_names_resolve_on_main_window():
+    """Every dynamic _ui(...) lookup must exist and be callable on main_window."""
+    import ast
+
+    import main_window
+
+    names: set[str] = set()
+    non_literals: list[str] = []
+    for path in sorted((Path(__file__).resolve().parent.parent / "src").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (isinstance(func, ast.Name) and func.id == "_ui"):
+                continue
+            if (not node.args
+                    or not isinstance(node.args[0], ast.Constant)
+                    or not isinstance(node.args[0].value, str)):
+                non_literals.append(f"{path.name}:{node.lineno}")
+                continue
+            names.add(node.args[0].value)
+    assert not non_literals, f"_ui() requires a string literal argument: {non_literals}"
+    assert names, "no _ui(...) calls were collected"
+    assert {"QProgressDialog", "QMessageBox", "QThread", "QTimer"} <= names
+    missing = sorted(name for name in names if not hasattr(main_window, name))
+    assert not missing, f"main_window is missing dynamic UI names: {missing}"
+    non_callable = sorted(
+        name for name in names if not callable(getattr(main_window, name)))
+    assert not non_callable, f"main_window UI names are not callable: {non_callable}"
+
+
+def test_gpu_download_start_resolves_progress_dialog(monkeypatch):
+    """Starting the GPU download must resolve QProgressDialog through main_window."""
+    import main_window
+    import startup_prompts
+
+    class _Signal:
+        def connect(self, *args, **kwargs):
+            pass
+
+    class _FakeWorker:
+        def __init__(self, *args, **kwargs):
+            self.log_message = _Signal()
+            self.progress_update = _Signal()
+            self.download_finished = _Signal()
+            self.stop_calls = 0
+
+        def moveToThread(self, thread):
+            pass
+
+        def run_download(self):
+            pass
+
+        def stop(self):
+            self.stop_calls += 1
+
+        def is_stopped(self):
+            return self.stop_calls > 0
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(startup_prompts, "GpuRuntimeDownloadWorker", _FakeWorker)
+
+    w = _mw_ready()
+    try:
+        w._startup._start_gpu_runtime_download("cuda")
+        progress = w._startup._gpu_dl_progress
+        worker = w._startup._gpu_dl_worker
+        assert isinstance(progress, main_window.QProgressDialog)
+        progress.close()
+        _APP.processEvents()
+        assert worker.stop_calls > 0, "closing progress must cancel the download worker"
+        thread = w._startup._gpu_dl_thread
+        if thread is not None:
+            thread.quit()
+            assert thread.wait(5000)
+        w._startup._gpu_dl_progress = None
+        w._startup._gpu_dl_thread = None
+        w._startup._gpu_dl_worker = None
+    finally:
+        w.close()
+
+
 def _mw_ready():
     import main_window
     w = main_window.MainWindow()
