@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,  # noqa: F401 - resolved dynamically by startup_prompts._ui
     QPushButton,
     QSlider,
     QSplitter,

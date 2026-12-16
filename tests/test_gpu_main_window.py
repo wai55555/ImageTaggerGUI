@@ -62,6 +62,61 @@ def _no_gpu_prompt(monkeypatch):
     monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: None)
 
 
+def test_all_ui_names_resolve_on_main_window():
+    """Every dynamic _ui("...") lookup must exist on main_window."""
+    import re
+
+    import main_window
+
+    names = set()
+    for path in (Path(__file__).resolve().parent.parent / "src").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        names.update(re.findall(r'_ui\("([A-Za-z_][A-Za-z0-9_]*)"\)', text))
+    missing = sorted(name for name in names if not hasattr(main_window, name))
+    assert not missing, f"main_window is missing dynamic UI names: {missing}"
+
+
+def test_gpu_download_start_resolves_progress_dialog(monkeypatch):
+    """Starting the GPU download must resolve QProgressDialog through main_window."""
+    import main_window
+    import startup_prompts
+
+    class _Signal:
+        def connect(self, *args, **kwargs):
+            pass
+
+    class _FakeWorker:
+        def __init__(self, *args, **kwargs):
+            self.log_message = _Signal()
+            self.progress_update = _Signal()
+            self.download_finished = _Signal()
+
+        def moveToThread(self, thread):
+            pass
+
+        def run_download(self):
+            pass
+
+    monkeypatch.setattr(startup_prompts, "GpuRuntimeDownloadWorker", _FakeWorker)
+
+    w = _mw_ready()
+    try:
+        w._startup._start_gpu_runtime_download("cuda")
+        progress = w._startup._gpu_dl_progress
+        assert isinstance(progress, main_window.QProgressDialog)
+        progress.close()
+        _APP.processEvents()
+        thread = w._startup._gpu_dl_thread
+        if thread is not None:
+            thread.quit()
+            thread.wait(1000)
+        w._startup._gpu_dl_progress = None
+        w._startup._gpu_dl_thread = None
+        w._startup._gpu_dl_worker = None
+    finally:
+        w.close()
+
+
 def _mw_ready():
     import main_window
     w = main_window.MainWindow()
