@@ -28,6 +28,32 @@ def _make_image(path: Path) -> Path:
     return path
 
 
+def _create_dir_link(target: Path, link: Path) -> bool:
+    try:
+        os.symlink(str(target), str(link), target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        if os.name != "nt":
+            return False
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+            return True
+        except (ImportError, OSError, AttributeError, ValueError):
+            return False
+
+
+def _remove_dir_link(link: Path) -> bool:
+    for remover in (os.unlink, os.rmdir):
+        try:
+            remover(str(link))
+            return True
+        except OSError:
+            continue
+    return False
+
+
 def _make_window(monkeypatch, tmp_path: Path):
     app = _qt_app()
     from tagger_engine import providers as onnx_providers
@@ -194,7 +220,7 @@ class _DropEvent:
 
 
 def test_input_path_editing_finished_skips_reload_for_same_folder(monkeypatch, tmp_path):
-    app, window, _ = _make_window(monkeypatch, tmp_path)
+    app, window, main_window = _make_window(monkeypatch, tmp_path)
     folder = tmp_path / "folder"
     folder.mkdir()
     calls = []
@@ -203,6 +229,7 @@ def test_input_path_editing_finished_skips_reload_for_same_folder(monkeypatch, t
     monkeypatch.setattr(window, "_save_current_caption", lambda: True)
     try:
         window._loaded_input_dir = str(folder)
+        window._loaded_input_identity = main_window._folder_identity(folder)
         window.input_line.setText(str(folder))
         window._on_input_path_changed()
         window._on_input_path_changed()
@@ -212,6 +239,13 @@ def test_input_path_editing_finished_skips_reload_for_same_folder(monkeypatch, t
         window.input_line.setText("folder/./")
         window._on_input_path_changed()
         assert calls == []
+        assert window.input_line.text() == str(folder)
+        assert window.settings.paths.input_dir == str(folder)
+        window.input_line.setText(str(folder) + os.sep)
+        window._on_input_path_changed()
+        assert calls == []
+        assert window.input_line.text() == str(folder)
+        assert window.settings.paths.input_dir == str(folder)
         other = tmp_path / "other"
         other.mkdir()
         window.input_line.setText(str(other))
@@ -223,7 +257,7 @@ def test_input_path_editing_finished_skips_reload_for_same_folder(monkeypatch, t
 
 
 def test_input_path_same_folder_syncs_confirmed_path(monkeypatch, tmp_path):
-    app, window, _ = _make_window(monkeypatch, tmp_path)
+    app, window, main_window = _make_window(monkeypatch, tmp_path)
     folder = tmp_path / "folder"
     folder.mkdir()
     calls = []
@@ -232,6 +266,7 @@ def test_input_path_same_folder_syncs_confirmed_path(monkeypatch, tmp_path):
     monkeypatch.setattr(window, "_save_current_caption", lambda: True)
     try:
         window._loaded_input_dir = str(folder)
+        window._loaded_input_identity = main_window._folder_identity(folder)
         window.input_line.setText(str(folder) + " ")
         window.settings.paths.input_dir = str(folder) + " "
         window._on_input_path_changed()
@@ -258,6 +293,81 @@ def test_missing_folder_can_be_created_and_loaded_by_enter(monkeypatch, tmp_path
         window._on_input_path_changed()
         assert window._loaded_input_dir is not None
         assert window.image_list.count() == 1
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_failed_folder_switch_clears_loaded_state_so_enter_retries(monkeypatch, tmp_path):
+    app, window, _ = _make_window(monkeypatch, tmp_path)
+    first = tmp_path / "first"
+    failed = tmp_path / "failed"
+    first.mkdir()
+    failed.mkdir()
+    _make_image(first / "a.png")
+    real_ensure = window._ensure_input_dir_exists
+    try:
+        monkeypatch.setattr(window, "reload_tags_only", lambda: None)
+        monkeypatch.setattr(window, "_save_current_caption", lambda: True)
+        window.settings.paths.input_dir = str(first)
+        window.reload_image_list()
+        assert window.image_list.count() == 1
+        assert window._loaded_input_dir is not None
+
+        monkeypatch.setattr(window, "_ensure_input_dir_exists", lambda path: False)
+        window.settings.paths.input_dir = str(failed)
+        window.reload_image_list()
+        assert window._loaded_input_dir is None
+        assert window._loaded_input_identity is None
+
+        monkeypatch.setattr(window, "_ensure_input_dir_exists", real_ensure)
+        window.input_line.setText(str(first))
+        window._on_input_path_changed()
+        assert window._loaded_input_dir is not None
+        assert window.image_list.count() == 1
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_input_path_link_retarget_reloads(monkeypatch, tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    _make_image(first / "a.png")
+    _make_image(second / "b.png")
+    link = tmp_path / "link"
+    app, window, main_window = _make_window(monkeypatch, tmp_path)
+    try:
+        window.settings.paths.input_dir = str(first)
+        window.reload_image_list()
+        window._loaded_input_dir = str(first)
+        window._loaded_input_identity = main_window._folder_identity(first)
+        assert window._loaded_input_identity is not None
+        monkeypatch.setattr(window, "reload_tags_only", lambda: None)
+        monkeypatch.setattr(window, "_save_current_caption", lambda: True)
+        calls = []
+        monkeypatch.setattr(window, "reload_image_list", lambda *a, **k: calls.append(a))
+
+        if (_create_dir_link(first, link)
+                and _remove_dir_link(link)
+                and _create_dir_link(second, link)):
+            # Real link retarget: loaded identity is first, link now points to second.
+            window._loaded_input_dir = str(link)
+            window._loaded_input_identity = main_window._folder_identity(first)
+            window.input_line.setText(str(link))
+        else:
+            # Environment without link support: simulate identity change for first.
+            identity = main_window._folder_identity(first)
+            changed = (identity[0], identity[1] + 1)
+            real_identity = main_window._folder_identity
+            monkeypatch.setattr(
+                main_window, "_folder_identity",
+                lambda path: changed if Path(path) == first else real_identity(path))
+            window.input_line.setText(str(first))
+        window._on_input_path_changed()
+        assert len(calls) == 1
     finally:
         window.close()
         app.processEvents()
@@ -311,13 +421,14 @@ def test_input_path_link_dotdot_is_not_same_folder(monkeypatch, tmp_path):
         # Without link support, still exercise the fail-open parent traversal path.
         (root / "child").mkdir()
         link_dotdot = root / "child" / ".."
-    app, window, _ = _make_window(monkeypatch, tmp_path)
+    app, window, main_window = _make_window(monkeypatch, tmp_path)
     calls = []
     monkeypatch.setattr(window, "reload_image_list", lambda *a, **k: calls.append(a))
     monkeypatch.setattr(window, "reload_tags_only", lambda *a, **k: None)
     monkeypatch.setattr(window, "_save_current_caption", lambda: True)
     try:
         window._loaded_input_dir = str(root)
+        window._loaded_input_identity = main_window._folder_identity(root)
         window.input_line.setText(str(link_dotdot))
         window._on_input_path_changed()
         assert len(calls) == 1
