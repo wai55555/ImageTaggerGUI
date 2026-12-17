@@ -293,17 +293,24 @@ def test_input_path_link_dotdot_is_not_same_folder(monkeypatch, tmp_path):
     other = tmp_path / "other"
     (other / "child").mkdir(parents=True)
     link = root / "link"
+    link_dotdot = root / "link" / ".."
+    link_ready = False
     try:
         os.symlink(str(other / "child"), str(link), target_is_directory=True)
-    except (OSError, NotImplementedError) as exc:
-        if os.name != "nt":
-            pytest.skip(f"directory link creation unavailable: {exc!r}")
-        try:
-            import _winapi
+        link_ready = True
+    except (OSError, NotImplementedError):
+        if os.name == "nt":
+            try:
+                import _winapi
 
-            _winapi.CreateJunction(str(other / "child"), str(link))
-        except Exception as junction_exc:  # noqa: BLE001 - environment capability check
-            pytest.skip(f"directory junction creation unavailable: {junction_exc!r}")
+                _winapi.CreateJunction(str(other / "child"), str(link))
+                link_ready = True
+            except (ImportError, OSError, AttributeError, ValueError):
+                link_ready = False
+    if not link_ready:
+        # Without link support, still exercise the fail-open parent traversal path.
+        (root / "child").mkdir()
+        link_dotdot = root / "child" / ".."
     app, window, _ = _make_window(monkeypatch, tmp_path)
     calls = []
     monkeypatch.setattr(window, "reload_image_list", lambda *a, **k: calls.append(a))
@@ -311,7 +318,7 @@ def test_input_path_link_dotdot_is_not_same_folder(monkeypatch, tmp_path):
     monkeypatch.setattr(window, "_save_current_caption", lambda: True)
     try:
         window._loaded_input_dir = str(root)
-        window.input_line.setText(str(root / "link" / ".."))
+        window.input_line.setText(str(link_dotdot))
         window._on_input_path_changed()
         assert len(calls) == 1
     finally:
