@@ -199,9 +199,22 @@ class StoppableWorker(Protocol): # type: ignore
 
 # --- Main Window ---
 
-def _normalized_input_dir(path: str | Path) -> str:
-    """Return a case-normalized absolute path for comparing input folders."""
-    return os.path.normcase(os.path.abspath(os.path.normpath(os.fspath(path))))
+def _same_input_dir(path_a: str | Path, path_b: str | Path) -> bool:
+    """Compare existing folders by their actual filesystem identity.
+
+    A lexical-only comparison is not enough: a symlink/junction followed by
+    ``..`` can resolve to a different directory than the text suggests. If
+    samefile fails (missing/permission), fail open and reload.
+    """
+    # A path containing ".." after a symlink/junction may resolve differently
+    # from its lexical normalization (and Windows may collapse it). Recompute
+    # conservatively rather than suppressing a reload.
+    if ".." in Path(path_a).parts:
+        return False
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
 
 
 class MainWindow(QMainWindow):
@@ -1639,10 +1652,18 @@ class MainWindow(QMainWindow):
         """Handles folder path changes from the input line editingFinished signal."""
         folder_path = self.input_line.text().strip()
         if Path(folder_path).is_dir():
-            if self._loaded_input_dir and (
-                    _normalized_input_dir(folder_path)
-                    == _normalized_input_dir(self._loaded_input_dir)):
-                return  # Enter + focus-out both fire editingFinished; don't reload twice.
+            if self._loaded_input_dir and _same_input_dir(
+                    folder_path, self._loaded_input_dir):
+                # Enter + focus-out both fire editingFinished; don't reload twice,
+                # but sync the confirmed path so trailing whitespace does not stay
+                # in settings while the list continues to show the loaded folder.
+                confirmed = self._loaded_input_dir
+                if self.input_line.text() != confirmed:
+                    self.input_line.blockSignals(True)
+                    self.input_line.setText(confirmed)
+                    self.input_line.blockSignals(False)
+                self._update_input_dir(confirmed)
+                return
             # We don't have a file to select, so pass None.
             self._handle_folder_drop(folder_path, None)
         else:

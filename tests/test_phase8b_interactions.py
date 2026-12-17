@@ -222,6 +222,27 @@ def test_input_path_editing_finished_skips_reload_for_same_folder(monkeypatch, t
         app.processEvents()
 
 
+def test_input_path_same_folder_syncs_confirmed_path(monkeypatch, tmp_path):
+    app, window, _ = _make_window(monkeypatch, tmp_path)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    calls = []
+    monkeypatch.setattr(window, "reload_image_list", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(window, "reload_tags_only", lambda *a, **k: None)
+    monkeypatch.setattr(window, "_save_current_caption", lambda: True)
+    try:
+        window._loaded_input_dir = str(folder)
+        window.input_line.setText(str(folder) + " ")
+        window.settings.paths.input_dir = str(folder) + " "
+        window._on_input_path_changed()
+        assert calls == []
+        assert window.input_line.text() == str(folder)
+        assert window.settings.paths.input_dir == str(folder)
+    finally:
+        window.close()
+        app.processEvents()
+
+
 def test_missing_folder_can_be_created_and_loaded_by_enter(monkeypatch, tmp_path):
     app, window, _ = _make_window(monkeypatch, tmp_path)
     missing = tmp_path / "later"
@@ -261,6 +282,38 @@ def test_same_folder_reloads_from_browse_and_drag_drop(monkeypatch, tmp_path):
         window.dropEvent(event)
         assert event.accepted is True
         assert len(calls) == 2
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_input_path_link_dotdot_is_not_same_folder(monkeypatch, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    other = tmp_path / "other"
+    (other / "child").mkdir(parents=True)
+    link = root / "link"
+    try:
+        os.symlink(str(other / "child"), str(link), target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        if os.name != "nt":
+            pytest.skip(f"directory link creation unavailable: {exc!r}")
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(other / "child"), str(link))
+        except Exception as junction_exc:  # noqa: BLE001 - environment capability check
+            pytest.skip(f"directory junction creation unavailable: {junction_exc!r}")
+    app, window, _ = _make_window(monkeypatch, tmp_path)
+    calls = []
+    monkeypatch.setattr(window, "reload_image_list", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(window, "reload_tags_only", lambda *a, **k: None)
+    monkeypatch.setattr(window, "_save_current_caption", lambda: True)
+    try:
+        window._loaded_input_dir = str(root)
+        window.input_line.setText(str(root / "link" / ".."))
+        window._on_input_path_changed()
+        assert len(calls) == 1
     finally:
         window.close()
         app.processEvents()
