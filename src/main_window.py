@@ -765,7 +765,6 @@ class MainWindow(QMainWindow):
         """
         self.image_label.setPixmap(QPixmap()) # Explicitly clear pixmap
         input_dir_path = Path(self.settings.paths.input_dir)
-        self._loaded_input_dir = str(input_dir_path)
         self.image_list.clear()
         self.image_label.setText(self.locale_manager.get_string("MainWindow", "Loading_Image_List"))
 
@@ -781,6 +780,9 @@ class MainWindow(QMainWindow):
             self._reset_folder_state()
             return
 
+        # Only mark the folder as loaded after the directory check succeeds; a
+        # missing/creation-failed path must remain retryable by Enter.
+        self._loaded_input_dir = str(input_dir_path)
         write_debug_log(self.locale_manager.get_string("MainWindow", "Reloading_Image_List", input_dir_path=input_dir_path))
         image_paths = self._get_image_paths(input_dir_path)
 

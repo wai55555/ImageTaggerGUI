@@ -212,6 +212,31 @@ def test_input_path_editing_finished_skips_reload_for_same_folder(monkeypatch, t
         window.input_line.setText("folder/./")
         window._on_input_path_changed()
         assert calls == []
+        other = tmp_path / "other"
+        other.mkdir()
+        window.input_line.setText(str(other))
+        window._on_input_path_changed()
+        assert len(calls) == 1
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_missing_folder_can_be_created_and_loaded_by_enter(monkeypatch, tmp_path):
+    app, window, _ = _make_window(monkeypatch, tmp_path)
+    missing = tmp_path / "later"
+    try:
+        window.settings.paths.input_dir = str(missing)
+        window._loaded_input_dir = None
+        window.reload_image_list(create_missing=False)
+        assert not missing.exists()
+        assert window._loaded_input_dir is None
+        missing.mkdir()
+        _make_image(missing / "a.png")
+        window.input_line.setText(str(missing))
+        window._on_input_path_changed()
+        assert window._loaded_input_dir is not None
+        assert window.image_list.count() == 1
     finally:
         window.close()
         app.processEvents()

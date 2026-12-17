@@ -19,27 +19,31 @@ _model_datas = [
 ]
 
 
-def _app_constant(name, fallback):
+def _app_constant(name):
     try:
         src = open(os.path.join(_source_dir, 'constants.py'), encoding='utf-8').read()
-        m = re.search(r'^' + re.escape(name) + r'\s*=\s*"([^"]*)"', src, re.M)
-        return m.group(1) if m else fallback
-    except Exception:
-        return fallback
+    except OSError as exc:
+        raise SystemExit(
+            f'ImageTaggerGUI.spec: cannot read constants.py ({exc!r})') from exc
+    m = re.search(r'^' + re.escape(name) + r'\s*=\s*"([^"]+)"', src, re.M)
+    if not m or not m.group(1).strip():
+        raise SystemExit(
+            f'ImageTaggerGUI.spec: constants.py must define a non-empty string {name}')
+    return m.group(1)
 
 
 def _app_name():
-    return _app_constant('APP_NAME', 'ImageTaggerGUI')
+    return _app_constant('APP_NAME')
 
 
 def _version_info_file():
     """Write a PyInstaller version resource using the app's version constants."""
     name = _app_name()
-    version = _app_constant('APP_VERSION', '0.0.0')
+    version = _app_constant('APP_VERSION')
     parts = [int(part) for part in re.findall(r'\d+', version)[:4]]
     parts += [0] * (4 - len(parts))
-    company = _app_constant('APP_COMPANY', name)
-    copyright_text = _app_constant('APP_COPYRIGHT', '')
+    company = _app_constant('APP_COMPANY')
+    copyright_text = _app_constant('APP_COPYRIGHT')
     path = os.path.join(_project_root, 'build', f'{name}_version_info.txt')
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as handle:
