@@ -199,6 +199,38 @@ class StoppableWorker(Protocol): # type: ignore
 
 # --- Main Window ---
 
+def _folder_identity(path: str | Path) -> tuple[int, int] | None:
+    """Return (st_dev, st_ino) for an existing folder, or None if unavailable."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    try:
+        dev = int(st.st_dev)
+        ino = int(st.st_ino)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if ino == 0:
+        return None
+    return (dev, ino)
+
+
+def _same_input_dir(path: str | Path,
+                    loaded_identity: tuple[int, int] | None) -> bool:
+    """Compare a path with the identity recorded when the list was loaded.
+
+    A path containing ``..`` after a symlink/junction may resolve differently
+    from its lexical normalization, so fail open for it. Missing identity also
+    fails open and reloads instead of suppressing an uncertain update.
+    """
+    if ".." in Path(path).parts:
+        return False
+    if loaded_identity is None:
+        return False
+    current = _folder_identity(path)
+    return current is not None and current == loaded_identity
+
+
 class MainWindow(QMainWindow):
     """Main application window for image tagging."""
     # --- UI Elements ---
@@ -339,6 +371,7 @@ class MainWindow(QMainWindow):
         # 変わるため、切替を中止したときに戻す先としてここを持つ（所有者を増やさない:
         # 「一覧が示しているフォルダ」はこの 1 箇所だけが決める）。
         self._loaded_input_dir: str | None = None
+        self._loaded_input_identity: tuple[int, int] | None = None
         self.tag_buttons: list[QPushButton] = []
         self.tag_buttons_for_image: list[QPushButton] = []
 
@@ -760,7 +793,8 @@ class MainWindow(QMainWindow):
         """
         self.image_label.setPixmap(QPixmap()) # Explicitly clear pixmap
         input_dir_path = Path(self.settings.paths.input_dir)
-        self._loaded_input_dir = str(input_dir_path)
+        self._loaded_input_dir = None
+        self._loaded_input_identity = None
         self.image_list.clear()
         self.image_label.setText(self.locale_manager.get_string("MainWindow", "Loading_Image_List"))
 
@@ -776,6 +810,10 @@ class MainWindow(QMainWindow):
             self._reset_folder_state()
             return
 
+        # Only mark the folder as loaded after the directory check succeeds; a
+        # missing/creation-failed path must remain retryable by Enter.
+        self._loaded_input_dir = str(input_dir_path)
+        self._loaded_input_identity = _folder_identity(input_dir_path)
         write_debug_log(self.locale_manager.get_string("MainWindow", "Reloading_Image_List", input_dir_path=input_dir_path))
         image_paths = self._get_image_paths(input_dir_path)
 
@@ -1632,6 +1670,18 @@ class MainWindow(QMainWindow):
         """Handles folder path changes from the input line editingFinished signal."""
         folder_path = self.input_line.text().strip()
         if Path(folder_path).is_dir():
+            if self._loaded_input_dir and _same_input_dir(
+                    folder_path, self._loaded_input_identity):
+                # Enter + focus-out both fire editingFinished; don't reload twice,
+                # but sync the confirmed path so trailing whitespace does not stay
+                # in settings while the list continues to show the loaded folder.
+                confirmed = self._loaded_input_dir
+                if self.input_line.text() != confirmed:
+                    self.input_line.blockSignals(True)
+                    self.input_line.setText(confirmed)
+                    self.input_line.blockSignals(False)
+                self._update_input_dir(confirmed)
+                return
             # We don't have a file to select, so pass None.
             self._handle_folder_drop(folder_path, None)
         else:

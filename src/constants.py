@@ -16,6 +16,8 @@ APP_NAME = "ImageTaggerGUI"
 # check) and image_tagger_gui.py imports main_window at module level - the
 # reverse import would be circular.
 APP_VERSION = "2.2.0"
+APP_COMPANY = "wai55555"
+APP_COPYRIGHT = "Copyright (c) 2026 wai55555"
 
 
 def _project_root_for_source() -> Path:
