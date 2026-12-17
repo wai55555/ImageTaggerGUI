@@ -193,6 +193,54 @@ class _DropEvent:
         self.accepted = False
 
 
+def test_input_path_editing_finished_skips_reload_for_same_folder(monkeypatch, tmp_path):
+    app, window, _ = _make_window(monkeypatch, tmp_path)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    calls = []
+    monkeypatch.setattr(window, "reload_image_list", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(window, "reload_tags_only", lambda *a, **k: None)
+    monkeypatch.setattr(window, "_save_current_caption", lambda: True)
+    try:
+        window._loaded_input_dir = str(folder)
+        window.input_line.setText(str(folder))
+        window._on_input_path_changed()
+        window._on_input_path_changed()
+        assert calls == []
+        # Relative + "." + trailing separator spellings are the same folder.
+        monkeypatch.chdir(tmp_path)
+        window.input_line.setText("folder/./")
+        window._on_input_path_changed()
+        assert calls == []
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_same_folder_reloads_from_browse_and_drag_drop(monkeypatch, tmp_path):
+    app, window, main_window = _make_window(monkeypatch, tmp_path)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    calls = []
+    monkeypatch.setattr(window, "reload_image_list", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(window, "reload_tags_only", lambda *a, **k: None)
+    monkeypatch.setattr(window, "_save_current_caption", lambda: True)
+    monkeypatch.setattr(
+        main_window.QFileDialog, "getExistingDirectory",
+        lambda *a, **k: str(folder), raising=False)
+    try:
+        window._loaded_input_dir = str(folder)
+        window.browse_folder()
+        assert len(calls) == 1
+        event = _DropEvent([_UrlStub(str(folder), local=True)])
+        window.dropEvent(event)
+        assert event.accepted is True
+        assert len(calls) == 2
+    finally:
+        window.close()
+        app.processEvents()
+
+
 def test_non_local_url_does_not_reload_the_current_folder(monkeypatch, tmp_path):
     """R2-5: https のリンクを落としても CWD を読み込まない。"""
     app, window, _ = _make_window(monkeypatch, tmp_path)
