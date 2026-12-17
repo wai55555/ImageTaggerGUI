@@ -19,14 +19,55 @@ _model_datas = [
 ]
 
 
-def _app_name():
-    fallback = "ImageTaggerGUI"
+def _app_constant(name, fallback):
     try:
         src = open(os.path.join(_source_dir, 'constants.py'), encoding='utf-8').read()
-        m = re.search(r'^APP_NAME\s*=\s*"([^"]+)"', src, re.M)
+        m = re.search(r'^' + re.escape(name) + r'\s*=\s*"([^"]*)"', src, re.M)
         return m.group(1) if m else fallback
     except Exception:
         return fallback
+
+
+def _app_name():
+    return _app_constant('APP_NAME', 'ImageTaggerGUI')
+
+
+def _version_info_file():
+    """Write a PyInstaller version resource using the app's version constants."""
+    name = _app_name()
+    version = _app_constant('APP_VERSION', '0.0.0')
+    parts = [int(part) for part in re.findall(r'\d+', version)[:4]]
+    parts += [0] * (4 - len(parts))
+    company = _app_constant('APP_COMPANY', name)
+    copyright_text = _app_constant('APP_COPYRIGHT', '')
+    path = os.path.join(_project_root, 'build', f'{name}_version_info.txt')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write(
+            "VSVersionInfo(\n"
+            "  ffi=FixedFileInfo(\n"
+            f"    filevers={tuple(parts)},\n"
+            f"    prodvers={tuple(parts)},\n"
+            "    mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)\n"
+            "  ),\n"
+            "  kids=[\n"
+            "    StringFileInfo([\n"
+            "      StringTable('040904B0', [\n"
+            f"        StringStruct('CompanyName', {company!r}),\n"
+            f"        StringStruct('FileDescription', {name!r}),\n"
+            f"        StringStruct('FileVersion', {version!r}),\n"
+            f"        StringStruct('InternalName', {name!r}),\n"
+            f"        StringStruct('OriginalFilename', {(name + '.exe')!r}),\n"
+            f"        StringStruct('ProductName', {name!r}),\n"
+            f"        StringStruct('ProductVersion', {version!r}),\n"
+            f"        StringStruct('LegalCopyright', {copyright_text!r})\n"
+            "      ])\n"
+            "    ]),\n"
+            "    VarFileInfo([VarStruct('Translation', [1033, 1200])])\n"
+            "  ]\n"
+            ")\n"
+        )
+    return path
 
 
 def _translation_suffixes():
@@ -200,6 +241,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=[os.path.join(_project_root, 'icons', 'app_icon.ico')],
+    version=_version_info_file(),
 )
 coll = COLLECT(
     exe,

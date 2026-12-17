@@ -199,6 +199,11 @@ class StoppableWorker(Protocol): # type: ignore
 
 # --- Main Window ---
 
+def _normalized_input_dir(path: str | Path) -> str:
+    """Return a case-normalized absolute path for comparing input folders."""
+    return os.path.normcase(os.path.abspath(os.path.normpath(os.fspath(path))))
+
+
 class MainWindow(QMainWindow):
     """Main application window for image tagging."""
     # --- UI Elements ---
@@ -1632,6 +1637,10 @@ class MainWindow(QMainWindow):
         """Handles folder path changes from the input line editingFinished signal."""
         folder_path = self.input_line.text().strip()
         if Path(folder_path).is_dir():
+            if self._loaded_input_dir and (
+                    _normalized_input_dir(folder_path)
+                    == _normalized_input_dir(self._loaded_input_dir)):
+                return  # Enter + focus-out both fire editingFinished; don't reload twice.
             # We don't have a file to select, so pass None.
             self._handle_folder_drop(folder_path, None)
         else:
