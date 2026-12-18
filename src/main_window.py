@@ -1221,8 +1221,8 @@ class MainWindow(QMainWindow):
             try:
                 from tagger_engine import providers as _op_prepared
 
-                _prepared_kind = _op_prepared.prepared_kind()
-            except ImportError:
+                _prepared_kind = _op_prepared._prepared_kind_state()
+            except (ImportError, AttributeError):
                 _prepared_kind = None
             # cpu起動時は _prepared_kind が None（差し替え未実施）なので、
             # そのままONにしてもコア差し替えが走らない＝再起動が必要、と案内する。

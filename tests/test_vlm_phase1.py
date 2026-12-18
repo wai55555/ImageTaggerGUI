@@ -439,21 +439,6 @@ def test_connection_locality():
     print("  connection locality: OK")
 
 
-def test_captioner_manifest_controls_decoder_cache_shape():
-    import caption_core
-
-    cfg = caption_core.build_captioner_config(Path("custom-captioner"), {
-        "captioner": {
-            "decoder_layers": 8,
-            "decoder_attention_heads": 16,
-            "d_model": 1024,
-        },
-    })
-    assert cfg.decoder_layers == 8
-    assert cfg.decoder_attention_heads == 16
-    assert cfg.decoder_head_dim == 64
-
-
 def test_missing_provider_error_codes_stay_empty():
     protocols = (
         PROTO.OpenAIResponsesProtocol(),

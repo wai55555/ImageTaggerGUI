@@ -162,23 +162,44 @@ if _gpu_datas:
 
 # The engine now comes from an installed, tag-pinned distribution rather than
 # the repository tree. PyInstaller would otherwise only warn about a missing
-# module and still produce an executable that cannot import tagger_engine.
-_engine_req = open(os.path.join(_project_root, 'requirements.txt'), encoding='utf-8').read()
-_engine_pin = re.search(
-    r"tagger_engine\[gpu\]\s*@\s*git\+[^@\s]+@v([0-9][^#\s]*)", _engine_req)
-if not _engine_pin:
-    raise SystemExit('ImageTaggerGUI.spec: requirements.txt has no tag-pinned tagger_engine[gpu]')
-_expected_engine = _engine_pin.group(1)
+# module and still produce an executable that cannot import tagger_engine or
+# load the captioner extra dependencies.
+import importlib.util as _ilu
+from pathlib import Path
+
+_gate_path = Path(_project_root, 'tools', 'build_dependency_gate.py')
+_gate_spec = _ilu.spec_from_file_location('_build_dependency_gate', _gate_path)
+_gate_mod = _ilu.module_from_spec(_gate_spec)
+_gate_spec.loader.exec_module(_gate_mod)
 try:
     import tagger_engine as _installed_engine
 except Exception as _exc:
     raise SystemExit(
         'ImageTaggerGUI.spec: tagger_engine is not installed; '
         f'install requirements.txt before building ({_exc!r})')
-if getattr(_installed_engine, '__version__', None) != _expected_engine:
+try:
+    import tokenizers as _installed_tokenizers
+except Exception as _exc:
     raise SystemExit(
-        'ImageTaggerGUI.spec: installed tagger_engine '
-        f"{getattr(_installed_engine, '__version__', None)!r} != pinned {_expected_engine!r}")
+        'ImageTaggerGUI.spec: tokenizers is not installed; '
+        f'install requirements.txt with tagger_engine[gpu,captioner] ({_exc!r})')
+try:
+    from importlib import metadata as _build_metadata
+    _engine_requires = _build_metadata.requires('tagger_engine') or []
+    _tokenizers_version = _build_metadata.version('tokenizers')
+except Exception as _exc:
+    raise SystemExit(
+        'ImageTaggerGUI.spec: could not read installed dependency metadata '
+        f'({_exc!r})')
+_engine_req = Path(_project_root, 'requirements.txt').read_text(encoding='utf-8')
+_gate_mod.validate_build_requirements(
+    _engine_req,
+    engine_version=getattr(_installed_engine, '__version__', None),
+    engine_requires=_engine_requires,
+    tokenizers_available=callable(
+        getattr(getattr(_installed_tokenizers, 'Tokenizer', None), 'from_file', None)),
+    tokenizers_version=_tokenizers_version,
+)
 
 a = Analysis(
     [os.path.join(_source_dir, 'image_tagger_gui.py')],

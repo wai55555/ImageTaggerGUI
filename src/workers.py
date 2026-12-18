@@ -1058,6 +1058,24 @@ class CaptionerThreadWorker(QObject):
         except Exception as e:
             write_debug_log(str(f"Debug: Failed to save model unverified status: {e}"), self.get_string)
 
+    @staticmethod
+    def _captioner_failure_is_model_damage(kind: str | None, reason: str | None) -> bool:
+        """True only when a failed captioner build points to missing/corrupt files."""
+        if kind == "missing":
+            return True
+        if kind != "error":
+            return False
+        text = str(reason or "").strip().lower()
+        if not text:
+            return True
+        if text.startswith("valueerror:"):
+            return False
+        if "unsafe captioner file name" in text or "ambiguous captioner" in text:
+            return False
+        if "selected for both" in text:
+            return False
+        return not ("importerror:" in text and ": missing " in text)
+
     @Slot()
     def run_captioning(self):
         write_debug_log(str(self.get_string("Workers", "TaggerThreadWorker_Start")), self.get_string)
@@ -1070,13 +1088,16 @@ class CaptionerThreadWorker(QObject):
             captioner, settings_dict = caption_core.setup_captioner_from_settings(self._settings, self.get_string)
             if not captioner or not settings_dict:
                 self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_Error_Tagger_Init_Failed"), "red")
-                if caption_core.ort is None or caption_core.Tokenizer is None or caption_core.Image is None:
+                failure_kind, failure_reason = caption_core.take_last_setup_failure()
+                if failure_reason:
+                    self.log_message.emit(str(failure_reason), "red")
+                if caption_core.captioner_dependencies_missing():
                     # Most common cause for a captioner: the optional deps aren't installed
-                    # in this environment (tokenizers was added to requirements.txt later).
+                    # in this environment (tokenizers is supplied by tagger_engine[captioner]).
                     # The downloaded model files are intact - don't clear verified, or the
                     # user is forced to re-download the whole model after `pip install`.
                     self.log_message.emit(self.get_string("CaptionCore", "Required_Libraries_NotFound"), "red")
-                else:
+                elif self._captioner_failure_is_model_damage(failure_kind, failure_reason):
                     self._mark_model_as_unverified()
                 return  # finally block emits running_state_changed / reload / finished
 
