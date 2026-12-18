@@ -526,3 +526,59 @@ def test_req_e11_model_file_problem_still_clears_verified(monkeypatch, tmp_path)
     tagger.run_tagging()
 
     assert verified == [(tagger._settings.model.model_id, False)]
+
+
+# --- captioner 初期化失敗時はモデル破損が確実な場合だけ unverified 化する ---
+
+class _FakeCaptionerBuildResult:
+    captioner = None
+
+    def __init__(self, kind, reason):
+        self.kind = kind
+        self.reason = reason
+
+
+def _run_captioner_failure(monkeypatch, *, kind, reason, deps_missing=None):
+    import caption_core
+
+    def fake_build(*args, **kwargs):
+        return _FakeCaptionerBuildResult(kind, reason)
+
+    monkeypatch.setattr(caption_core, "build_captioner", fake_build)
+    if deps_missing is not None:
+        for attr in ("ort", "Tokenizer", "np", "Image", "ImageOps"):
+            monkeypatch.setattr(caption_core, attr, deps_missing(attr))
+    verified = _record_verification(monkeypatch)
+    worker = workers.CaptionerThreadWorker(
+        _tagger_settings(), None, get_string=_get_string)
+    logs = []
+    worker.log_message.connect(lambda msg, color: logs.append((msg, color)))
+    worker.run_captioning()
+    return verified, logs
+
+
+def test_captioner_unsupported_keeps_verified_and_logs_reason(monkeypatch):
+    reason = "captioner section has an unsupported setting"
+    verified, logs = _run_captioner_failure(
+        monkeypatch, kind="unsupported", reason=reason)
+    assert verified == []
+    assert any(reason in msg for msg, _ in logs), logs
+
+
+def test_captioner_missing_still_marks_unverified_and_logs_reason(monkeypatch):
+    reason = "captioner model file not found: tokenizer.json"
+    verified, logs = _run_captioner_failure(
+        monkeypatch, kind="missing", reason=reason)
+    # 具体的なモデルIDで unverified 化される（既定設定の model_id）。
+    assert verified == [(_tagger_settings().model.model_id, False)]
+    assert any(reason in msg for msg, _ in logs), logs
+
+
+def test_captioner_missing_dependency_keeps_verified_and_logs_reason(monkeypatch):
+    reason = "ImportError: Required libraries are missing: missing numpy"
+    verified, logs = _run_captioner_failure(
+        monkeypatch, kind="error", reason=reason,
+        deps_missing=lambda attr: None if attr == "np" else object())
+    assert verified == []
+    assert any(reason in msg for msg, _ in logs), logs
+    assert any("Required_Libraries_NotFound" in msg for msg, _ in logs), logs

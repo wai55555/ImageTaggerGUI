@@ -26,22 +26,43 @@ from utils import GetString, log_dbg
 # 推論・tokenizer 処理そのものは tagger_engine.captioner が持つ。
 try:
     import onnxruntime as ort  # type: ignore
-except ImportError:
+except (ImportError, OSError):
     ort = None
 try:
     from tokenizers import Tokenizer  # type: ignore
-except ImportError:
+except (ImportError, OSError):
     Tokenizer = None
 try:
-    from PIL import Image
-except ImportError:
+    import numpy as np  # type: ignore
+except (ImportError, OSError):
+    np = None
+try:
+    from PIL import Image, ImageOps
+except (ImportError, OSError):
     Image = None
+    ImageOps = None
 
 _get_string: GetString = lambda section, key, **kwargs: str(key)
+_last_setup_failure: tuple[str | None, str | None] = (None, None)
+
+
+def captioner_dependencies_missing() -> bool:
+    """Return True when a library required by the engine captioner is unavailable."""
+    return any(item is None for item in (ort, Tokenizer, np, Image, ImageOps))
+
+
+def take_last_setup_failure() -> tuple[str | None, str | None]:
+    """Consume the last captioner build failure as (kind, reason)."""
+    global _last_setup_failure
+    failure = _last_setup_failure
+    _last_setup_failure = (None, None)
+    return failure
 
 
 def setup_captioner_from_settings(app_settings: AppSettings, get_string: GetString | None) -> tuple[Any | None, dict[str, Any]]:
     """Resolve app settings and build the engine captioner for the selected model."""
+    global _last_setup_failure
+    _last_setup_failure = (None, None)
     _get_string_internal = get_string if get_string else _get_string
     try:
         model_id = app_settings.model.model_id
@@ -54,6 +75,7 @@ def setup_captioner_from_settings(app_settings: AppSettings, get_string: GetStri
             base_dir=constants.WRITABLE_BASE_DIR,
         )
         if result.captioner is None:
+            _last_setup_failure = (result.kind, result.reason)
             log_dbg(
                 "setup_captioner_from_settings: model_id="
                 f"{model_id} is not a usable captioner entry ({result.kind}): {result.reason}")
@@ -67,6 +89,7 @@ def setup_captioner_from_settings(app_settings: AppSettings, get_string: GetStri
         }
         return result.captioner, settings_dict
     except Exception as e:
+        _last_setup_failure = ("error", f"{type(e).__name__}: {e}")
         log_dbg(f"Error during Captioner initialization: {type(e).__name__}: {e}")
         log_dbg(f"Traceback: {traceback.format_exc()}")
         return None, {}

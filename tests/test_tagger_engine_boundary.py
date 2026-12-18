@@ -347,14 +347,59 @@ def test_item_status_reasons_distinguish_skip_kinds(tmp_path):
     assert by_path["b_1.png"].reason
 
 
-def test_engine_dependency_pin_matches_installed_version():
+def _parse_engine_dependency(text: str):
     import re
 
-    req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     match = re.search(
-        r"tagger_engine\[gpu(?:,[^\]]+)?\]\s*@\s*git\+[^@\s]+@v([0-9][^#\s]*)", req)
-    assert match, "requirements.txt must pin tagger_engine[gpu...] to a tag"
-    assert tagger_engine.__version__ == match.group(1)
+        r"tagger_engine\[([^\]]+)\]\s*@\s*git\+[^@\s]+@v([0-9][^#\s]*)", text)
+    assert match, "requirements must pin tagger_engine[...] to a tag"
+    extras = {part.strip() for part in match.group(1).split(",") if part.strip()}
+    return extras, match.group(2)
+
+
+def test_engine_dependency_pin_matches_installed_version():
+    req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    extras, version = _parse_engine_dependency(req)
+    assert {"gpu", "captioner"} <= extras
+    assert tagger_engine.__version__ == version
+
+    ci_req = (ROOT / "requirements-ci.txt").read_text(encoding="utf-8")
+    ci_extras, ci_version = _parse_engine_dependency(ci_req)
+    assert {"cpu", "captioner"} <= ci_extras
+    assert ci_version == version
+
+
+def _dependency_gate_module():
+    import importlib.util
+
+    path = ROOT / "tools" / "build_dependency_gate.py"
+    spec = importlib.util.spec_from_file_location("_build_dependency_gate", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_spec_gate_rejects_pin_without_captioner_extra():
+    gate = _dependency_gate_module()
+    with pytest.raises(SystemExit):
+        gate.parse_engine_pin(
+            "tagger_engine[gpu] @ git+https://example.invalid/engine.git@v0.4.0",
+            required_extras=("gpu", "captioner"))
+
+
+def test_spec_gate_rejects_unavailable_tokenizers():
+    gate = _dependency_gate_module()
+    requirements = (
+        "tagger_engine[gpu,captioner] @ "
+        "git+https://example.invalid/engine.git@v0.4.0")
+    requires = ['tokenizers==0.23.1; extra == "captioner"']
+    with pytest.raises(SystemExit):
+        gate.validate_build_requirements(
+            requirements, engine_version="0.4.0", engine_requires=requires,
+            tokenizers_available=False, tokenizers_version="0.23.1")
+    gate.validate_build_requirements(
+        requirements, engine_version="0.4.0", engine_requires=requires,
+        tokenizers_available=True, tokenizers_version="0.23.1")
 
 
 def test_bench_direct_launch_can_import_src_modules(tmp_path):
