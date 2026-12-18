@@ -1072,7 +1072,7 @@ class CaptionerThreadWorker(QObject):
                 self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_Error_Tagger_Init_Failed"), "red")
                 if caption_core.ort is None or caption_core.Tokenizer is None or caption_core.Image is None:
                     # Most common cause for a captioner: the optional deps aren't installed
-                    # in this environment (tokenizers was added to requirements.txt later).
+                    # in this environment (tokenizers is supplied by tagger_engine[captioner]).
                     # The downloaded model files are intact - don't clear verified, or the
                     # user is forced to re-download the whole model after `pip install`.
                     self.log_message.emit(self.get_string("CaptionCore", "Required_Libraries_NotFound"), "red")

@@ -9,9 +9,8 @@ pillow==12.0.0
 onnxruntime==1.23.0
 requests==2.32.5
 PySide6==6.10.0
-tokenizers==0.23.1
 keyring==25.5.0
 pytest>=7
 
 # Engine extracted as a standalone package, tag-pinned (CPU provider).
-tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.3.0
+tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0
