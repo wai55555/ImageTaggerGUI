@@ -15,11 +15,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image, ImageOps
+from PIL import Image
 from tagger_engine import core as engine_core
 from tagger_engine import registry
 
-import caption_core
 import constants
 import tagging_core
 
@@ -258,10 +257,12 @@ def test_req_a3_bundled_manifests_all_build(tmp_path):
 
     # captioner（Florence）は専用のビルダーで検証する。実 models/ の
     # preprocessor_config.json を読まないよう、model_dir は空の tmp_path を渡す。
+    from tagger_engine.captioner import build_captioner_config
+
     for path in _bundled_manifest_paths():
         cfg = json.loads(path.read_text(encoding="utf-8"))
         if cfg.get("model_type") == "captioner":
-            built = caption_core.build_captioner_config(tmp_path, cfg)
+            built = build_captioner_config(tmp_path, cfg)
             assert built.image_size > 0, path
 
     # PixAI v0.9 はディスク上の model_config.json を持たない疑似エントリだが、
@@ -359,36 +360,6 @@ def test_req_a9_tagger_loop_keeps_alpha_until_inference(tmp_path):
     assert tagger.seen[0].mode == "RGBA"
 
 
-def test_req_a9_florence_flattens_alpha_and_applies_exif(tmp_path):
-    captioner = object.__new__(caption_core.Florence2Captioner)
-    captioner.config = caption_core.CaptionerConfig(model_dir=tmp_path, image_size=8)
-
-    transparent = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
-    arr = captioner._preprocess_image(transparent)
-    # 白へ平坦化 → normalize_mean/std で (1 - 0.485) / 0.229。
-    expected = (255 / 255 - 0.485) / 0.229
-    assert arr.shape == (1, 3, 8, 8)
-    assert arr[0, 0, 0, 0] == pytest.approx(expected, abs=1e-5)
-
-    oriented_path = tmp_path / "oriented.png"
-    oriented = Image.new("RGB", (4, 2), (255, 0, 0))
-    for x in range(2, 4):
-        for y in range(2):
-            oriented.putpixel((x, y), (0, 0, 255))
-    exif = Image.Exif()
-    exif[0x0112] = 6
-    oriented.save(oriented_path, exif=exif)
-    with Image.open(oriented_path) as opened:
-        loaded = opened.copy()
-    got = captioner._preprocess_image(loaded)
-    # exif_transpose を適用した画像の前処理結果と一致し、未適用のものとは異なる。
-    expected_arr = captioner._preprocess_image(ImageOps.exif_transpose(loaded))
-    assert np.allclose(got, expected_arr)
-    no_exif = loaded.copy()
-    no_exif.info.pop("exif", None)
-    assert not np.allclose(got, captioner._preprocess_image(no_exif))
-
-
 # --- REQ-A6: リサイズのクランプ -----------------------------------------------------
 
 def _prepare(images: list[np.ndarray], input_size: int = 448):
@@ -418,37 +389,6 @@ def test_req_a6_normal_sizes_keep_the_previous_dimensions():
         filled = ~extra["padding_mask"][0]
         got = (int(filled.any(axis=0).sum()), int(filled.any(axis=1).sum()))
         assert got == expected, (width, height)
-
-
-# --- REQ-A7: preprocessor_config.json と max_new_tokens -----------------------------
-
-def test_req_a7_preprocessor_config_drives_resampling(tmp_path):
-    (tmp_path / "preprocessor_config.json").write_text(json.dumps({"resample": 3}), encoding="utf-8")
-    config = caption_core.build_captioner_config(tmp_path, {})
-    assert config.resampling == "bicubic"
-    assert config.max_new_tokens == 200  # 従来の captioner 既定のまま
-
-
-def test_req_a7_missing_preprocessor_config_falls_back_to_bilinear(tmp_path):
-    config = caption_core.build_captioner_config(tmp_path, {})
-    assert config.resampling == "bilinear"
-
-
-@pytest.mark.parametrize("value, expected", [
-    (2, "bilinear"),
-    ("BICUBIC", "bicubic"),
-    ("PILImageResampling.LANCZOS", "lanczos"),
-    (99, "bilinear"),
-    ("nearest-neighbour", "bilinear"),
-])
-def test_req_a7_resample_values(tmp_path, value, expected):
-    (tmp_path / "preprocessor_config.json").write_text(json.dumps({"resample": value}), encoding="utf-8")
-    assert caption_core.build_captioner_config(tmp_path, {}).resampling == expected
-
-
-def test_req_a7_max_new_tokens_still_comes_from_model_config(tmp_path):
-    config = caption_core.build_captioner_config(tmp_path, {"captioner": {"max_new_tokens": 321}})
-    assert config.max_new_tokens == 321
 
 
 # --- REQ-A8: 全カテゴリ上限0の扱い（意図的変更） ------------------------------------

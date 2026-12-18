@@ -83,25 +83,6 @@ def test_save_config_returns_false_when_merge_fails(monkeypatch, tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# 2. preprocessor_config.json の UTF-8 不正で Florence 初期化を落とさない
-# ---------------------------------------------------------------------------
-
-
-def test_preprocessor_config_with_broken_utf8_falls_back_to_bilinear(tmp_path: Path):
-    import caption_core
-
-    (tmp_path / "preprocessor_config.json").write_bytes(b'{"resample": "\xff\xfe"}')
-    assert caption_core._read_preprocessor_resampling(tmp_path) == "bilinear"
-
-
-def test_preprocessor_config_with_valid_resample_is_used(tmp_path: Path):
-    import caption_core
-
-    (tmp_path / "preprocessor_config.json").write_text('{"resample": 3}', encoding="utf-8")
-    assert caption_core._read_preprocessor_resampling(tmp_path) == "bicubic"
-
-
-# ---------------------------------------------------------------------------
 # 3. 置換保存で既存ファイルのモードを広げない
 # ---------------------------------------------------------------------------
 

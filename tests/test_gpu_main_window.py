@@ -527,7 +527,7 @@ def test_gpu_checkbox_kind_follows_route_when_both_usable(monkeypatch, tmp_path)
                                  "CPUExecutionProvider"])
     monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: True)
     monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: [0x1002])  # AMD -> directml
-    monkeypatch.setattr(OP, "prepared_kind", lambda: "cuda")
+    monkeypatch.setattr(OP, "_prepared_kind_state", lambda: "cuda")
     (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = auto\n", encoding="utf-8")
     w = _mw_ready()
     assert w.use_gpu_check.property("gpu_kind") == "directml"
@@ -640,7 +640,7 @@ def test_gpu_toggle_on_after_cpu_launch_shows_restart_notice(monkeypatch, tmp_pa
                         lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
     monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: True)
     monkeypatch.setattr(OP, "enumerate_gpu_vendor_ids", lambda *a, **k: [0x1002])
-    monkeypatch.setattr(OP, "prepared_kind", lambda: None)  # cpu起動＝差し替え未実施
+    monkeypatch.setattr(OP, "_prepared_kind_state", lambda: None)  # cpu起動＝差し替え未実施
     (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = cpu\n", encoding="utf-8")
     w = _mw_ready()
     w.use_gpu_check.setChecked(True)

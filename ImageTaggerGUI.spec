@@ -165,7 +165,7 @@ if _gpu_datas:
 # module and still produce an executable that cannot import tagger_engine.
 _engine_req = open(os.path.join(_project_root, 'requirements.txt'), encoding='utf-8').read()
 _engine_pin = re.search(
-    r"tagger_engine\[gpu\]\s*@\s*git\+[^@\s]+@v([0-9][^#\s]*)", _engine_req)
+    r"tagger_engine\[gpu(?:,[^\]]+)?\]\s*@\s*git\+[^@\s]+@v([0-9][^#\s]*)", _engine_req)
 if not _engine_pin:
     raise SystemExit('ImageTaggerGUI.spec: requirements.txt has no tag-pinned tagger_engine[gpu]')
 _expected_engine = _engine_pin.group(1)
