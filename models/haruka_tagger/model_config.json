@@ -5,9 +5,10 @@
   "license": "Apache-2.0",
   "network": {
     "files": {
-      "haruka-tagger.onnx": "",
-      "haruka-tagger_metadata.json": ""
-    }
+      "haruka-tagger.onnx": "https://huggingface.co/KaraKaraWitch/haruka-tagger/resolve/main/haruka-tagger.onnx",
+      "haruka-tagger_metadata.json": "https://huggingface.co/KaraKaraWitch/haruka-tagger/resolve/main/haruka-tagger_metadata.json"
+    },
+    "hash_verified_file": "haruka-tagger.onnx"
   },
   "inference": {
     "input_size": 448,
