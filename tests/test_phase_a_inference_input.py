@@ -291,10 +291,12 @@ def test_req_a4_primary_onnx_file_name_comes_from_the_manifest():
             config=cfg,
         )
         name = registry.primary_onnx_file_name(entry)
-        assert name in cfg["network"]["files"], path
-        # 従来の model.onnx を使うマニフェストでは名前が変わらない。
-        if "model.onnx" in cfg["network"]["files"]:
-            assert name == "model.onnx", path
+        files = cfg["network"]["files"]
+        assert name in files, path
+        onnx_files = [file_name for file_name in files
+                      if str(file_name).lower().endswith(".onnx")]
+        if len(onnx_files) == 1:
+            assert name == onnx_files[0], path
     assert registry.primary_onnx_file_name(registry._pixai_entry(constants.pixai_model_dir())) == "model.onnx"
 
 
