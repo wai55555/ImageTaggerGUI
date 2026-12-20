@@ -164,6 +164,14 @@ _INFERENCE_ACTIVATIONS = ("sigmoid", "none")
 _INFERENCE_LAYOUTS = ("nchw", "nhwc")
 _INFERENCE_CHANNEL_ORDERS = ("rgb", "bgr")
 _NORMALIZE_VECTOR_LENGTH = 3
+_last_setup_failure: str | None = None
+
+
+def take_last_setup_failure() -> str | None:
+    global _last_setup_failure
+    failure = _last_setup_failure
+    _last_setup_failure = None
+    return failure
 
 
 def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString | None) -> tuple[OnnxTagger | None, dict[str, Any]]:
@@ -172,6 +180,8 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
     モデル解決と構築はエンジンの公開API（build_tagger）に委ね、ここでは
     アプリ設定からの閾値・上限の遮断シードと settings_dict の組み立てだけを行う。
     """
+    global _last_setup_failure
+    _last_setup_failure = None
     _get_string_internal = get_string if get_string else _get_string
     try:
         from tagger_engine.registry import get_model_entry
@@ -223,6 +233,7 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
             base_dir=constants.WRITABLE_BASE_DIR,
         )
         if built.tagger is None:
+            _last_setup_failure = str(built.reason or built.kind or "tagger initialization failed")
             _engine_core.log_dbg(f"Error during Tagger initialization: {built.reason}")
             return None, {}
         tagger = built.tagger
@@ -254,6 +265,7 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
 
         return tagger, settings_dict
     except Exception as e:
+        _last_setup_failure = f"{type(e).__name__}: {e}"
         _engine_core.log_dbg(f"Error during Tagger initialization: {type(e).__name__}: {e}")
         _engine_core.log_dbg(f"Traceback: {traceback.format_exc()}")
         return None, {}
