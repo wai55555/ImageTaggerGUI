@@ -292,8 +292,9 @@ def test_req_a4_primary_onnx_file_name_comes_from_the_manifest():
         )
         name = registry.primary_onnx_file_name(entry)
         assert name in cfg["network"]["files"], path
-        # 従来ハードコードしていた名前と一致すること（挙動不変）。
-        assert name == "model.onnx", path
+        # 従来の model.onnx を使うマニフェストでは名前が変わらない。
+        if "model.onnx" in cfg["network"]["files"]:
+            assert name == "model.onnx", path
     assert registry.primary_onnx_file_name(registry._pixai_entry(constants.pixai_model_dir())) == "model.onnx"
 
 

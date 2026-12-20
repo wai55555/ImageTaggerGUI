@@ -118,8 +118,11 @@ def test_every_bundled_model_config_passes_validation():
         if not isinstance(network, dict):
             continue
         files = network.get("files") or {}
+        manual_download = bool(data.get("manual_download"))
         for name, url in files.items():
             assert workers._is_safe_relative_path(name), (config_path, name)
+            if manual_download and url == "":
+                continue
             assert workers._is_allowed_model_url(url), (config_path, url)
             checked_keys += 1
         verified = network.get("hash_verified_file")
