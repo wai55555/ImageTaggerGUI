@@ -16,6 +16,7 @@
     "channel_order": "rgb",
     "rescale_to_unit": true,
     "pad_color_rgb": [114, 114, 114],
+    "alpha_background_rgb": [114, 114, 114],
     "normalize_mean": [0.5, 0.5, 0.5],
     "normalize_std": [0.5, 0.5, 0.5],
     "resampling": "lanczos",
@@ -31,7 +32,7 @@
   "ui": {
     "supports_character_tag": false,
     "supports_threshold_slider": true,
-    "default_threshold": 0.5,
+    "default_threshold": 0.709,
     "categories": ["general"]
   }
 }

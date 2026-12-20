@@ -32,7 +32,7 @@
   "ui": {
     "supports_character_tag": true,
     "supports_threshold_slider": true,
-    "default_threshold": 0.35,
+    "default_threshold": 0.5,
     "categories": ["general", "character", "copyright", "artist", "year", "rating"]
   }
 }
