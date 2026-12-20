@@ -247,6 +247,63 @@ if _stripped_cuda_provider and not _gpu_datas:
         'first, or delete onnxruntime-gpu from this environment if a CPU-only '
         'build is actually what you want.')
 
+# Trim unused Qt payloads from the frozen bundle without changing the installed
+# PySide6 package: keep only Japanese/English Qt translations, required platform
+# plugins/image formats, and the Qt DLLs used by the app's QtCore/QtGui/QtWidgets
+# imports. The app icon is .ico, so the retained imageformats/iconengines cover
+# its runtime image needs.
+_KEEP_QT_TRANSLATIONS = {
+    f"{prefix}_{lang}.qm"
+    for prefix in ("qt", "qt_help", "qtbase")
+    for lang in ("ja", "en")
+}
+_QT_EXCLUDED_BINARIES = {
+    "opengl32sw.dll",
+    "qt6pdf.dll",
+    "qt6quick.dll",
+    "qt6qml.dll",
+    "qt6network.dll",
+    "qtnetwork.pyd",
+    "qt6qmlmodels.dll",
+    "qt6opengl.dll",
+    "qt6svg.dll",
+}
+
+
+def _is_excluded_qt_entry(dest_name):
+    normalized = str(dest_name).replace("\\", "/")
+    parts = normalized.split("/")
+    pyside_index = next((i for i, part in enumerate(parts)
+                         if part.lower() == "pyside6"), None)
+    if pyside_index is None:
+        return False
+    rest = "/".join(parts[pyside_index + 1:]).lower()
+    name = parts[-1].lower()
+    if rest.startswith("translations/") and name.endswith(".qm"):
+        return name not in _KEEP_QT_TRANSLATIONS
+    if rest.startswith("plugins/"):
+        plugin_parts = rest.split("/")
+        category = plugin_parts[1] if len(plugin_parts) > 2 else ""
+        if category == "platforms":
+            return name in {"qdirect2d.dll", "qminimal.dll", "qoffscreen.dll"}
+        if category in {"tls", "networkinformation", "platforminputcontexts"}:
+            return True
+        if category == "generic":
+            return name == "qtuiotouchplugin.dll"
+        if category == "imageformats":
+            return name not in {"qjpeg.dll", "qwebp.dll", "qico.dll", "qsvg.dll"}
+        return False
+    return rest in _QT_EXCLUDED_BINARIES
+
+
+def _filter_qt_entries(entries):
+    return [entry for entry in entries
+            if not _is_excluded_qt_entry(entry[0])]
+
+
+a.binaries = _filter_qt_entries(a.binaries)
+a.datas = _filter_qt_entries(a.datas)
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
