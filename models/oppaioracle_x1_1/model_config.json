@@ -1,0 +1,38 @@
+{
+  "model_id": "oppaioracle_x1_1",
+  "model_name": "OppaiOracle experimental-X1.1",
+  "model_type": "tagger",
+  "license": "Educational Use Only",
+  "manual_download": true,
+  "network": {
+    "files": {
+      "model.onnx": "",
+      "selected_tags.csv": ""
+    }
+  },
+  "inference": {
+    "input_size": 448,
+    "layout": "nchw",
+    "channel_order": "rgb",
+    "rescale_to_unit": true,
+    "pad_color_rgb": [114, 114, 114],
+    "alpha_background_rgb": [114, 114, 114],
+    "normalize_mean": [0.5, 0.5, 0.5],
+    "normalize_std": [0.5, 0.5, 0.5],
+    "resampling": "lanczos",
+    "extra_inputs": ["padding_mask"],
+    "output_name": "probabilities",
+    "output_activation": "none"
+  },
+  "tags_csv": {
+    "format": "simple3col",
+    "file_name": "selected_tags.csv",
+    "default_category": "general"
+  },
+  "ui": {
+    "supports_character_tag": false,
+    "supports_threshold_slider": true,
+    "default_threshold": 0.709,
+    "categories": ["general"]
+  }
+}
