@@ -8,7 +8,8 @@
     "files": {
       "model.onnx": "",
       "selected_tags.csv": ""
-    }
+    },
+    "_note": "OppaiOracle experimental-X1.1 is a manually placed model: put model.onnx and selected_tags.csv into models/oppaioracle_x1_1/. manual_download keeps this entry hidden from the picker until both files are present; the network URLs are intentionally empty and the upstream distribution URL is intentionally not recorded in this manifest."
   },
   "inference": {
     "input_size": 448,
