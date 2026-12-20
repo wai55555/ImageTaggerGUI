@@ -30,6 +30,7 @@ from tagging_core import (
     parse_target_mode,
     process_image_loop,
     setup_tagger_from_settings,
+    take_last_setup_failure,
 )
 from utils import (
     GetString,
@@ -894,6 +895,9 @@ class TaggerThreadWorker(QObject):
             tagger, settings_dict = setup_tagger_from_settings(self._settings, self.get_string)
             if not tagger or not settings_dict:
                 self.log_message.emit(self.get_string("Workers", "TaggerThreadWorker_Error_Tagger_Init_Failed"), "red")
+                failure_reason = take_last_setup_failure()
+                if failure_reason:
+                    self.log_message.emit(str(failure_reason), "red")
                 if engine_core.ort is None or engine_core.np is None or engine_core.Image is None:
                     # REQ-E11: ライブラリ不足はモデルファイルの問題ではない。Captioner 側と同じく
                     # 環境要因を区別し、数百 MB の再 DL を強いる unverified 化をしない。

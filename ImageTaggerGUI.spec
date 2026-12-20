@@ -247,6 +247,22 @@ if _stripped_cuda_provider and not _gpu_datas:
         'first, or delete onnxruntime-gpu from this environment if a CPU-only '
         'build is actually what you want.')
 
+# Trim unused Qt payloads from the frozen bundle without changing the installed
+# PySide6 package: keep only Japanese/English Qt translations, the platform
+# (qwindows), style, and ICO/JPEG/WebP image-format plugins, and the Qt DLLs used
+# by the app's QtCore/QtGui/QtWidgets imports. SVG support is excluded together
+# with Qt6Svg.dll because the app's image extensions are png/jpg/jpeg/webp and
+# its icon is .ico. Validation after filtering fails the build if kept entries
+# disappear or excluded payloads reappear due to a PySide6 or hook layout change.
+_qt_filter_path = Path(_project_root, 'tools', 'qt_bundle_filter.py')
+_qt_filter_spec = _ilu.spec_from_file_location('_qt_bundle_filter', _qt_filter_path)
+_qt_filter_mod = _ilu.module_from_spec(_qt_filter_spec)
+_qt_filter_spec.loader.exec_module(_qt_filter_mod)
+
+a.binaries = _qt_filter_mod.filter_qt_entries(a.binaries)
+a.datas = _qt_filter_mod.filter_qt_entries(a.datas)
+_qt_filter_mod.validate_qt_entries(list(a.binaries) + list(a.datas))
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

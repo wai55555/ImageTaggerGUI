@@ -1,0 +1,39 @@
+{
+  "model_id": "haruka_tagger",
+  "model_name": "Haruka Tagger",
+  "model_type": "tagger",
+  "license": "Apache-2.0",
+  "network": {
+    "files": {
+      "haruka-tagger.onnx": "https://huggingface.co/KaraKaraWitch/haruka-tagger/resolve/main/haruka-tagger.onnx",
+      "haruka-tagger_metadata.json": "https://huggingface.co/KaraKaraWitch/haruka-tagger/resolve/main/haruka-tagger_metadata.json"
+    },
+    "hash_verified_file": "haruka-tagger.onnx"
+  },
+  "inference": {
+    "input_size": 448,
+    "layout": "nchw",
+    "channel_order": "rgb",
+    "rescale_to_unit": true,
+    "pad_color_rgb": [255, 255, 255],
+    "alpha_background_rgb": [255, 255, 255],
+    "normalize_mean": [0.485, 0.456, 0.406],
+    "normalize_std": [0.229, 0.224, 0.225],
+    "resampling": "bicubic",
+    "extra_inputs": [],
+    "output_name": "logits",
+    "output_activation": "sigmoid"
+  },
+  "tags_csv": {
+    "format": "idx_json",
+    "file_name": "haruka-tagger_metadata.json",
+    "default_category": "general"
+  },
+  "ui": {
+    "supports_character_tag": true,
+    "supports_threshold_slider": true,
+    "default_threshold": 0.5,
+    "categories": ["general", "character", "copyright", "artist", "year", "rating"],
+    "_note": "default_limits is intentionally omitted: the shared fallback limits apply (general 55, character 1, others 0), matching other multi-category manifests without default_limits; users can raise per-category output limits in the UI."
+  }
+}

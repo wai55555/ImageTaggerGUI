@@ -582,3 +582,17 @@ def test_captioner_missing_dependency_keeps_verified_and_logs_reason(monkeypatch
     assert verified == []
     assert any(reason in msg for msg, _ in logs), logs
     assert any("Required_Libraries_NotFound" in msg for msg, _ in logs), logs
+
+
+def test_tagger_init_failure_reason_is_shown_in_gui_log(monkeypatch):
+    reason = "runtime session failed: unsupported operator"
+    tagger = workers.TaggerThreadWorker(_tagger_settings(), None, get_string=_get_string)
+    monkeypatch.setattr(workers, "setup_tagger_from_settings", lambda settings, gs: (None, {}))
+    monkeypatch.setattr(workers, "take_last_setup_failure", lambda: reason)
+    _record_verification(monkeypatch)
+    logs: list[tuple[str, str]] = []
+    tagger.log_message.connect(lambda msg, color: logs.append((msg, color)))
+
+    tagger.run_tagging()
+
+    assert any(reason in msg for msg, _ in logs), logs
