@@ -6,40 +6,68 @@ import sys
 # 基底パスはインストール先と同じ解決順（exe隣が書けなければ %LOCALAPPDATA% 等の
 # 退避先）で明示注入する。引数なしの既定（cwd）だとショートカットの作業フォルダ
 # 違いで gpu_runtime/ を見失う。設定値もここで読み、差し替え対象を振り分けと連動させる。
+from app_restart import (
+    WAIT_TIMEOUT_S as _RESTART_WAIT_TIMEOUT_S,
+)
+from app_restart import (
+    parse_restart_args as _parse_restart_args,
+)
+from app_restart import (
+    wait_for_pid_exit as _wait_for_pid_exit,
+)
+
 _PREPARE_FAILURE_REASON: str | None = None
-try:
-    import configparser as _configparser
+_PREPARE_RUNTIME_OK = False
+_PRELOAD_GPU_OK = False
+_RESTART_LAUNCH, _RESTART_OLD_PID, _ = _parse_restart_args(sys.argv[1:])
+_RESTART_WAIT_FAILED: str | None = None
+if (_RESTART_LAUNCH and _RESTART_OLD_PID is not None
+        and not _wait_for_pid_exit(_RESTART_OLD_PID, timeout_s=_RESTART_WAIT_TIMEOUT_S)):
+    _RESTART_WAIT_FAILED = f"previous process pid={_RESTART_OLD_PID} did not exit within {_RESTART_WAIT_TIMEOUT_S:.0f}s"
 
-    from constants import WRITABLE_BASE_DIR as _WRITABLE_BASE_DIR
-
-    _prepare_device = "auto"
-    _raw_device = "auto"
-    try:
-        _cp = _configparser.ConfigParser()
-        if _cp.read(_WRITABLE_BASE_DIR / "config.ini", encoding="utf-8"):
-            _raw_device = _cp.get("Behavior", "onnx_device", fallback="auto")
-    except (OSError, _configparser.Error):
-        _raw_device = "auto"
-    if _raw_device.strip().lower() in ("auto", "cpu", "cuda", "directml"):
-        _prepare_device = _raw_device.strip().lower()
-    from tagger_engine.providers import (
-        prepare_failure_reason as _prepare_failure_reason_fn,
-    )
-    from tagger_engine.providers import prepare_runtime as _prepare_runtime
-    from tagger_engine.providers import (
-        record_prepare_failure as _record_prepare_failure,
-    )
-    from tagger_engine.providers import set_default_base_dir as _set_default_base_dir
-
-    _set_default_base_dir(lambda: _WRITABLE_BASE_DIR)
-    _prepare_runtime(_WRITABLE_BASE_DIR, device=_prepare_device)
-    _PREPARE_FAILURE_REASON = _prepare_failure_reason_fn()
-except Exception as _prepare_error:  # noqa: BLE001 - 起動は止めない（CPUへ落ちる）
-    _PREPARE_FAILURE_REASON = f"prepare_runtime unavailable: {_prepare_error!r}"
+if _RESTART_WAIT_FAILED is not None:
+    _PREPARE_FAILURE_REASON = _RESTART_WAIT_FAILED
     with contextlib.suppress(Exception):
+        from tagger_engine.providers import (
+            record_prepare_failure as _record_prepare_failure,
+        )
         _record_prepare_failure(_PREPARE_FAILURE_REASON)
-    if sys.stderr is not None:
-        print(f"prepare_runtime unavailable: {_prepare_error!r}", file=sys.stderr)
+else:
+    try:
+        import configparser as _configparser
+
+        from constants import WRITABLE_BASE_DIR as _WRITABLE_BASE_DIR
+
+        _prepare_device = "auto"
+        _raw_device = "auto"
+        try:
+            _cp = _configparser.ConfigParser()
+            if _cp.read(_WRITABLE_BASE_DIR / "config.ini", encoding="utf-8"):
+                _raw_device = _cp.get("Behavior", "onnx_device", fallback="auto")
+        except (OSError, _configparser.Error):
+            _raw_device = "auto"
+        if _raw_device.strip().lower() in ("auto", "cpu", "cuda", "directml"):
+            _prepare_device = _raw_device.strip().lower()
+        from tagger_engine.providers import (
+            prepare_failure_reason as _prepare_failure_reason_fn,
+        )
+        from tagger_engine.providers import prepare_runtime as _prepare_runtime
+        from tagger_engine.providers import (
+            record_prepare_failure as _record_prepare_failure,
+        )
+        from tagger_engine.providers import (
+            set_default_base_dir as _set_default_base_dir,
+        )
+
+        _set_default_base_dir(lambda: _WRITABLE_BASE_DIR)
+        _PREPARE_RUNTIME_OK = bool(_prepare_runtime(_WRITABLE_BASE_DIR, device=_prepare_device))
+        _PREPARE_FAILURE_REASON = _prepare_failure_reason_fn()
+    except Exception as _prepare_error:  # noqa: BLE001 - 起動は止めない（CPUへ落ちる）
+        _PREPARE_FAILURE_REASON = f"prepare_runtime unavailable: {_prepare_error!r}"
+        with contextlib.suppress(Exception):
+            _record_prepare_failure(_PREPARE_FAILURE_REASON)
+        if sys.stderr is not None:
+            print(f"prepare_runtime unavailable: {_prepare_error!r}", file=sys.stderr)
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
@@ -123,8 +151,33 @@ def apply_dark_palette(app: QApplication) -> None:
     app.setPalette(p)
 
 
+def _report_restart_startup(window) -> None:
+    """Show manual restart guidance if the one-shot restart did not finish setup."""
+    with contextlib.suppress(Exception):
+        from utils import write_debug_log
+        if _RESTART_LAUNCH:
+            write_debug_log(
+                f"restart startup: old_pid={_RESTART_OLD_PID} "
+                f"wait={'timeout' if _RESTART_WAIT_FAILED else 'ok'} "
+                f"prepare_ok={_PREPARE_RUNTIME_OK} reason={_PREPARE_FAILURE_REASON!r}")
+    if _RESTART_WAIT_FAILED:
+        from PySide6.QtWidgets import QMessageBox
+        QMessageBox.warning(
+            window, window.locale_manager.get_string("Gpu", "Prompt_Title"),
+            window.locale_manager.get_string("Gpu", "Restart_Timeout_Manual"))
+        return
+    if _RESTART_LAUNCH and (
+            not _PREPARE_RUNTIME_OK or not _PRELOAD_GPU_OK or _PREPARE_FAILURE_REASON):
+        from PySide6.QtWidgets import QMessageBox
+        reason = _PREPARE_FAILURE_REASON or "GPU runtime preparation failed"
+        QMessageBox.warning(
+            window, window.locale_manager.get_string("Gpu", "Prompt_Title"),
+            window.locale_manager.get_string("Gpu", "Restart_Still_Unavailable", reason=reason))
+
+
 def main():
     """main entry point."""
+    global _PRELOAD_GPU_OK
     # 未捕捉例外が黙って消える問題への対処。windowed ビルド（console=False）では
     # sys.stderr/sys.stdout が None になり、既定の sys.excepthook は何も出力しない
     # まま GUI だけが動き続ける。QApplication 生成より前に一番最初にインストールし、
@@ -139,7 +192,7 @@ def main():
     try:
         from tagger_engine.providers import preload_gpu_dlls
 
-        preload_gpu_dlls()
+        _PRELOAD_GPU_OK = bool(preload_gpu_dlls())
     except Exception as exc:
         # preload_gpu_dlls() itself already catches and logs its own failures, so
         # reaching here means something outside that (e.g. the `from tagger_engine.providers
@@ -200,6 +253,7 @@ def main():
 
     window = MainWindow(startup_settings=startup_settings)
     window.show()
+    _report_restart_startup(window)
 
     sys.exit(app.exec())
 

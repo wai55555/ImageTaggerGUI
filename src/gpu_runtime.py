@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from tagger_engine.providers import _ORT_DEFAULT as _ORT_SENTINEL
 from tagger_engine.providers import _backup_usable, capi_dir, gpu_runtime_dir
@@ -70,6 +71,18 @@ def component_spec_path(resource_dir: Path | None = None) -> Path:
     return Path(resource_dir) / COMPONENT_SPEC_NAME
 
 
+def _is_https_url(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    parsed = urlparse(value)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+
+
+def _is_allowed_component_name(value: Any) -> bool:
+    """Downloaded components are DLLs or Python native extensions only."""
+    return isinstance(value, str) and value.lower().endswith((".dll", ".pyd"))
+
+
 def _is_pinned_sha256(value: Any) -> bool:
     """64 桁 hex の SHA-256 か。プレースホルダ（"TODO..."）や欠落は False。
 
@@ -103,11 +116,19 @@ def load_component_spec(resource_dir: Path | None = None) -> dict | None:
     _dml0_has = isinstance(_dml0, dict) and bool(_dml0.get("direct") or _dml0.get("wheels"))
     if not (direct or wheels) and not _dml0_has:
         return None
-    if not all(isinstance(e, dict) and e.get("name") and e.get("url") and _is_pinned_sha256(e.get("sha256"))
+    if not all(isinstance(e, dict) and e.get("name")
+               and _is_allowed_component_name(e.get("name"))
+               and _is_https_url(e.get("url"))
+               and _is_pinned_sha256(e.get("sha256"))
                for e in direct):
         return None
-    if not all(isinstance(e, dict) and e.get("url") and _is_pinned_sha256(e.get("sha256"))
+    if not all(isinstance(e, dict) and _is_https_url(e.get("url"))
+               and _is_pinned_sha256(e.get("sha256"))
                and isinstance(e.get("members"), list) and e["members"]
+               and all(isinstance(m, dict)
+                       and _is_allowed_component_name(
+                           m.get("name") or _basename(m.get("arcname")))
+                       for m in e["members"])
                for e in wheels):
         return None
     # onnx_providers._read_ready_files() version-locks gpu_runtime/ against the
@@ -124,11 +145,19 @@ def load_component_spec(resource_dir: Path | None = None) -> dict | None:
         d_wheels = directml.get("wheels", [])
         if not isinstance(d_direct, list) or not isinstance(d_wheels, list) or not (d_direct or d_wheels):
             return None
-        if not all(isinstance(e, dict) and e.get("name") and e.get("url") and _is_pinned_sha256(e.get("sha256"))
+        if not all(isinstance(e, dict) and e.get("name")
+                   and _is_allowed_component_name(e.get("name"))
+                   and _is_https_url(e.get("url"))
+                   and _is_pinned_sha256(e.get("sha256"))
                    for e in d_direct):
             return None
-        if not all(isinstance(e, dict) and e.get("url") and _is_pinned_sha256(e.get("sha256"))
+        if not all(isinstance(e, dict) and _is_https_url(e.get("url"))
+                   and _is_pinned_sha256(e.get("sha256"))
                    and isinstance(e.get("members"), list) and e["members"]
+                   and all(isinstance(m, dict)
+                           and _is_allowed_component_name(
+                               m.get("name") or _basename(m.get("arcname")))
+                           for m in e["members"])
                    for e in d_wheels):
             return None
     return data
@@ -520,6 +549,10 @@ class GpuRuntimeInstaller:
             raise GpuRuntimeError("'direct' entry needs name and url")
         if not _is_safe_filename(name):
             raise GpuRuntimeError(f"unsafe direct name {name!r}")
+        if not _is_allowed_component_name(name):
+            raise GpuRuntimeError(f"direct entry is not a DLL/pyd: {name!r}")
+        if not _is_https_url(url):
+            raise GpuRuntimeError(f"direct entry requires HTTPS: {url!r}")
         location = item.get("location", "gpu_runtime")
         if location not in ("gpu_runtime", "capi"):
             raise GpuRuntimeError(f"unknown location {location!r}")
@@ -546,6 +579,8 @@ class GpuRuntimeInstaller:
                 raise GpuRuntimeError("wheel member needs arcname")
             if not _is_safe_filename(out_name):
                 raise GpuRuntimeError(f"unsafe member name {out_name!r}")
+            if not _is_allowed_component_name(out_name):
+                raise GpuRuntimeError(f"wheel member is not a DLL/pyd: {out_name!r}")
             location = member.get("location", "gpu_runtime")
             if location not in ("gpu_runtime", "capi"):
                 raise GpuRuntimeError(f"unknown member location {location!r}")
@@ -560,6 +595,8 @@ class GpuRuntimeInstaller:
         members = item.get("members")
         if not url or not isinstance(members, list) or not members:
             raise GpuRuntimeError("'wheels' entry needs url and members[]")
+        if not _is_https_url(url):
+            raise GpuRuntimeError(f"wheels entry requires HTTPS: {url!r}")
         parsed = self._parse_wheel_members(members)
 
         # Resume: _download() below already skips the network entirely when the

@@ -3,11 +3,13 @@ main_window.py から切り出した。判定と状態管理だけを持ち、�
 MainWindow 側の薄い委譲（@Slot）を経由する（挙動は変えない）。"""
 from __future__ import annotations
 
+import os
 import webbrowser
 from datetime import datetime, timedelta, timezone
 
 from PySide6.QtCore import Qt
 
+import app_restart
 import constants
 from utils import write_debug_log
 from workers import GpuRuntimeDownloadWorker, UpdateCheckWorker
@@ -351,8 +353,44 @@ class StartupPrompts:
             return  # already logged via Download_Cancelling / Worker_Stopped
         title = self.mw.locale_manager.get_string("Gpu", "Prompt_Title")
         if ok:
-            _ui("QMessageBox").information(self.mw, title,
-                                   self.mw.locale_manager.get_string("Gpu", "Download_Done_Restart"))
+            if app_restart.is_restart_launch():
+                write_debug_log(
+                    "GPU restart: already restarted once; showing manual guide "
+                    f"(old_pid={os.getpid()})")
+                _ui("QMessageBox").information(
+                    self.mw, title,
+                    self.mw.locale_manager.get_string("Gpu", "Restart_Manual_Guide"))
+                return
+            box = _ui("QMessageBox")(self.mw)
+            box.setIcon(_ui("QMessageBox").Icon.Information)
+            box.setWindowTitle(title)
+            box.setText(self.mw.locale_manager.get_string(
+                "Gpu", "Download_Done_Restart_Choice"))
+            restart_btn = box.addButton(
+                self.mw.locale_manager.get_string("Gpu", "Restart_Now"),
+                _ui("QMessageBox").ButtonRole.AcceptRole)
+            later_btn = box.addButton(
+                self.mw.locale_manager.get_string("Gpu", "Restart_Later"),
+                _ui("QMessageBox").ButtonRole.RejectRole)
+            box.setDefaultButton(later_btn)
+            box.exec()
+            if box.clickedButton() is restart_btn:
+                old_pid = os.getpid()
+                child_pid, result = app_restart.launch_restart(old_pid=old_pid)
+                write_debug_log(
+                    "GPU restart after download: reason=gpu-components-installed "
+                    f"old_pid={old_pid} result={result}")
+                if child_pid is not None:
+                    self.mw.close()
+                else:
+                    _ui("QMessageBox").warning(
+                        self.mw, title,
+                        self.mw.locale_manager.get_string(
+                            "Gpu", "Restart_Failed_Manual"))
+            else:
+                write_debug_log(
+                    "GPU restart after download: reason=gpu-components-installed "
+                    f"old_pid={os.getpid()} result=deferred")
         else:
             _ui("QMessageBox").warning(self.mw, title,
                                 self.mw.locale_manager.get_string("Gpu", "Download_Failed"))
