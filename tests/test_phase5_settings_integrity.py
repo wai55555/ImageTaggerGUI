@@ -405,3 +405,30 @@ def test_existing_key_warning_does_not_claim_a_save():
 
     source = Path(api_key_dialog.__file__).read_text(encoding="utf-8")
     assert "ApiKey_Model_Warning_Existing" in source
+
+
+def test_programmatic_slider_sync_preserves_sub_cent_defaults(monkeypatch, tmp_path):
+    app, window, _ = _make_window(monkeypatch, tmp_path)
+    saved: list[int] = []
+    monkeypatch.setattr(window, "save_current_config", lambda: saved.append(1) or True)
+    try:
+        window.settings.thresholds.general = 0.492
+        window.settings.thresholds.character = 0.799
+        window.settings.thresholds.touched = ""
+        window._sync_settings_sliders()
+        app.processEvents()
+        assert window.settings.thresholds.general == 0.492
+        assert window.settings.thresholds.character == 0.799
+        assert window.settings.thresholds.touched == ""
+        assert saved == []
+
+        slider, _label = window._sliders["thresholds_general"]
+        slider.setValue(slider.value() + 1)
+        app.processEvents()
+        assert window.settings.thresholds.general == pytest.approx(slider.value() / 100.0)
+        assert "general" in window.settings.thresholds.touched
+        if window._settings_binding._config_save_timer is not None:
+            window._settings_binding._config_save_timer.stop()
+    finally:
+        window.close()
+        app.processEvents()

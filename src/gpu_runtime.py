@@ -76,14 +76,25 @@ def _is_https_url(value: Any) -> bool:
         return False
     try:
         parsed = urlparse(value)
+        hostname = parsed.hostname
     except ValueError:
         return False
-    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc) and bool(hostname)
 
 
 def _is_allowed_component_name(value: Any) -> bool:
     """Downloaded components are DLLs or Python native extensions only."""
     return isinstance(value, str) and value.lower().endswith((".dll", ".pyd"))
+
+
+def _is_valid_wheel_member(member: Any) -> bool:
+    """A wheel member needs a string arcname and a DLL/pyd output name."""
+    if not isinstance(member, dict):
+        return False
+    arcname = member.get("arcname")
+    if not isinstance(arcname, str) or not arcname:
+        return False
+    return _is_allowed_component_name(member.get("name") or _basename(arcname))
 
 
 def _is_pinned_sha256(value: Any) -> bool:
@@ -128,10 +139,7 @@ def load_component_spec(resource_dir: Path | None = None) -> dict | None:
     if not all(isinstance(e, dict) and _is_https_url(e.get("url"))
                and _is_pinned_sha256(e.get("sha256"))
                and isinstance(e.get("members"), list) and e["members"]
-               and all(isinstance(m, dict)
-                       and _is_allowed_component_name(
-                           m.get("name") or _basename(m.get("arcname")))
-                       for m in e["members"])
+               and all(_is_valid_wheel_member(m) for m in e["members"])
                for e in wheels):
         return None
     # onnx_providers._read_ready_files() version-locks gpu_runtime/ against the
@@ -157,10 +165,7 @@ def load_component_spec(resource_dir: Path | None = None) -> dict | None:
         if not all(isinstance(e, dict) and _is_https_url(e.get("url"))
                    and _is_pinned_sha256(e.get("sha256"))
                    and isinstance(e.get("members"), list) and e["members"]
-                   and all(isinstance(m, dict)
-                           and _is_allowed_component_name(
-                               m.get("name") or _basename(m.get("arcname")))
-                           for m in e["members"])
+                   and all(_is_valid_wheel_member(m) for m in e["members"])
                    for e in d_wheels):
             return None
     return data

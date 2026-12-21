@@ -717,3 +717,36 @@ def test_spec_and_installer_reject_non_string_arcname(tmp_path):
         {"arcname": 7, "name": "cudnn64_9.dll"}]
     assert _installer(tmp_path).install(bad_install) is False
     _assert_not_ready(tmp_path)
+
+
+def test_spec_rejects_https_url_without_hostname(tmp_path):
+    for bad_url in ("https://:443/a.dll", "https://@/a.dll"):
+        assert GR._is_https_url(bad_url) is False
+        spec = _spec()
+        spec["direct"][0]["url"] = bad_url
+        (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(spec), encoding="utf-8")
+        assert GR.load_component_spec(tmp_path) is None
+        spec = _spec()
+        spec["wheels"][0]["url"] = bad_url
+        (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(spec), encoding="utf-8")
+        assert GR.load_component_spec(tmp_path) is None
+    assert GR._is_https_url("https://[::1]/a.dll") is True
+
+
+def test_spec_rejects_non_string_arcname_even_with_name(tmp_path):
+    spec = _spec()
+    spec["wheels"][0]["members"] = [
+        {"arcname": 7, "name": "cudnn64_9.dll"}]
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(spec), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    dml = _spec()
+    dml["direct"] = []
+    dml["wheels"] = []
+    dml["directml"] = {"direct": [], "wheels": [{
+        "url": "https://host/cudnn.whl",
+        "sha256": "a" * 64,
+        "members": [{"arcname": 7, "name": "cudnn64_9.dll"}],
+    }]}
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(dml), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
