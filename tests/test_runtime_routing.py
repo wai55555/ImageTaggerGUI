@@ -205,7 +205,8 @@ def test_prompt_kind_for_device():
     # 明示directmlは列挙に依らず提案する。
     assert prov.prompt_kind_for_device("directml", None, has_nvidia=False) == "directml"
     assert prov.prompt_kind_for_device("auto", [0x1002], has_nvidia=False) == "directml"
-    assert prov.prompt_kind_for_device("auto", None, has_nvidia=False) is None
+    assert prov.prompt_kind_for_device("auto", None, has_nvidia=False) == "directml"
+    assert prov.prompt_kind_for_device("auto", [], has_nvidia=False) == "directml"
     assert prov.prompt_kind_for_device("auto", [0x10DE], has_nvidia=False) == "cuda"
     assert prov.prompt_kind_for_device("auto", None, has_nvidia=True) == "cuda"
 

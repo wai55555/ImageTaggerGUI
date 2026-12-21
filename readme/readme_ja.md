@@ -57,7 +57,7 @@ PixAI Tagger v0.9は13,461タグ、v1.0は30,877タグに対応しています�
 ### 2. パワフルな自動タグ付け
 - **ONNX Runtime**: CPUでの推論にも対応しています。処理速度はモデルやハードウェアによって異なります。
 - **モデル自動ダウンロード**: 選択したモデルと必要なメタデータを、設定された配布元からボタン一つでダウンロードできます。面倒な手作業は不要です。
-- **GPU対応（CUDA / DirectML・任意）**: NVIDIA GPU では CUDA、AMD/Intel などの非 NVIDIA GPU では DirectML を提案します。`onnx_device=auto` で NVIDIA 検出と GPU ベンダー列挙が両方失敗した場合は、起動時の GPU ダウンロード提案を表示しません。一方、`onnx_device=directml` を明示指定すればベンダー証拠がなくても DirectML の提案を表示できます。起動時の確認ダイアログからGPUコンポーネントを一度ダウンロードし、アプリを再起動するとGPU推論を利用できます（CUDAは実測RTX 4070で約28倍高速）。切り替えは`config.ini`の`[Behavior] onnx_device`（`auto`／`cpu`／`cuda`／`directml`）。選択したGPUプロバイダーでセッション作成に失敗した場合はCPUへフォールバックし、理由をログに表示します。ダウンロードしない場合や対応GPUがない場合も従来どおりCPUで動作します。キャプション（Florence-2）は量子化モデルの都合で常にCPUです。
+- **GPU対応（CUDA / DirectML・任意）**: NVIDIA GPU では CUDA、AMD/Intel などの非 NVIDIA GPU では DirectML を提案します。`onnx_device=auto` で NVIDIA 検出と GPU ベンダー列挙が両方失敗した場合も、DirectML を提案します（ベンダー列挙の証拠が得られない場合を含む）。`onnx_device=directml` の明示指定でも DirectML の提案を表示します。`onnx_device=cpu` またはプロンプトを「次回から聞かない」にすると表示しません。起動時の確認ダイアログからGPUコンポーネントを一度ダウンロードし、アプリを再起動するとGPU推論を利用できます（CUDAは実測RTX 4070で約28倍高速）。切り替えは`config.ini`の`[Behavior] onnx_device`（`auto`／`cpu`／`cuda`／`directml`）。選択したGPUプロバイダーでセッション作成に失敗した場合はCPUへフォールバックし、理由をログに表示します。ダウンロードしない場合や対応GPUがない場合も従来どおりCPUで動作します。キャプション（Florence-2）は量子化モデルの都合で常にCPUです。
 
 ### 3. 柔軟で高度なタグ編集
 - **個別編集**:

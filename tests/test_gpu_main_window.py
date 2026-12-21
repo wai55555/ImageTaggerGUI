@@ -380,7 +380,8 @@ def test_gpu_checkbox_visible_and_checked_reflects_onnx_device(monkeypatch, tmp_
 
 
 def test_gpu_checkbox_toggle_writes_onnx_device_and_saves(monkeypatch, tmp_path):
-    """Toggling the checkbox after construction must write cuda/cpu to
+    """Toggling the checkbox after construction must write the routed GPU kind
+    (directml when auto has no vendor evidence) or cpu to
     settings.behavior.onnx_device and persist it - this is what actually switches
     the execution provider for the *next* tagging run (no app restart needed,
     unlike the initial GPU-component download).
@@ -399,7 +400,7 @@ def test_gpu_checkbox_toggle_writes_onnx_device_and_saves(monkeypatch, tmp_path)
     monkeypatch.setattr(w, "save_current_config", lambda: saved.append(True))
 
     w.use_gpu_check.setChecked(True)
-    assert w.settings.behavior.onnx_device == "cuda"
+    assert w.settings.behavior.onnx_device == "directml"
     assert saved == [True]
 
     w.use_gpu_check.setChecked(False)

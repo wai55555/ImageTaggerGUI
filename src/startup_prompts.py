@@ -84,10 +84,6 @@ class StartupPrompts:
             else:
                 if onnx_providers.gpu_runtime_ready(provider_name="DmlExecutionProvider"):
                     return  # components already installed
-                if beh.onnx_device != "directml":
-                    _vendor_ids = onnx_providers.enumerate_gpu_vendor_ids()
-                    if not _vendor_ids:
-                        return  # GPUアダプタの証拠なし（列挙失敗含む）-> 提案しない
             # dismissed suppresses the prompt, except when a partly-installed gpu_runtime/
             # is sitting there broken (crashed download etc.) - offer to repair it once.
             # 種別ごとに判定する: 他種別が正常でもその種別が未導入なだけなら壊れていないし、
