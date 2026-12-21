@@ -662,3 +662,58 @@ def test_install_rejects_non_https_or_non_dll_direct_entry(tmp_path):
     bad_name["direct"][0]["name"] = "helper.exe"
     assert _installer(tmp_path).install(bad_name) is False
     _assert_not_ready(tmp_path)
+
+
+def test_spec_unparseable_url_returns_none(tmp_path):
+    assert GR._is_https_url("https://[host/a.dll") is False
+    base = _spec()
+    bad = json.loads(json.dumps(base))
+    bad["direct"][0]["url"] = "https://[host/a.dll"
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(bad), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    bad = json.loads(json.dumps(base))
+    bad["wheels"][0]["url"] = "https://[host/a.whl"
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(bad), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    dml = json.loads(json.dumps(base))
+    dml["direct"] = []
+    dml["wheels"] = []
+    dml["directml"] = {"direct": base["direct"], "wheels": base["wheels"]}
+    dml["directml"]["direct"][0]["url"] = "https://[host/a.dll"
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(dml), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+
+def test_spec_and_installer_reject_non_string_arcname(tmp_path):
+    assert GR._basename(7) == ""
+    base = _spec()
+    bad = json.loads(json.dumps(base))
+    bad["wheels"][0]["members"] = [{"arcname": 7}]
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(bad), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    dml = json.loads(json.dumps(base))
+    dml["direct"] = []
+    dml["wheels"] = []
+    dml["directml"] = {"direct": [], "wheels": [{
+        "url": base["wheels"][0]["url"],
+        "sha256": base["wheels"][0]["sha256"],
+        "members": [{"arcname": 7}],
+    }]}
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(dml), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    with pytest.raises(GR.GpuRuntimeError):
+        GR.GpuRuntimeInstaller._parse_wheel_members(
+            [{"arcname": 7, "name": "cudnn64_9.dll"}])
+    assert GR.GpuRuntimeInstaller._parse_wheel_members(
+        [{"arcname": "nvidia/cudnn/bin/cudnn64_9.dll"}]
+    ) == [("nvidia/cudnn/bin/cudnn64_9.dll", "cudnn64_9.dll", "gpu_runtime")]
+
+    bad_install = json.loads(json.dumps(base))
+    bad_install["wheels"][0]["members"] = [
+        {"arcname": 7, "name": "cudnn64_9.dll"}]
+    assert _installer(tmp_path).install(bad_install) is False
+    _assert_not_ready(tmp_path)

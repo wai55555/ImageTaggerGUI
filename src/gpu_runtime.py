@@ -74,7 +74,10 @@ def component_spec_path(resource_dir: Path | None = None) -> Path:
 def _is_https_url(value: Any) -> bool:
     if not isinstance(value, str):
         return False
-    parsed = urlparse(value)
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return False
     return parsed.scheme.lower() == "https" and bool(parsed.netloc)
 
 
@@ -574,8 +577,10 @@ class GpuRuntimeInstaller:
             if not isinstance(member, dict):
                 raise GpuRuntimeError("invalid wheel member")
             arcname = member.get("arcname")
-            out_name = member.get("name") or (_basename(arcname) if arcname else None)
-            if not arcname or not out_name:
+            if not isinstance(arcname, str) or not arcname:
+                raise GpuRuntimeError("wheel member needs string arcname")
+            out_name = member.get("name") or _basename(arcname)
+            if not out_name:
                 raise GpuRuntimeError("wheel member needs arcname")
             if not _is_safe_filename(out_name):
                 raise GpuRuntimeError(f"unsafe member name {out_name!r}")
@@ -776,7 +781,7 @@ def _is_safe_filename(name: Any) -> bool:
 
 
 def _basename(url: str | None) -> str:
-    if not url:
+    if not isinstance(url, str) or not url:
         return ""
     return url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
 
