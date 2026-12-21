@@ -13,4 +13,4 @@ keyring==25.5.0
 pytest>=7
 
 # Engine extracted as a standalone package, tag-pinned (CPU provider).
-tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0
+tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.1
