@@ -50,7 +50,7 @@
   "ui": {
     "supports_character_tag": true,
     "supports_threshold_slider": true,
-    "default_threshold": 0.5,
+    "default_threshold": 0.55,
     "categories": [
       "general",
       "character",

@@ -25,6 +25,38 @@ PixAI Tagger v0.9は13,461タグ、v1.0は30,877タグに対応しています�
 3.  中の `ImageTaggerGUI.exe` を実行します。
 4.  v1.7.0 以前から更新する場合は、同じフォルダに上書き展開すれば `config.ini`・モデル・GPU コンポーネント・保存済み API キーはそのまま使えます。旧 `pixai_tagger_gui.exe` は削除して構いません。
 
+### 手動配置モデル
+`model_config.json` に `manual_download` が設定されたモデルはアプリから自動ダウンロードされません。必要なファイルを `ImageTaggerGUI.exe` の隣の `models/<モデルフォルダ>/` に手動で配置するまで、モデル選択肢には表示されません。配置後にアプリを再起動してください。現在の例:
+- OppaiOracle X1.1: `models/oppaioracle_x1_1/` に `model.onnx` と `selected_tags.csv` を配置
+- Mexes版 PixAI Tagger v1.0 FP16 動的バッチ: `models/pixai-tagger-v1.0-mexes-fp16/` に `model_fp16.onnx` と `config.json` を配置
+- cl_tagger v2 01a: マニフェスト記載のファイルを `models/cl_tagger_v2_01a/` に配置
+
+未ダウンロードや手動配布モデルを一覧に出さず、失敗を繰り返さないための意図的な挙動です。
+
+### モデルを追加する
+
+同梱されていない tagger モデルも、コードの変更やビルドなしに追加できます。`ImageTaggerGUI.exe` の隣の `models/` の直下にフォルダを作り、`model_config.json` とモデルファイル一式を置いてアプリを再起動すると、モデル選択肢に表示されます（同梱の表示順リストの後ろに、ほかの未登録モデルと共に model_id 順で並びます）。
+
+```
+models/<フォルダ名>/
+    model_config.json
+    model.onnx          （または network.files に書いた単一の .onnx ファイル名）
+    selected_tags.csv   （または tags_csv.file_name で指定したタグファイル）
+```
+
+書き方は、同梱モデルの `models/<既存モデル>/model_config.json` のうち似たものをコピーして書き換えるのが確実です。主な項目:
+
+- `model_id`: 一意な識別子（省略時はフォルダ名。`pixai-tagger-v0.9` は予約済みで使えません）
+- `model_name`: 選択肢に表示される名前
+- `network.files`: 必要なファイル名と配布 URL の対応。自動ダウンロードの URL は https の Hugging Face（`huggingface.co` / `*.hf.co`）のみ受け付けます。それ以外の配布元や手元にあるファイルを使う場合は `manual_download: true` にしてファイルを手動で配置してください（前節「手動配置モデル」と同じ扱いで、ファイルが揃うまで選択肢に出ません）
+- `inference`: 入力サイズ・レイアウト（`nchw`/`nhwc`）・チャンネル順・正規化・出力名・活性化（`sigmoid`/`none`）など前処理と後処理の宣言
+- `tags_csv.format`: タグファイルの形式。`pixai6col` / `simple3col` / `wd4col` / `idx_json` / `pixai_v1_config` / `camie_metadata_json` に対応しています
+- `ui.categories` と `ui.default_thresholds`: モデルが出力するカテゴリ（`general` / `character` / `copyright` / `style` / `artist` / `meta` / `rating` / `model` / `quality` / `year`）と推奨しきい値。ここに書かれていないカテゴリのタグは出力されません
+
+前処理・出力形式・タグファイル形式が上記の宣言で表現できないモデルは追加できません（エンジン側の対応が要ります）。各項目の詳細と制約は [tagger_engine の README](https://github.com/wai55555/tagger_engine#adding-a-tagger-model) を参照してください。
+
+追加したモデルが選択肢に出ない場合は、フォルダが `models/` の直下にあるか、`model_config.json` のファイル名と JSON の書式（UTF-8、BOM なし）が正しいか、`model_id` が既存モデルと重複していないか、`manual_download` の場合は必要なファイルがすべて揃っているかを確認してください。読み込みをスキップした理由は、デバッグログを有効にした場合だけ `debug_log.txt` に記録されます。確認するには `config.ini` の `[Debug]` で `debug_log = True` に変更してアプリを再起動し、そのあと `debug_log.txt` を確認してください。自分で追加したフォルダは、アプリを上書き更新しても消えません。
+
 ## 使い方 (How to Use)
 画像をWクリックしてホイールやドラッグすれば大体OK、直感的操作で動かせます。
 3x3表示時でも画像Wクリックとホイールとドラッグは有効です。ctrl+ホイールで画像を前後します。
@@ -49,7 +81,7 @@ PixAI Tagger v0.9は13,461タグ、v1.0は30,877タグに対応しています�
 ### 2. パワフルな自動タグ付け
 - **ONNX Runtime**: CPUでの推論にも対応しています。処理速度はモデルやハードウェアによって異なります。
 - **モデル自動ダウンロード**: 選択したモデルと必要なメタデータを、設定された配布元からボタン一つでダウンロードできます。面倒な手作業は不要です。
-- **GPU対応（NVIDIA・任意）**: NVIDIA GPUがあると、起動時の確認ダイアログからGPUコンポーネント（2GB前後）を一度ダウンロードし、アプリを再起動すればtaggerをCUDAで実行できます（実測RTX 4070で約28倍高速）。ダウンロードしなくても、また非NVIDIA環境でも、従来どおりCPUで動作します。キャプション（Florence-2）は量子化モデルの都合でCPUのままです。切り替えは`config.ini`の`[Behavior] onnx_device`（`auto`／`cpu`／`cuda`）。
+- **GPU対応（CUDA / DirectML・任意）**: NVIDIA GPU では CUDA、AMD/Intel などの非 NVIDIA GPU では DirectML を提案します。`onnx_device=auto` で NVIDIA 検出と GPU ベンダー列挙が両方失敗した場合も、DirectML を提案します（ベンダー列挙の証拠が得られない場合を含む）。`onnx_device=directml` の明示指定でも DirectML の提案を表示します。`onnx_device=cpu` またはプロンプトを「次回から聞かない」にすると表示しません。起動時の確認ダイアログからGPUコンポーネントを一度ダウンロードし、アプリを再起動するとGPU推論を利用できます（CUDAは実測RTX 4070で約28倍高速）。切り替えは`config.ini`の`[Behavior] onnx_device`（`auto`／`cpu`／`cuda`／`directml`）。選択したGPUプロバイダーでセッション作成に失敗した場合はCPUへフォールバックし、理由をログに表示します。ダウンロードしない場合や対応GPUがない場合も従来どおりCPUで動作します。キャプション（Florence-2）は量子化モデルの都合で常にCPUです。
 
 ### 3. 柔軟で高度なタグ編集
 - **個別編集**:
@@ -79,8 +111,6 @@ PixAI Tagger v0.9は13,461タグ、v1.0は30,877タグに対応しています�
 
 
 ## ~~実装予定 (To Be Released)~~
-- ~~GPU利用（onnxruntime-directml、AMD/Intel等の汎用GPU向け）~~
-  → NVIDIA向け`onnxruntime-gpu`（CUDA）で実装（上記「GPU対応」参照）。directmlとCUDAは排他関係のため、両対応には別ビルドが必要になり見送り。
 - ~~バッチ処理対応による高速化~~
   → ONNX Runtimeではオーバーヘッドが発生し、バッチ処理による高速化効果は得られなかった。
 
@@ -91,5 +121,5 @@ PixAI Tagger v0.9は13,461タグ、v1.0は30,877タグに対応しています�
 ## 謝辞 (Acknowledgements)
 
 - このツールは [PixAI](https://pixai.art/) 様によってトレーニングされた素晴らしいタグ付けモデルを利用しています。Pixai Taggerが公開されていなければ、このアプリケーションは生まれませんでした。心から感謝申し上げます。本プロジェクトは PixAI Tagger の GUI（PixAI Tagger ONNX GUI）として始まりました。対応モデルが増えたため ImageTaggerGUI に改名しましたが、出発点が PixAI Tagger であることに変わりはありません。
-- PixAI Tagger v0.9のONNXモデルは [deepghs](https://huggingface.co/deepghs/pixai-tagger-v0.9-onnx) 様、v1.0のONNX変換版は [nocturna](https://huggingface.co/nocturna/pixai-tagger-v1.0-onnx) 様が公開したものを利用しています。ありがとうございます。
+- PixAI Tagger v0.9のONNXモデルは [deepghs](https://huggingface.co/deepghs/pixai-tagger-v0.9-onnx) 様、v1.0のONNX変換版は [nocturna](https://huggingface.co/nocturna/pixai-tagger-v1.0-onnx) 様、FP16動的バッチ版のONNXエクスポートは [Mexes](https://huggingface.co/Mexes/pixai-tagger-v1.0-onnx-fp32-fp16-int8) 様が公開したものを利用しています。ありがとうございます。
 - 追加対応しているモデルとその ONNX を公開してくださっている作者の皆さまにも感謝します。 [SmilingWolf](https://huggingface.co/SmilingWolf)（WD tagger系）、[Misaka41Z](https://huggingface.co/Misaka41Z/wd-eva02-tagger-2026-canary-onnx-v2)（wd-eva02 2026 Canary ONNX）、[Camais03](https://huggingface.co/Camais03/camie-tagger-v2)（camie-tagger v2）、[cella110n](https://huggingface.co/cella110n/cl_tagger)（cl_tagger）、[KaraKaraWitch](https://huggingface.co/KaraKaraWitch/haruka-tagger)（Haruka Tagger）、[Grio43](https://huggingface.co/Grio43/OppaiOracle)（OppaiOracle）、および Florence-2（Microsoft）の ONNX 一式を公開する [onnx-community](https://huggingface.co/onnx-community/Florence-2-base-ft) の各氏。各モデルのライセンスは配布元に従います。

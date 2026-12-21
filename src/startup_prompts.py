@@ -3,11 +3,13 @@ main_window.py から切り出した。判定と状態管理だけを持ち、�
 MainWindow 側の薄い委譲（@Slot）を経由する（挙動は変えない）。"""
 from __future__ import annotations
 
+import os
 import webbrowser
 from datetime import datetime, timedelta, timezone
 
 from PySide6.QtCore import Qt
 
+import app_restart
 import constants
 from utils import write_debug_log
 from workers import GpuRuntimeDownloadWorker, UpdateCheckWorker
@@ -47,10 +49,11 @@ class StartupPrompts:
         修復のために 1 度だけ尋ねる。
 
         `CUDAExecutionProvider` は onnxruntime-gpu にコンパイルされているという静的な
-        事実でしかなく、実機に NVIDIA GPU があるかは見ていない。なので
-        `prompt_kind_for_device` が nvidia-smi とベンダー列挙の証拠を一本化して
-        種別を決め、AMD/Intel/GPU 無し環境に無意味な約1.8GBの提案をしない
-        （cubic review, PR #21）。
+        事実でしかなく、実機に NVIDIA GPU があるかは見ていない。種別判定は
+        `prompt_kind_for_device` に一本化し、明示指定はその種別、auto は NVIDIA
+        実機確認を優先して、証拠がない場合（列挙失敗・空を含む）は実行時 route の
+        既定と同様に DirectML を提案する。`onnx_device=cpu` と dismissed のときは
+        提案しない（dismissed でも壊れた gpu_runtime/ の修復プロンプトは 1 度だけ出す）。
         """
         beh = self.mw.settings.behavior
         if beh.onnx_device == "cpu":
@@ -82,10 +85,6 @@ class StartupPrompts:
             else:
                 if onnx_providers.gpu_runtime_ready(provider_name="DmlExecutionProvider"):
                     return  # components already installed
-                if beh.onnx_device != "directml":
-                    _vendor_ids = onnx_providers.enumerate_gpu_vendor_ids()
-                    if not _vendor_ids:
-                        return  # GPUアダプタの証拠なし（列挙失敗含む）-> 提案しない
             # dismissed suppresses the prompt, except when a partly-installed gpu_runtime/
             # is sitting there broken (crashed download etc.) - offer to repair it once.
             # 種別ごとに判定する: 他種別が正常でもその種別が未導入なだけなら壊れていないし、
@@ -351,8 +350,44 @@ class StartupPrompts:
             return  # already logged via Download_Cancelling / Worker_Stopped
         title = self.mw.locale_manager.get_string("Gpu", "Prompt_Title")
         if ok:
-            _ui("QMessageBox").information(self.mw, title,
-                                   self.mw.locale_manager.get_string("Gpu", "Download_Done_Restart"))
+            if app_restart.is_restart_launch():
+                write_debug_log(
+                    "GPU restart: already restarted once; showing manual guide "
+                    f"(old_pid={os.getpid()})")
+                _ui("QMessageBox").information(
+                    self.mw, title,
+                    self.mw.locale_manager.get_string("Gpu", "Restart_Manual_Guide"))
+                return
+            box = _ui("QMessageBox")(self.mw)
+            box.setIcon(_ui("QMessageBox").Icon.Information)
+            box.setWindowTitle(title)
+            box.setText(self.mw.locale_manager.get_string(
+                "Gpu", "Download_Done_Restart_Choice"))
+            restart_btn = box.addButton(
+                self.mw.locale_manager.get_string("Gpu", "Restart_Now"),
+                _ui("QMessageBox").ButtonRole.AcceptRole)
+            later_btn = box.addButton(
+                self.mw.locale_manager.get_string("Gpu", "Restart_Later"),
+                _ui("QMessageBox").ButtonRole.RejectRole)
+            box.setDefaultButton(later_btn)
+            box.exec()
+            if box.clickedButton() is restart_btn:
+                old_pid = os.getpid()
+                child_pid, result = app_restart.launch_restart(old_pid=old_pid)
+                write_debug_log(
+                    "GPU restart after download: reason=gpu-components-installed "
+                    f"old_pid={old_pid} result={result}")
+                if child_pid is not None:
+                    self.mw.close()
+                else:
+                    _ui("QMessageBox").warning(
+                        self.mw, title,
+                        self.mw.locale_manager.get_string(
+                            "Gpu", "Restart_Failed_Manual"))
+            else:
+                write_debug_log(
+                    "GPU restart after download: reason=gpu-components-installed "
+                    f"old_pid={os.getpid()} result=deferred")
         else:
             _ui("QMessageBox").warning(self.mw, title,
                                 self.mw.locale_manager.get_string("Gpu", "Download_Failed"))

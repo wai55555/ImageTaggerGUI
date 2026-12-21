@@ -149,7 +149,7 @@ def test_every_bundled_model_config_passes_validation():
                 assert isinstance(categories, list) and categories, config_path
                 assert all(category in known_categories
                            for category in categories), (config_path, categories)
-    assert empty_url_models == {"oppaioracle_x1_1"}
+    assert empty_url_models == {"oppaioracle_x1_1", "pixai-tagger-v1.0-mexes-fp16"}
     assert checked_keys > 0
 
 

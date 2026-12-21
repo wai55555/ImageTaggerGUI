@@ -84,13 +84,13 @@ def _spec(prov_sha=None, whl_sha=None):
         "ort_version": "1.23.1",
         "direct": [{
             "name": "onnxruntime_providers_cuda.dll",
-            "url": "http://host/prov.dll",
+            "url": "https://host/prov.dll",
             "sha256": _sha(PROV_BYTES) if prov_sha is None else prov_sha,
             "bytes": len(PROV_BYTES),
             "location": "capi",
         }],
         "wheels": [{
-            "url": "http://host/nvidia_cudnn_cu12-9.0.0-py3-none-win_amd64.whl",
+            "url": "https://host/nvidia_cudnn_cu12-9.0.0-py3-none-win_amd64.whl",
             "sha256": _sha(WHEEL_BYTES) if whl_sha is None else whl_sha,
             "bytes": len(WHEEL_BYTES),
             "members": [{"arcname": "nvidia/cudnn/bin/cudnn64_9.dll", "name": "cudnn64_9.dll"}],
@@ -99,8 +99,8 @@ def _spec(prov_sha=None, whl_sha=None):
 
 
 _URLS = {
-    "http://host/prov.dll": PROV_BYTES,
-    "http://host/nvidia_cudnn_cu12-9.0.0-py3-none-win_amd64.whl": WHEEL_BYTES,
+    "https://host/prov.dll": PROV_BYTES,
+    "https://host/nvidia_cudnn_cu12-9.0.0-py3-none-win_amd64.whl": WHEEL_BYTES,
 }
 
 
@@ -309,7 +309,7 @@ def test_install_retry_after_failure_resumes_download(tmp_path):
     request instead of re-fetching bytes already on disk (cubic/CodeRabbit never
     flagged this - restores intent dropped from docs/260910_gpu_acceleration_options.md
     during implementation, per user request)."""
-    prov_url = "http://host/prov.dll"
+    prov_url = "https://host/prov.dll"
     flaky = _FlakyThenResumableResp(PROV_BYTES, break_at=len(PROV_BYTES) // 2)
 
     def http(url, **kw):
@@ -366,7 +366,7 @@ def test_download_promotes_complete_part_on_416(tmp_path):
 
     inst.http_get = http_416
     bumped = []
-    inst._download("http://host/prov.dll", dest, stop=lambda: False, bump=bumped.append)
+    inst._download("https://host/prov.dll", dest, stop=lambda: False, bump=bumped.append)
 
     assert dest.read_bytes() == PROV_BYTES
     assert not part.exists()
@@ -384,7 +384,7 @@ def test_fetch_wheel_skips_network_when_whl_already_downloaded(tmp_path):
 
     inst = _installer(tmp_path, http=boom)
     inst._staging.mkdir(parents=True, exist_ok=True)
-    whl_name = GR._basename("http://host/nvidia_cudnn_cu12-9.0.0-py3-none-win_amd64.whl")
+    whl_name = GR._basename("https://host/nvidia_cudnn_cu12-9.0.0-py3-none-win_amd64.whl")
     (inst._staging / whl_name).write_bytes(WHEEL_BYTES)
 
     item = _spec()["wheels"][0]
@@ -637,3 +637,116 @@ def test_ready_files_form_all_present(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_spec_requires_https_and_dll_or_pyd_components(tmp_path):
+    for mutate in (
+        lambda s: s["direct"][0].__setitem__("url", "http://host/prov.dll"),
+        lambda s: s["direct"][0].__setitem__("name", "helper.exe"),
+        lambda s: s["wheels"][0].__setitem__("url", "http://host/w.whl"),
+        lambda s: s["wheels"][0]["members"][0].__setitem__("name", "helper.exe"),
+    ):
+        spec = _spec()
+        mutate(spec)
+        (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(spec), encoding="utf-8")
+        assert GR.load_component_spec(tmp_path) is None
+
+
+def test_install_rejects_non_https_or_non_dll_direct_entry(tmp_path):
+    bad_url = _spec()
+    bad_url["direct"][0]["url"] = "http://host/prov.dll"
+    assert _installer(tmp_path).install(bad_url) is False
+    _assert_not_ready(tmp_path)
+
+    bad_name = _spec()
+    bad_name["direct"][0]["name"] = "helper.exe"
+    assert _installer(tmp_path).install(bad_name) is False
+    _assert_not_ready(tmp_path)
+
+
+def test_spec_unparseable_url_returns_none(tmp_path):
+    assert GR._is_https_url("https://[host/a.dll") is False
+    base = _spec()
+    bad = json.loads(json.dumps(base))
+    bad["direct"][0]["url"] = "https://[host/a.dll"
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(bad), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    bad = json.loads(json.dumps(base))
+    bad["wheels"][0]["url"] = "https://[host/a.whl"
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(bad), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    dml = json.loads(json.dumps(base))
+    dml["direct"] = []
+    dml["wheels"] = []
+    dml["directml"] = {"direct": base["direct"], "wheels": base["wheels"]}
+    dml["directml"]["direct"][0]["url"] = "https://[host/a.dll"
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(dml), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+
+def test_spec_and_installer_reject_non_string_arcname(tmp_path):
+    assert GR._basename(7) == ""
+    base = _spec()
+    bad = json.loads(json.dumps(base))
+    bad["wheels"][0]["members"] = [{"arcname": 7}]
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(bad), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    dml = json.loads(json.dumps(base))
+    dml["direct"] = []
+    dml["wheels"] = []
+    dml["directml"] = {"direct": [], "wheels": [{
+        "url": base["wheels"][0]["url"],
+        "sha256": base["wheels"][0]["sha256"],
+        "members": [{"arcname": 7}],
+    }]}
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(dml), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    with pytest.raises(GR.GpuRuntimeError):
+        GR.GpuRuntimeInstaller._parse_wheel_members(
+            [{"arcname": 7, "name": "cudnn64_9.dll"}])
+    assert GR.GpuRuntimeInstaller._parse_wheel_members(
+        [{"arcname": "nvidia/cudnn/bin/cudnn64_9.dll"}]
+    ) == [("nvidia/cudnn/bin/cudnn64_9.dll", "cudnn64_9.dll", "gpu_runtime")]
+
+    bad_install = json.loads(json.dumps(base))
+    bad_install["wheels"][0]["members"] = [
+        {"arcname": 7, "name": "cudnn64_9.dll"}]
+    assert _installer(tmp_path).install(bad_install) is False
+    _assert_not_ready(tmp_path)
+
+
+def test_spec_rejects_https_url_without_hostname(tmp_path):
+    for bad_url in ("https://:443/a.dll", "https://@/a.dll"):
+        assert GR._is_https_url(bad_url) is False
+        spec = _spec()
+        spec["direct"][0]["url"] = bad_url
+        (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(spec), encoding="utf-8")
+        assert GR.load_component_spec(tmp_path) is None
+        spec = _spec()
+        spec["wheels"][0]["url"] = bad_url
+        (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(spec), encoding="utf-8")
+        assert GR.load_component_spec(tmp_path) is None
+    assert GR._is_https_url("https://[::1]/a.dll") is True
+
+
+def test_spec_rejects_non_string_arcname_even_with_name(tmp_path):
+    spec = _spec()
+    spec["wheels"][0]["members"] = [
+        {"arcname": 7, "name": "cudnn64_9.dll"}]
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(spec), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None
+
+    dml = _spec()
+    dml["direct"] = []
+    dml["wheels"] = []
+    dml["directml"] = {"direct": [], "wheels": [{
+        "url": "https://host/cudnn.whl",
+        "sha256": "a" * 64,
+        "members": [{"arcname": 7, "name": "cudnn64_9.dll"}],
+    }]}
+    (tmp_path / GR.COMPONENT_SPEC_NAME).write_text(json.dumps(dml), encoding="utf-8")
+    assert GR.load_component_spec(tmp_path) is None

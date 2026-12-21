@@ -70,6 +70,10 @@ class SettingsBinding:
             self.mw._sliders[f"{section.lower()}_{key}"] = (slider, value_label)
 
             def update_value(value: int, k: str = key, s: Any = settings_section, res: float = resolution, v_label: QLabel = value_label, is_flt: bool = is_float):
+                if self.mw._suppress_slider_touch:
+                    # Programmatic display sync must not write the rounded slider
+                    # value back over a higher-precision model default.
+                    return
                 real_val = value / res
                 v_label.setText(f"{real_val:.2f}" if is_flt else str(int(real_val)))
                 setattr(s, k, real_val if is_flt else int(real_val))
@@ -110,7 +114,11 @@ class SettingsBinding:
                 value = getattr(getattr(self.mw.settings, section_name), cat)
                 is_float = section_name == 'thresholds'
                 res = 100.0 if is_float else 1.0
-                slider.setValue(int(round(value * res)))
+                was_blocked = slider.blockSignals(True)
+                try:
+                    slider.setValue(int(round(value * res)))
+                finally:
+                    slider.blockSignals(was_blocked)
                 value_label.setText(f"{value:.2f}" if is_float else str(int(value)))
         finally:
             self.mw._suppress_slider_touch = False

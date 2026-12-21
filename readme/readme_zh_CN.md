@@ -23,6 +23,38 @@ PixAI Tagger v0.9 支持 13,461 个标签，v1.0 支持 30,877 个标签。在�
 3.  运行其中的 `ImageTaggerGUI.exe`。
 4.  如果您从 v1.7.0 或更早版本更新：将文件解压到同一文件夹即可，`config.ini`、模型、GPU 组件和已保存的 API 密钥都会保留。旧的 `pixai_tagger_gui.exe` 可以删除。
 
+### 手动放置的模型 (Manually placed models)
+在 `model_config.json` 中标记为 `manual_download` 的模型不会由应用自动下载。在这些模型所需的全部文件放置到 `ImageTaggerGUI.exe` 同级的 `models/<模型文件夹>/` 之前，它们会故意隐藏，不出现在模型下拉列表中；放置完成后请重启应用。目前的示例：
+- OppaiOracle X1.1：将 `model.onnx` 和 `selected_tags.csv` 放入 `models/oppaioracle_x1_1/`。
+- Mexes PixAI Tagger v1.0 FP16 dynamic batch：将 `model_fp16.onnx` 和 `config.json` 放入 `models/pixai-tagger-v1.0-mexes-fp16/`。
+- cl_tagger v2 01a：将其清单中的文件放入 `models/cl_tagger_v2_01a/`。
+
+这是有意为之：避免未下载完整或手动分发的模型出现在列表中，从而每次运行都失败。
+
+### 添加自己的模型 (Adding your own model)
+
+即使是没有随应用捆绑的 tagger 模型，也无需修改代码或重新构建即可添加。在 `ImageTaggerGUI.exe` 同级的 `models/` 下直接新建文件夹，放入 `model_config.json` 和模型文件后重启应用，模型就会出现在模型下拉列表中（位于内置显示顺序列表之后，与其他未注册模型一起按 `model_id` 排序）。
+
+```
+models/<文件夹名>/
+    model_config.json
+    model.onnx          （或在 network.files 中声明的单个 .onnx 文件名）
+    selected_tags.csv   （或由 tags_csv.file_name 指定的标签文件）
+```
+
+编写配置最可靠的方法是复制相似的内置模型中的 `models/<现有模型>/model_config.json` 并修改。主要字段：
+
+- `model_id`：唯一标识符（省略时使用文件夹名；`pixai-tagger-v0.9` 为保留值，不能使用）
+- `model_name`：显示在下拉列表中的名称
+- `network.files`：所需文件名及其下载 URL。自动下载只接受 Hugging Face 上的 https URL（`huggingface.co` / `*.hf.co`）。如果文件来自其他来源或您已有文件，请设置 `manual_download: true` 并手动放置文件（处理方式与上一节“手动放置的模型”相同：在所需文件全部就位之前，模型不会显示）
+- `inference`：预处理和后处理声明——输入尺寸、布局（`nchw`/`nhwc`）、通道顺序、归一化、输出名称、激活函数（`sigmoid`/`none`）等
+- `tags_csv.format`：标签文件格式。支持 `pixai6col`、`simple3col`、`wd4col`、`idx_json`、`pixai_v1_config`、`camie_metadata_json`
+- `ui.categories` 和 `ui.default_thresholds`：模型输出的类别（`general` / `character` / `copyright` / `style` / `artist` / `meta` / `rating` / `model` / `quality` / `year`）及其推荐阈值。未在此列出的类别中的标签不会被输出
+
+若模型的预处理、输出形式或标签文件格式无法通过这些声明表达，则无法添加（需要引擎侧支持）。完整字段说明和限制请参阅 [tagger_engine README](https://github.com/wai55555/tagger_engine#adding-a-tagger-model)。
+
+如果添加的模型没有出现在下拉列表中，请检查文件夹是否直接位于 `models/` 下、`model_config.json` 文件名是否正确且为合法 JSON（UTF-8，无 BOM）、`model_id` 是否与现有模型重复，以及对于 `manual_download` 模型，所需文件是否全部存在。跳过配置的原因仅在启用调试日志时才会记录到 `debug_log.txt` 中。如需查看，请在 `config.ini` 的 `[Debug]` 下设置 `debug_log = True`，重启应用后查看 `debug_log.txt`。您自行添加的文件夹在将更新解压覆盖到同一文件夹时会被保留。
+
 ## 如何使用 (How to Use)
 双击图像并使用滚轮或拖动来移动它。可以进行直观的操作。
 在显示 3x3 时，双击、滚轮和拖动也有效。Ctrl+滚轮可以前后移动图像。

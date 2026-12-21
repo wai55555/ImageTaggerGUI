@@ -42,7 +42,7 @@
   "ui": {
     "supports_character_tag": true,
     "supports_threshold_slider": true,
-    "default_threshold": 0.61,
+    "default_threshold": 0.492,
     "categories": [
       "general",
       "character",
