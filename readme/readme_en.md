@@ -53,7 +53,7 @@ The reliable way to write the config is to copy `models/<existing-model>/model_c
 
 A model whose preprocessing, output form, or tag file format cannot be expressed with these declarations cannot be added (it would need engine-side support). See the [tagger_engine README](https://github.com/wai55555/tagger_engine#adding-a-tagger-model) for the full field reference and constraints.
 
-If an added model does not appear in the dropdown, check that the folder sits directly under `models/`, that `model_config.json` is named exactly that and is valid JSON (UTF-8, no BOM), that `model_id` does not duplicate an existing model, and — for `manual_download` — that every required file is present. The reason a config was skipped is recorded in `debug_log.txt`. Folders you add yourself are kept when you update the app by extracting over the same folder.
+If an added model does not appear in the dropdown, check that the folder sits directly under `models/`, that `model_config.json` is named exactly that and is valid JSON (UTF-8, no BOM), that `model_id` does not duplicate an existing model, and — for `manual_download` — that every required file is present. The reason a config was skipped is recorded in `debug_log.txt` only when debug logging is enabled; to check it, set `debug_log = True` under `[Debug]` in `config.ini`, restart the app, and then look at `debug_log.txt`. Folders you add yourself are kept when you update the app by extracting over the same folder.
 
 ## How to Use
 Double-click an image and use the wheel or drag to move it around. Intuitive operation is possible.

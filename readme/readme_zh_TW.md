@@ -53,7 +53,7 @@ models/<資料夾名稱>/
 
 若模型的預處理、輸出形式或標籤檔案格式無法透過這些宣告表達，則無法新增（需要引擎端支援）。完整欄位說明與限制請參閱 [tagger_engine README](https://github.com/wai55555/tagger_engine#adding-a-tagger-model)。
 
-如果新增的模型沒有出現在下拉列表中，請檢查資料夾是否直接位於 `models/` 下、`model_config.json` 檔案名稱是否正確且為合法 JSON（UTF-8，無 BOM）、`model_id` 是否與現有模型重複，以及對於 `manual_download` 模型，所需檔案是否全部存在。略過設定的原因會記錄在 `debug_log.txt` 中。您自行新增的資料夾在將更新解壓縮覆蓋到同一資料夾時會被保留。
+如果新增的模型沒有出現在下拉列表中，請檢查資料夾是否直接位於 `models/` 下、`model_config.json` 檔案名稱是否正確且為合法 JSON（UTF-8，無 BOM）、`model_id` 是否與現有模型重複，以及對於 `manual_download` 模型，所需檔案是否全部存在。略過設定的原因僅在啟用除錯日誌時才會記錄到 `debug_log.txt` 中。如需查看，請在 `config.ini` 的 `[Debug]` 下設定 `debug_log = True`，重新啟動應用程式後查看 `debug_log.txt`。您自行新增的資料夾在將更新解壓縮覆蓋到同一資料夾時會被保留。
 
 ## 如何使用 (How to Use)
 雙擊圖像並使用滾輪或拖動來移動它。可以進行直觀的操作。

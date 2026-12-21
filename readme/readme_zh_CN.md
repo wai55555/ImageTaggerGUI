@@ -53,7 +53,7 @@ models/<文件夹名>/
 
 若模型的预处理、输出形式或标签文件格式无法通过这些声明表达，则无法添加（需要引擎侧支持）。完整字段说明和限制请参阅 [tagger_engine README](https://github.com/wai55555/tagger_engine#adding-a-tagger-model)。
 
-如果添加的模型没有出现在下拉列表中，请检查文件夹是否直接位于 `models/` 下、`model_config.json` 文件名是否正确且为合法 JSON（UTF-8，无 BOM）、`model_id` 是否与现有模型重复，以及对于 `manual_download` 模型，所需文件是否全部存在。跳过配置的原因会记录在 `debug_log.txt` 中。您自行添加的文件夹在将更新解压覆盖到同一文件夹时会被保留。
+如果添加的模型没有出现在下拉列表中，请检查文件夹是否直接位于 `models/` 下、`model_config.json` 文件名是否正确且为合法 JSON（UTF-8，无 BOM）、`model_id` 是否与现有模型重复，以及对于 `manual_download` 模型，所需文件是否全部存在。跳过配置的原因仅在启用调试日志时才会记录到 `debug_log.txt` 中。如需查看，请在 `config.ini` 的 `[Debug]` 下设置 `debug_log = True`，重启应用后查看 `debug_log.txt`。您自行添加的文件夹在将更新解压覆盖到同一文件夹时会被保留。
 
 ## 如何使用 (How to Use)
 双击图像并使用滚轮或拖动来移动它。可以进行直观的操作。
