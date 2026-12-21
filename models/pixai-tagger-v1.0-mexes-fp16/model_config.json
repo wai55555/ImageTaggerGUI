@@ -6,11 +6,11 @@
   "source": "ONNX conversion by Mexes of pixai-labs/pixai-tagger-v1.0 (FP16, dynamic batch)",
   "network": {
     "files": {
-      "model_fp16.onnx": "https://huggingface.co/Mexes/pixai-tagger-v1.0-onnx-fp32-fp16-int8/resolve/main/model_fp16.onnx",
-      "config.json": "https://huggingface.co/nocturna/pixai-tagger-v1.0-onnx/resolve/main/config.json"
+      "model_fp16.onnx": "",
+      "config.json": ""
     },
     "hash_verified_file": "model_fp16.onnx",
-    "_note": "model_fp16.onnx is the Mexes FP16 export with dynamic batch. config.json reuses the existing pixai-tagger-v1.0 tag metadata because tags and categories match exactly; shared PixAI v1.0 translation assets are reused by the app."
+    "_note": "Manual placement model: put model_fp16.onnx (from Hugging Face Mexes/pixai-tagger-v1.0-onnx-fp32-fp16-int8) and config.json (reuse the existing pixai-tagger-v1.0 tag metadata) into models/pixai-tagger-v1.0-mexes-fp16/. manual_download hides the entry from the picker until both files are present and disables automatic downloading. inference.max_batch caps batches at gpu=4/cpu=1; the pipeline halves the batch on inference failure, and these limits can be changed by editing this config."
   },
   "inference": {
     "input_size": 1008,
@@ -42,7 +42,7 @@
     "output_name": "prediction",
     "output_activation": "none",
     "max_batch": {
-      "gpu": 2,
+      "gpu": 4,
       "cpu": 1
     }
   },
@@ -78,5 +78,6 @@
       "meta": 15,
       "rating": 4
     }
-  }
+  },
+  "manual_download": true
 }

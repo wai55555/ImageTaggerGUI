@@ -25,12 +25,14 @@ def test_mexes_option_config_and_batch_cap():
     cfg = _config(MEXES_ID)
     current = _config(CURRENT_ID)
     assert cfg["model_id"] != CURRENT_ID
+    assert cfg["manual_download"] is True
     assert cfg["inference"]["resampling"] == "bicubic"
-    assert cfg["network"]["files"]["model_fp16.onnx"] == (
-        "https://huggingface.co/Mexes/"
-        "pixai-tagger-v1.0-onnx-fp32-fp16-int8/resolve/main/model_fp16.onnx")
+    assert cfg["network"]["files"] == {"model_fp16.onnx": "", "config.json": ""}
     assert cfg["network"]["hash_verified_file"] == "model_fp16.onnx"
-    assert "config.json" in cfg["network"]["files"]
+    note = cfg["network"]["_note"]
+    assert "models/pixai-tagger-v1.0-mexes-fp16/" in note
+    assert "Mexes/pixai-tagger-v1.0-onnx-fp32-fp16-int8" in note
+    assert "max_batch" in note
     assert cfg["tags_csv"] == current["tags_csv"]
     assert cfg["ui"] == current["ui"]
     assert cfg["inference"]["output_name"] == "prediction"
@@ -38,7 +40,7 @@ def test_mexes_option_config_and_batch_cap():
     built = engine_core.build_inference_config(cfg)
     assert built.unsupported_reason is None
     caps = dict(built.max_batch)
-    assert caps == {"gpu": 2, "cpu": 1}
+    assert caps == {"gpu": 4, "cpu": 1}
     gpu_auto = engine_core.resolve_batch_workers(
         provider_class="gpu", input_size=1008, batch_setting=0,
         workers_setting=0, logical_cores=20, max_batch=caps["gpu"])
@@ -48,8 +50,8 @@ def test_mexes_option_config_and_batch_cap():
     cpu_auto = engine_core.resolve_batch_workers(
         provider_class="cpu", input_size=1008, batch_setting=0,
         workers_setting=0, logical_cores=20, max_batch=caps["cpu"])
-    assert gpu_auto[0] <= 2
-    assert gpu_explicit[0] == 2
+    assert gpu_auto[0] == 4
+    assert gpu_explicit[0] == 4
     assert cpu_auto[0] == 1
 
 
@@ -79,7 +81,6 @@ def test_mexes_option_keeps_existing_display_order():
     ids = [entry.model_id for entry in discover_models(
         constants.model_roots(), constants.pixai_model_dir())]
     assert ids[0] == CURRENT_ID
-    assert MEXES_ID in ids
     existing_order = [
         "pixai-tagger-v1.0",
         "pixai-tagger-v0.9",
@@ -92,4 +93,32 @@ def test_mexes_option_keeps_existing_display_order():
         "florence2_base_ft",
     ]
     assert [model_id for model_id in ids if model_id in existing_order] == existing_order
-    assert ids.index(MEXES_ID) > ids.index("florence2_base_ft")
+
+
+def test_mexes_manual_download_gate(monkeypatch, tmp_path):
+    import json
+
+    user_root = tmp_path / "models"
+    resource_root = tmp_path / "resource_models"
+    model_dir = user_root / MEXES_ID
+    model_dir.mkdir(parents=True)
+    resource_root.mkdir()
+    monkeypatch.setattr(constants, "MODELS_DIR", user_root)
+    monkeypatch.setattr(constants, "MODELS_RESOURCE_DIR", resource_root)
+    monkeypatch.setattr(constants, "MODEL_PATH", user_root / "pixai-tagger-v0.9" / "model.onnx")
+    (model_dir / "model_config.json").write_text(
+        json.dumps(_config(MEXES_ID)), encoding="utf-8")
+
+    ids = [entry.model_id for entry in discover_models(
+        constants.model_roots(), constants.pixai_model_dir())]
+    assert MEXES_ID not in ids
+
+    (model_dir / "model_fp16.onnx").write_bytes(b"x")
+    ids = [entry.model_id for entry in discover_models(
+        constants.model_roots(), constants.pixai_model_dir())]
+    assert MEXES_ID not in ids
+
+    (model_dir / "config.json").write_bytes(b"{}")
+    ids = [entry.model_id for entry in discover_models(
+        constants.model_roots(), constants.pixai_model_dir())]
+    assert MEXES_ID in ids
