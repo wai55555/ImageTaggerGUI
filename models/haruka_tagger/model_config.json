@@ -32,8 +32,15 @@
   "ui": {
     "supports_character_tag": true,
     "supports_threshold_slider": true,
-    "default_threshold": 0.5,
     "categories": ["general", "character", "copyright", "artist", "year", "rating"],
+    "default_thresholds": {
+      "general": 0.35,
+      "character": 0.35,
+      "copyright": 0.35,
+      "artist": 0.25,
+      "year": 0.25,
+      "rating": 0.5
+    },
     "_note": "default_limits is intentionally omitted: the shared fallback limits apply (general 55, character 1, others 0), matching other multi-category manifests without default_limits; users can raise per-category output limits in the UI."
   }
 }
