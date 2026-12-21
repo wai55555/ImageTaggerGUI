@@ -33,6 +33,30 @@ PixAI Tagger v0.9は13,461タグ、v1.0は30,877タグに対応しています�
 
 未ダウンロードや手動配布モデルを一覧に出さず、失敗を繰り返さないための意図的な挙動です。
 
+### モデルを追加する
+
+同梱されていない tagger モデルも、コードの変更やビルドなしに追加できます。`ImageTaggerGUI.exe` の隣の `models/` の直下にフォルダを作り、`model_config.json` とモデルファイル一式を置いてアプリを再起動すると、モデル選択肢に表示されます（同梱の表示順リストの後ろに、ほかの未登録モデルと共に model_id 順で並びます）。
+
+```
+models/<フォルダ名>/
+    model_config.json
+    model.onnx          （または network.files に書いた単一の .onnx ファイル名）
+    selected_tags.csv   （または tags_csv.file_name で指定したタグファイル）
+```
+
+書き方は、同梱モデルの `models/<既存モデル>/model_config.json` のうち似たものをコピーして書き換えるのが確実です。主な項目:
+
+- `model_id`: 一意な識別子（省略時はフォルダ名。`pixai-tagger-v0.9` は予約済みで使えません）
+- `model_name`: 選択肢に表示される名前
+- `network.files`: 必要なファイル名と配布 URL の対応。自動ダウンロードの URL は https の Hugging Face（`huggingface.co` / `*.hf.co`）のみ受け付けます。それ以外の配布元や手元にあるファイルを使う場合は `manual_download: true` にしてファイルを手動で配置してください（前節「手動配置モデル」と同じ扱いで、ファイルが揃うまで選択肢に出ません）
+- `inference`: 入力サイズ・レイアウト（`nchw`/`nhwc`）・チャンネル順・正規化・出力名・活性化（`sigmoid`/`none`）など前処理と後処理の宣言
+- `tags_csv.format`: タグファイルの形式。`pixai6col` / `simple3col` / `wd4col` / `idx_json` / `pixai_v1_config` / `camie_metadata_json` に対応しています
+- `ui.categories` と `ui.default_thresholds`: モデルが出力するカテゴリ（`general` / `character` / `copyright` / `style` / `artist` / `meta` / `rating` / `model` / `quality` / `year`）と推奨しきい値。ここに書かれていないカテゴリのタグは出力されません
+
+前処理・出力形式・タグファイル形式が上記の宣言で表現できないモデルは追加できません（エンジン側の対応が要ります）。各項目の詳細と制約は [tagger_engine の README](https://github.com/wai55555/tagger_engine#adding-a-tagger-model) を参照してください。
+
+追加したモデルが選択肢に出ない場合は、フォルダが `models/` の直下にあるか、`model_config.json` のファイル名と JSON の書式（UTF-8、BOM なし）が正しいか、`model_id` が既存モデルと重複していないか、`manual_download` の場合は必要なファイルがすべて揃っているかを確認してください。読み込みをスキップした理由は `debug_log.txt` に記録されます。自分で追加したフォルダは、アプリを上書き更新しても消えません。
+
 ## 使い方 (How to Use)
 画像をWクリックしてホイールやドラッグすれば大体OK、直感的操作で動かせます。
 3x3表示時でも画像Wクリックとホイールとドラッグは有効です。ctrl+ホイールで画像を前後します。

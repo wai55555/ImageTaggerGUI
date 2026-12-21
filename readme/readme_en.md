@@ -31,6 +31,30 @@ Models marked `manual_download` in their `model_config.json` are not downloaded 
 
 This is intentional: it keeps partially downloaded or manually distributed models out of the list instead of failing every run.
 
+### Adding your own model
+
+You can add a tagger model that is not bundled, without changing code or rebuilding the app. Create a folder directly under `models/` next to `ImageTaggerGUI.exe`, put `model_config.json` and the model files in it, and restart the app; the model then appears in the model dropdown (after the built-in display-order list, sorted by `model_id` among other unlisted models).
+
+```
+models/<folder>/
+    model_config.json
+    model.onnx          (or the single .onnx file name declared in network.files)
+    selected_tags.csv   (or the tag file named by tags_csv.file_name)
+```
+
+The reliable way to write the config is to copy `models/<existing-model>/model_config.json` from a similar bundled model and edit it. The main fields:
+
+- `model_id`: a unique identifier (defaults to the folder name; `pixai-tagger-v0.9` is reserved and cannot be used)
+- `model_name`: the name shown in the dropdown
+- `network.files`: the required file names and their download URLs. Automatic downloads only accept https URLs on Hugging Face (`huggingface.co` / `*.hf.co`). For files from elsewhere, or files you already have, set `manual_download: true` and place the files by hand (same handling as "Manually placed models" above: the model stays hidden until every required file is present)
+- `inference`: the preprocessing/postprocessing declaration — input size, layout (`nchw`/`nhwc`), channel order, normalization, output name, activation (`sigmoid`/`none`), and so on
+- `tags_csv.format`: the tag file format. Supported: `pixai6col`, `simple3col`, `wd4col`, `idx_json`, `pixai_v1_config`, `camie_metadata_json`
+- `ui.categories` and `ui.default_thresholds`: the categories the model emits (`general` / `character` / `copyright` / `style` / `artist` / `meta` / `rating` / `model` / `quality` / `year`) and their recommended thresholds. Tags in a category not listed here are not emitted
+
+A model whose preprocessing, output form, or tag file format cannot be expressed with these declarations cannot be added (it would need engine-side support). See the [tagger_engine README](https://github.com/wai55555/tagger_engine#adding-a-tagger-model) for the full field reference and constraints.
+
+If an added model does not appear in the dropdown, check that the folder sits directly under `models/`, that `model_config.json` is named exactly that and is valid JSON (UTF-8, no BOM), that `model_id` does not duplicate an existing model, and — for `manual_download` — that every required file is present. The reason a config was skipped is recorded in `debug_log.txt`. Folders you add yourself are kept when you update the app by extracting over the same folder.
+
 ## How to Use
 Double-click an image and use the wheel or drag to move it around. Intuitive operation is possible.
 Double-clicking, wheel, and dragging are also effective when displaying 3x3. Ctrl+wheel moves images back and forth.

@@ -23,6 +23,38 @@ PixAI Tagger v0.9 支援 13,461 個標籤，v1.0 支援 30,877 個標籤。在�
 3.  運行其中的 `ImageTaggerGUI.exe`。
 4.  如果您從 v1.7.0 或更早版本更新：將檔案解壓縮到同一資料夾即可，`config.ini`、模型、GPU 元件和已儲存的 API 金鑰都會保留。舊的 `pixai_tagger_gui.exe` 可以刪除。
 
+### 手動放置的模型 (Manually placed models)
+在 `model_config.json` 中標記為 `manual_download` 的模型不會由應用程式自動下載。在這些模型所需的全部檔案放置到 `ImageTaggerGUI.exe` 同級的 `models/<模型資料夾>/` 之前，它們會刻意隱藏，不出現在模型下拉列表中；放置完成後請重新啟動應用程式。目前的範例：
+- OppaiOracle X1.1：將 `model.onnx` 和 `selected_tags.csv` 放入 `models/oppaioracle_x1_1/`。
+- Mexes PixAI Tagger v1.0 FP16 dynamic batch：將 `model_fp16.onnx` 和 `config.json` 放入 `models/pixai-tagger-v1.0-mexes-fp16/`。
+- cl_tagger v2 01a：將其清單中的檔案放入 `models/cl_tagger_v2_01a/`。
+
+這是刻意設計：避免未下載完整或手動分發的模型出現在列表中，從而每次執行都失敗。
+
+### 新增自己的模型 (Adding your own model)
+
+即使是沒有隨應用程式捆綁的 tagger 模型，也無需修改程式碼或重新建置即可新增。在 `ImageTaggerGUI.exe` 同級的 `models/` 下直接建立資料夾，放入 `model_config.json` 和模型檔案後重新啟動應用程式，模型就會出現在模型下拉列表中（位於內建顯示順序清單之後，與其他未註冊模型一起依 `model_id` 排序）。
+
+```
+models/<資料夾名稱>/
+    model_config.json
+    model.onnx          （或在 network.files 中宣告的單一 .onnx 檔案名稱）
+    selected_tags.csv   （或由 tags_csv.file_name 指定的標籤檔案）
+```
+
+撰寫設定最可靠的方法是複製相似的內建模型中的 `models/<現有模型>/model_config.json` 並修改。主要欄位：
+
+- `model_id`：唯一識別碼（省略時使用資料夾名稱；`pixai-tagger-v0.9` 為保留值，不能使用）
+- `model_name`：顯示在下拉列表中的名稱
+- `network.files`：所需檔案名稱及其下載 URL。自動下載只接受 Hugging Face 上的 https URL（`huggingface.co` / `*.hf.co`）。如果檔案來自其他來源或您已有檔案，請設定 `manual_download: true` 並手動放置檔案（處理方式與上一節「手動放置的模型」相同：在所需檔案全部就位之前，模型不會顯示）
+- `inference`：預處理與後處理宣告——輸入尺寸、版面（`nchw`/`nhwc`）、通道順序、正規化、輸出名稱、啟用函式（`sigmoid`/`none`）等
+- `tags_csv.format`：標籤檔案格式。支援 `pixai6col`、`simple3col`、`wd4col`、`idx_json`、`pixai_v1_config`、`camie_metadata_json`
+- `ui.categories` 和 `ui.default_thresholds`：模型輸出的類別（`general` / `character` / `copyright` / `style` / `artist` / `meta` / `rating` / `model` / `quality` / `year`）及其建議閾值。未在此列出的類別中的標籤不會被輸出
+
+若模型的預處理、輸出形式或標籤檔案格式無法透過這些宣告表達，則無法新增（需要引擎端支援）。完整欄位說明與限制請參閱 [tagger_engine README](https://github.com/wai55555/tagger_engine#adding-a-tagger-model)。
+
+如果新增的模型沒有出現在下拉列表中，請檢查資料夾是否直接位於 `models/` 下、`model_config.json` 檔案名稱是否正確且為合法 JSON（UTF-8，無 BOM）、`model_id` 是否與現有模型重複，以及對於 `manual_download` 模型，所需檔案是否全部存在。略過設定的原因會記錄在 `debug_log.txt` 中。您自行新增的資料夾在將更新解壓縮覆蓋到同一資料夾時會被保留。
+
 ## 如何使用 (How to Use)
 雙擊圖像並使用滾輪或拖動來移動它。可以進行直觀的操作。
 在顯示 3x3 時，雙擊、滾輪和拖動也有效。Ctrl+滾輪可以前後移動圖像。
