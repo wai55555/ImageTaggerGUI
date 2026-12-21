@@ -1,0 +1,82 @@
+{
+  "model_id": "pixai-tagger-v1.0-mexes-fp16",
+  "model_name": "PixAI Tagger v1.0 (Mexes FP16, dynamic batch)",
+  "model_type": "tagger",
+  "license": "Apache-2.0",
+  "source": "ONNX conversion by Mexes of pixai-labs/pixai-tagger-v1.0 (FP16, dynamic batch)",
+  "network": {
+    "files": {
+      "model_fp16.onnx": "https://huggingface.co/Mexes/pixai-tagger-v1.0-onnx-fp32-fp16-int8/resolve/main/model_fp16.onnx",
+      "config.json": "https://huggingface.co/nocturna/pixai-tagger-v1.0-onnx/resolve/main/config.json"
+    },
+    "hash_verified_file": "model_fp16.onnx",
+    "_note": "model_fp16.onnx is the Mexes FP16 export with dynamic batch. config.json reuses the existing pixai-tagger-v1.0 tag metadata because tags and categories match exactly; shared PixAI v1.0 translation assets are reused by the app."
+  },
+  "inference": {
+    "input_size": 1008,
+    "layout": "nchw",
+    "channel_order": "rgb",
+    "rescale_to_unit": true,
+    "pad_color_rgb": [
+      0,
+      0,
+      0
+    ],
+    "resampling": "bicubic",
+    "alpha_background_rgb": [
+      255,
+      255,
+      255
+    ],
+    "normalize_mean": [
+      0.5,
+      0.5,
+      0.5
+    ],
+    "normalize_std": [
+      0.5,
+      0.5,
+      0.5
+    ],
+    "extra_inputs": [],
+    "output_name": "prediction",
+    "output_activation": "none",
+    "max_batch": {
+      "gpu": 2,
+      "cpu": 1
+    }
+  },
+  "tags_csv": {
+    "format": "pixai_v1_config",
+    "file_name": "config.json",
+    "default_category": "general"
+  },
+  "ui": {
+    "supports_character_tag": true,
+    "supports_threshold_slider": true,
+    "categories": [
+      "general",
+      "character",
+      "copyright",
+      "style",
+      "meta",
+      "rating"
+    ],
+    "default_thresholds": {
+      "general": 0.17,
+      "character": 0.27,
+      "copyright": 0.24,
+      "style": 0.15,
+      "meta": 0.17,
+      "rating": 0.41
+    },
+    "default_limits": {
+      "general": 55,
+      "character": 1,
+      "copyright": 25,
+      "style": 25,
+      "meta": 15,
+      "rating": 4
+    }
+  }
+}
