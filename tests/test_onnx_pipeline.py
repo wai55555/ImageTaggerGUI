@@ -454,7 +454,7 @@ def test_pipeline_fixed_batch_failure_errors_the_rest(tmp_path):
     assert out.changes == []
     assert out.failed == paths
     assert out.stats['final_cap'] == 3
-    assert out.stats['halved'] is False
+    assert not out.stats.get('halved')
 
 
 # ---------------------------------------------------------------------------

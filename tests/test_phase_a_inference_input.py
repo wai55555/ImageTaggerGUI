@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import csv
 import json
-import types
 from pathlib import Path
 
 import numpy as np
@@ -366,9 +365,8 @@ def test_req_a9_tagger_loop_keeps_alpha_until_inference(tmp_path):
 # --- REQ-A6: リサイズのクランプ -----------------------------------------------------
 
 def _prepare(images: list[np.ndarray], input_size: int = 448):
-    fake_self = types.SimpleNamespace(
-        inference_config=engine_core.InferenceConfig(input_size=input_size),
-    )
+    fake_self = object.__new__(engine_core.OnnxTagger)
+    fake_self.inference_config = engine_core.InferenceConfig(input_size=input_size)
     return engine_core.OnnxTagger.prepare_batch_from_rgb_np(fake_self, images)
 
 
@@ -383,9 +381,9 @@ def test_req_a6_normal_sizes_keep_the_previous_dimensions():
     for width, height in [(896, 448), (448, 224), (672, 336), (300, 300)]:
         ratio = min(448 / width, 448 / height)
         expected = (int(width * ratio), int(height * ratio))
-        mask_cfg = types.SimpleNamespace(
-            inference_config=engine_core.InferenceConfig(input_size=448, extra_inputs=("padding_mask",)),
-        )
+        mask_cfg = object.__new__(engine_core.OnnxTagger)
+        mask_cfg.inference_config = engine_core.InferenceConfig(
+            input_size=448, extra_inputs=("padding_mask",))
         _, extra = engine_core.OnnxTagger.prepare_batch_from_rgb_np(
             mask_cfg, [np.zeros((height, width, 3), dtype=np.uint8)],
         )
