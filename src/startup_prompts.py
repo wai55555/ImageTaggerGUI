@@ -49,10 +49,11 @@ class StartupPrompts:
         修復のために 1 度だけ尋ねる。
 
         `CUDAExecutionProvider` は onnxruntime-gpu にコンパイルされているという静的な
-        事実でしかなく、実機に NVIDIA GPU があるかは見ていない。なので
-        `prompt_kind_for_device` が nvidia-smi とベンダー列挙の証拠を一本化して
-        種別を決め、AMD/Intel/GPU 無し環境に無意味な約1.8GBの提案をしない
-        （cubic review, PR #21）。
+        事実でしかなく、実機に NVIDIA GPU があるかは見ていない。種別判定は
+        `prompt_kind_for_device` に一本化し、明示指定はその種別、auto は NVIDIA
+        実機確認を優先して、証拠がない場合（列挙失敗・空を含む）は実行時 route の
+        既定と同様に DirectML を提案する。`onnx_device=cpu` と dismissed のときは
+        提案しない（dismissed でも壊れた gpu_runtime/ の修復プロンプトは 1 度だけ出す）。
         """
         beh = self.mw.settings.behavior
         if beh.onnx_device == "cpu":
