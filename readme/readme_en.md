@@ -23,6 +23,14 @@ It features automatic image tagging, tag browsing, individual editing, and power
 3.  Run `ImageTaggerGUI.exe` inside.
 4.  Upgrading from v1.7.0 or earlier: extract over the same folder and your `config.ini`, models, GPU components and saved API keys carry over. The old `pixai_tagger_gui.exe` can be deleted.
 
+### Manually placed models
+Models marked `manual_download` in their `model_config.json` are not downloaded by the app. They deliberately stay hidden from the model dropdown until all required files are placed under `models/<model-folder>/` next to `ImageTaggerGUI.exe`; restart the app afterwards. Current examples:
+- OppaiOracle X1.1: place `model.onnx` and `selected_tags.csv` under `models/oppaioracle_x1_1/`.
+- Mexes PixAI Tagger v1.0 FP16 dynamic batch: place `model_fp16.onnx` and `config.json` under `models/pixai-tagger-v1.0-mexes-fp16/`.
+- cl_tagger v2 01a: place the files from its manifest under `models/cl_tagger_v2_01a/`.
+
+This is intentional: it keeps partially downloaded or manually distributed models out of the list instead of failing every run.
+
 ## How to Use
 Double-click an image and use the wheel or drag to move it around. Intuitive operation is possible.
 Double-clicking, wheel, and dragging are also effective when displaying 3x3. Ctrl+wheel moves images back and forth.
@@ -47,7 +55,7 @@ Double-clicking, wheel, and dragging are also effective when displaying 3x3. Ctr
 ### 2. Powerful Automatic Tagging
 -   **ONNX Runtime**: Supports CPU inference. Processing speed depends on the selected model and hardware.
 -   **Automatic Model Download**: Download the selected model and its required metadata from the configured source with one click. No tedious manual setup is required.
--   **GPU Acceleration (NVIDIA, optional)**: With an NVIDIA GPU, a one-time download of the GPU components (~2GB) from the startup prompt, followed by a restart, lets the tagger run on CUDA from then on (~28x faster, measured on an RTX 4070). Skip the download - or run on a non-NVIDIA machine - and it keeps working on the CPU exactly as before. Captioning (Florence-2) always runs on the CPU due to its quantized model. Toggle with `[Behavior] onnx_device` in `config.ini` (`auto` / `cpu` / `cuda`).
+-   **GPU Acceleration (CUDA / DirectML, optional)**: NVIDIA GPUs are offered CUDA, while AMD/Intel and other non-NVIDIA GPUs are offered DirectML; if NVIDIA detection and GPU vendor enumeration both fail, the app falls back to proposing DirectML. A one-time download of the GPU components from the startup prompt, followed by a restart, enables GPU inference (CUDA measured ~28x faster on an RTX 4070). Toggle with `[Behavior] onnx_device` in `config.ini` (`auto` / `cpu` / `cuda` / `directml`). If creating a session with the selected GPU provider fails, the app falls back to the CPU and shows the reason in the log. Skip the download - or run without a supported GPU - and it keeps working on the CPU; captioning (Florence-2) always runs on the CPU due to its quantized model.
 
 ### 3. Flexible and Advanced Tag Editing
 -   **Individual Editing**:
@@ -76,8 +84,6 @@ Double-clicking, wheel, and dragging are also effective when displaying 3x3. Ctr
 -   **Routes follow your selection**: Only enabled, authenticated routes you ordered are tried; provider billing and metered usage follow each service's terms. No route is treated as free. Detail level, sentence count, character-name policy and Markdown are adjustable, and captions combine with an existing `.txt` (prepend / append / overwrite) just like tagging output.
 
 ## ~~Planned~~
--   ~~GPU support (onnxruntime-directml, for AMD/Intel and other general-purpose GPUs)~~
-    → Implemented for NVIDIA instead, via `onnxruntime-gpu` (CUDA) - see "GPU Acceleration" above. DirectML and CUDA are mutually exclusive, so supporting both would need a separate build; shelved.
 -   ~~Batch processing for extra speed~~
     → ONNX Runtime's per-call overhead outweighed the gains, so this was dropped.
 
@@ -88,5 +94,5 @@ This project is released under the **LGPLv3** and **Apache License 2.0** license
 ## Acknowledgements
 
 - This tool utilizes the excellent tagging model trained by [PixAI](https://pixai.art/). This application would not have been possible without the public release of Pixai Tagger. My heartfelt thanks. This project began as a GUI for PixAI Tagger (PixAI Tagger ONNX GUI). It was renamed ImageTaggerGUI as more models were added, but PixAI Tagger remains where it all started.
-- The PixAI Tagger v0.9 ONNX model is published by [deepghs](https://huggingface.co/deepghs/pixai-tagger-v0.9-onnx), and the v1.0 ONNX conversion is published by [nocturna](https://huggingface.co/nocturna/pixai-tagger-v1.0-onnx). Thank you both.
+- The PixAI Tagger v0.9 ONNX model is published by [deepghs](https://huggingface.co/deepghs/pixai-tagger-v0.9-onnx), the v1.0 ONNX conversion is published by [nocturna](https://huggingface.co/nocturna/pixai-tagger-v1.0-onnx), and the FP16 dynamic-batch ONNX export is published by [Mexes](https://huggingface.co/Mexes/pixai-tagger-v1.0-onnx-fp32-fp16-int8). Thank you all.
 - Thanks also to the authors who publish the other supported models and their ONNX builds — [SmilingWolf](https://huggingface.co/SmilingWolf) (WD tagger family), [Misaka41Z](https://huggingface.co/Misaka41Z/wd-eva02-tagger-2026-canary-onnx-v2) (wd-eva02 2026 Canary ONNX), [Camais03](https://huggingface.co/Camais03/camie-tagger-v2) (camie-tagger v2), [cella110n](https://huggingface.co/cella110n/cl_tagger) (cl_tagger), [KaraKaraWitch](https://huggingface.co/KaraKaraWitch/haruka-tagger) (Haruka Tagger), [Grio43](https://huggingface.co/Grio43/OppaiOracle) (OppaiOracle), and [onnx-community](https://huggingface.co/onnx-community/Florence-2-base-ft) for the ONNX build of Florence-2 (Microsoft). Each model is used under its upstream license.
