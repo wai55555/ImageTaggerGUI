@@ -1,0 +1,588 @@
+"""Tests for the ImageTaggerGUI calibration integration (tagger_engine 0.5 Layer B)."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+import pytest
+from tagger_engine import (
+    CalibrationContext,
+    CalibrationValues,
+    InferenceConfig,
+    SupervisionResult,
+    calibration_payload_problems,
+    deserialize_calibration,
+    make_calibration_payload,
+    supervision_payload_problems,
+)
+from tagger_engine.registry import get_model_entry
+
+import calibration_core as C
+import constants
+
+
+@pytest.fixture(autouse=True)
+def _isolated_calibration_paths(monkeypatch, tmp_path):
+    monkeypatch.setattr(constants, "CALIBRATION_STORE_PATH", tmp_path / "calibration.json")
+    monkeypatch.setattr(constants, "CALIBRATION_MATERIAL_DIR", tmp_path / "material")
+    return tmp_path
+
+
+def _entry(model_id="camie_tagger_v2"):
+    entry = get_model_entry(model_id, constants.model_roots(), constants.pixai_model_dir())
+    assert entry is not None
+    return entry
+
+
+def _settings(*, batch=0, workers=0, threads=0, model_id="camie_tagger_v2", input_dir=None):
+    return SimpleNamespace(
+        model=SimpleNamespace(model_id=model_id),
+        behavior=SimpleNamespace(
+            onnx_threads=threads,
+            onnx_batch_size=batch,
+            onnx_preprocess_workers=workers,
+            onnx_device="cpu",
+            target_mode="ALL",
+        ),
+        paths=SimpleNamespace(
+            input_dir=str(input_dir or ""),
+            model_dir="pixai-tagger-v0.9",
+            model_filename="model.onnx",
+        ),
+    )
+
+
+def _fake_tagger(provider="CPUExecutionProvider", fixed_dim=None):
+    return SimpleNamespace(
+        effective_provider=provider,
+        input_batch_dim=fixed_dim,
+        inference_config=InferenceConfig(
+            input_size=448, max_batch=(("cpu", 4), ("gpu", 4))),
+        session=object(),
+    )
+
+
+def _valid_payload(context: CalibrationContext, *, batch=3, workers=2,
+                   source="synthetic", composition="synthetic", full_verification=True):
+    return make_calibration_payload(
+        app=context.app,
+        model_identity=context.model_identity,
+        effective_provider=context.effective_provider,
+        onnx_threads=context.onnx_threads,
+        material_source=source,
+        batch=batch,
+        workers=workers,
+        composition=composition,
+        full_verification=full_verification,
+    )
+
+
+def _save_payload(payload, context):
+    from tagger_engine import serialize_calibration
+    from tagger_engine.text_io import atomic_write_text
+
+    text = serialize_calibration(payload, context=context)
+    atomic_write_text(C.calibration_store_path(), text, fsync=False, verify=False)
+
+
+# --- context / apply / injection -------------------------------------------
+
+def test_saved_calibration_applies_to_auto_items_without_touching_explicit():
+    settings = _settings()
+    tagger = _fake_tagger()
+    ctx = C.build_calibration_context(settings, entry=_entry(), tagger=tagger)
+    _save_payload(_valid_payload(ctx, batch=3, workers=2), ctx)
+
+    values, problems = C.resolve_calibration_values_for_tagger(tagger, settings)
+    assert problems == ()
+    assert values == CalibrationValues(batch=3, workers=2)
+    # Explicit settings remain untouched (and are never rewritten).
+    assert settings.behavior.onnx_batch_size == 0
+    assert settings.behavior.onnx_preprocess_workers == 0
+
+    batch, workers, resolution = C.resolve_effective_pipeline_values(
+        tagger,
+        {"ONNX_BATCH_SIZE": 0, "ONNX_PREPROCESS_WORKERS": 0,
+         "ONNX_THREADS": 0, "CALIBRATION_VALUES": values},
+    )
+    assert (batch, workers) == (3, 2)
+    assert resolution.batch_source == "calibration"
+    assert resolution.workers_source == "calibration"
+
+    # Explicit items are not overwritten by calibration; the automatic item still uses it.
+    batch2, workers2, resolution2 = C.resolve_effective_pipeline_values(
+        tagger,
+        {"ONNX_BATCH_SIZE": 4, "ONNX_PREPROCESS_WORKERS": 0,
+         "ONNX_THREADS": 0, "CALIBRATION_VALUES": values},
+    )
+    assert batch2 == 4 and resolution2.batch_source == "explicit"
+    assert workers2 == 2 and resolution2.workers_source == "calibration"
+
+
+def test_saved_calibration_invalidated_when_conditions_change():
+    settings = _settings()
+    tagger = _fake_tagger()
+    ctx = C.build_calibration_context(settings, entry=_entry(), tagger=tagger)
+    _save_payload(_valid_payload(ctx), ctx)
+    assert C.resolve_calibration_values_for_tagger(tagger, settings)[0] is not None
+
+    # Effective provider change
+    assert C.resolve_calibration_values_for_tagger(_fake_tagger("DmlExecutionProvider"), settings)[0] is None
+    # onnx_threads change
+    assert C.resolve_calibration_values_for_tagger(tagger, _settings(threads=4))[0] is None
+    # model identity change (different model config)
+    other_settings = _settings(model_id="haruka_tagger")
+    other_entry = _entry("haruka_tagger")
+    assert C.resolve_calibration_values_for_tagger(
+        _fake_tagger(), other_settings)[0] is None
+    assert C.build_calibration_context(
+        other_settings, entry=other_entry, tagger=_fake_tagger()).model_identity != ctx.model_identity
+
+
+def test_proposal_only_for_large_run_without_saved_or_explicit():
+    settings = _settings()
+    tagger = _fake_tagger()
+    entry = _entry()
+    ctx = C.build_calibration_context(settings, entry=entry, tagger=tagger)
+    monkeypatch_provider = "CPUExecutionProvider"
+    C._predicted_effective_provider = lambda _s: monkeypatch_provider  # type: ignore[assignment]
+    try:
+        assert C.propose_calibration(settings, constants.CALIBRATION_PROPOSAL_MIN_IMAGES - 1) is False
+        assert C.propose_calibration(settings, constants.CALIBRATION_PROPOSAL_MIN_IMAGES) is True
+        # explicit settings suppress the proposal
+        assert C.propose_calibration(
+            _settings(batch=2), constants.CALIBRATION_PROPOSAL_MIN_IMAGES) is False
+        assert C.propose_calibration(
+            _settings(workers=2), constants.CALIBRATION_PROPOSAL_MIN_IMAGES) is False
+        # a valid saved result for current conditions suppresses it
+        _save_payload(_valid_payload(ctx), ctx)
+        assert C.propose_calibration(settings, constants.CALIBRATION_PROPOSAL_MIN_IMAGES) is False
+        # condition change invalidates the saved result -> proposal reappears
+        assert C.propose_calibration(
+            _settings(threads=4), constants.CALIBRATION_PROPOSAL_MIN_IMAGES) is True
+        # non-tagger models are never offered calibration
+        assert C.propose_calibration(
+            settings, constants.CALIBRATION_PROPOSAL_MIN_IMAGES, model_type="captioner") is False
+    finally:
+        monkeypatch_provider = "CPUExecutionProvider"
+
+
+# --- storage transitions / run_calibration ---------------------------------
+
+class _FakeMaterial:
+    def __init__(self, paths, provenance="generated_test_charts", source="synthetic", elapsed=1.5):
+        self.paths = tuple(paths)
+        self.provenance = provenance
+        self.material_source = source
+        self.version = "a3"
+        self.elapsed_s = elapsed
+
+
+def _fake_supervision(run_id, batch, workers, *, ok=True, throughput=None):
+    if not ok:
+        return SupervisionResult(
+            run_id=run_id, batch=batch, workers=workers, status="failed",
+            payload={"schema_version": 1, "run_id": run_id, "batch": batch,
+                     "workers": workers, "complete": True, "status": "failed",
+                     "throughput": None, "error": "boom"},
+            problems=("boom",), returncode=0, recovered=True)
+    tp = float(throughput if throughput is not None else (batch * 10 + workers))
+    payload = {
+        "schema_version": 1, "run_id": run_id, "batch": batch, "workers": workers,
+        "complete": True, "status": "ok", "throughput": tp,
+    }
+    return SupervisionResult(
+        run_id=run_id, batch=batch, workers=workers, status="ok", payload=payload,
+        problems=(), returncode=0, recovered=True)
+
+
+def _setup_run(monkeypatch, tmp_path, *, verify_ok=True, material_ok=True,
+               cancel_checker=None):
+    settings = _settings()
+    entry = _entry()
+    tagger = _fake_tagger()
+    chart = tmp_path / "chart.png"
+    chart.write_bytes(b"x")
+
+    def fake_acquire(mode, *, real_dir=None, progress_callback=None):
+        if progress_callback:
+            progress_callback("material", {})
+        if not material_ok:
+            return None, 2.25, ("fetch failed",)
+        mat = _FakeMaterial([chart], elapsed=1.25)
+        return mat, 1.25, ()
+
+    def fake_build(_settings):
+        return SimpleNamespace(tagger=tagger), entry
+
+    seen_conditions = []
+
+    def fake_supervise(*, run_id, command, batch, workers, result_path,
+                       timeout_s, terminate_grace_s, recovery_timeout_s,
+                       poll_interval_s, cancel_checker=None, cwd=None, spawn=None):
+        assert command[1].endswith("image_tagger_gui.py") or getattr(sys, "frozen", False)
+        seen_conditions.append((batch, workers, run_id))
+        if "-v-" in run_id:
+            return _fake_supervision(run_id, batch, workers, ok=verify_ok)
+        return _fake_supervision(run_id, batch, workers,
+                                 throughput=float(batch * 10 + workers))
+
+    monkeypatch.setattr(C, "acquire_material", fake_acquire)
+    monkeypatch.setattr(C, "_build_context_tagger", fake_build)
+    monkeypatch.setattr(C, "run_supervised_condition", fake_supervise)
+    monkeypatch.setattr(C, "CALIBRATION_BUDGET_S", 120.0)
+    return settings, tagger, entry, seen_conditions
+
+
+def test_run_calibration_sweeps_supervises_verifies_saves_and_reports_times(monkeypatch, tmp_path):
+    settings, _tagger, _entry_obj, seen = _setup_run(monkeypatch, tmp_path)
+    result = C.run_calibration(settings, material_mode="charts")
+    assert result.status == "ok", result
+    assert result.payload is not None
+    assert result.payload["composition"] == "synthetic"
+    assert result.payload["full_verification"] is True
+    assert result.payload["material_source"] == "synthetic"
+    assert result.material_elapsed_s == pytest.approx(1.25)
+    assert result.measurement_elapsed_s >= 0.0
+    # The full verification pass is also executed through the supervisor.
+    assert any("-v-" in rid for _batch, _workers, rid in seen)
+    assert len(seen) > 1
+    text = C.load_stored_calibration_text()
+    assert text is not None
+    loaded, problems = deserialize_calibration(text)
+    assert problems == [] and loaded == result.payload
+    assert calibration_payload_problems(loaded) == []
+
+
+def test_run_calibration_failure_keeps_old_only_when_conditions_match(monkeypatch, tmp_path):
+    settings, tagger, entry, _seen = _setup_run(monkeypatch, tmp_path)
+    ctx = C.build_calibration_context(settings, entry=entry, tagger=tagger)
+    old = _valid_payload(ctx, batch=2, workers=1)
+    _save_payload(old, ctx)
+
+    # Same conditions: recalibration failure keeps the old valid result.
+    monkeypatch.setattr(
+        C, "run_supervised_condition",
+        lambda **kw: _fake_supervision(
+            kw["run_id"], kw["batch"], kw["workers"], ok=False))
+    failed = C.run_calibration(settings, material_mode="charts")
+    assert failed.status in ("failed", "undetermined")
+    assert C.load_stored_calibration_payload()[0] == old
+
+    # Changed conditions: failure drops the now-invalid old result.
+    changed = _settings(threads=4)
+    failed2 = C.run_calibration(changed, material_mode="charts")
+    assert failed2.status in ("failed", "undetermined")
+    assert C.load_stored_calibration_payload()[0] is None
+
+
+def test_run_calibration_material_failure_or_cancel_never_saves(monkeypatch, tmp_path):
+    settings, _tagger, _entry_obj, _seen = _setup_run(monkeypatch, tmp_path, material_ok=False)
+    res = C.run_calibration(settings, material_mode="charts")
+    assert res.status == "failed" and res.reason == "material_failed"
+    assert res.payload is None
+    assert res.material_elapsed_s == pytest.approx(2.25)
+    assert res.measurement_elapsed_s == 0.0
+    assert C.load_stored_calibration_payload()[0] is None
+
+    settings2, _t, _e, _s = _setup_run(monkeypatch, tmp_path)
+    res2 = C.run_calibration(settings2, material_mode="charts",
+                             cancel_checker=lambda: True)
+    assert res2.status == "cancelled"
+    assert res2.payload is None
+    assert C.load_stored_calibration_payload()[0] is None
+
+
+# --- material ---------------------------------------------------------------
+
+def test_extract_real_material_is_bounded_deterministic_and_measured(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    for i in range(25):
+        suffix = [".png", ".jpg", ".webp"][i % 3]
+        (src / f"img-{i:02d}{suffix}").write_bytes(b"data")
+    dest = tmp_path / "out"
+    first = C.extract_real_material(src, dest, max_images=5)
+    second = C.extract_real_material(src, dest, max_images=5)
+    assert len(first) == 5
+    assert [p.name for p in first] == [p.name for p in second]
+    assert all(p.is_file() for p in first)
+    assert len(list(dest.glob("real-*"))) == 5
+
+    material, elapsed, problems = C.acquire_material(
+        "real", real_dir=str(src))
+    assert problems == ()
+    assert material is not None
+    assert material.provenance == "extracted_real"
+    assert material.material_source == "original"
+    assert len(material.paths) == C.CALIBRATION_MAX_REAL_IMAGES
+    assert material.elapsed_s == pytest.approx(elapsed)
+    assert elapsed >= 0.0
+
+
+def test_chart_fetch_time_is_reported_separately(monkeypatch, tmp_path):
+    chart = tmp_path / "chart.png"
+    chart.write_bytes(b"x")
+
+    class _Fetch:
+        status = "ok"
+        material = _FakeMaterial([chart], elapsed=4.75)
+        elapsed_s = 4.75
+        problems = ()
+        ok = True
+
+    monkeypatch.setattr(C, "fetch_calibration_material", lambda **kwargs: _Fetch())
+    material, elapsed, problems = C.acquire_material("charts")
+    assert problems == () and material is not None
+    assert elapsed == pytest.approx(4.75)
+    assert material.elapsed_s == pytest.approx(4.75)
+    assert material.material_source == "synthetic"
+
+
+# --- child process ----------------------------------------------------------
+
+def test_calibration_child_writes_valid_supervision_result(tmp_path, monkeypatch):
+    import calibration_child as CHILD
+
+    image = tmp_path / "chart.png"
+    image.write_bytes(b"x")
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps({
+        "model_id": "fake", "image_paths": [str(image)],
+        "onnx_threads": 3, "onnx_device": "cpu",
+    }), encoding="utf-8")
+    result_path = tmp_path / "result.json"
+    env = {
+        "TAGGER_ENGINE_CALIBRATION_RUN_ID": "run-1",
+        "TAGGER_ENGINE_CALIBRATION_RESULT_PATH": str(result_path),
+        "TAGGER_ENGINE_CALIBRATION_BATCH": "2",
+        "TAGGER_ENGINE_CALIBRATION_WORKERS": "3",
+    }
+    calls = []
+
+    class _Result:
+        total = 1
+        errors = 0
+        stopped_at = None
+
+    def fake_runner(tagger, image_paths, *, thresholds, max_tags, batch, workers, onnx_threads):
+        calls.append((len(image_paths), batch, workers, onnx_threads))
+        return _Result()
+
+    rc = CHILD.execute_calibration_job(
+        job, env=env,
+        build_tagger_fn=lambda _job: (_fake_tagger(), SimpleNamespace(config={"ui": {}}), None),
+        run_pipeline_fn=fake_runner,
+        clock=iter([1.0, 1.5, 1.5, 2.0, 2.5]).__next__,
+    )
+    assert rc == 0
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    assert supervision_payload_problems(payload) == []
+    assert payload["status"] == "ok"
+    assert payload["throughput"] == pytest.approx(2.0)
+    assert calls == [(1, 2, 3, 3)] or calls[0][1:] == (2, 3, 3)
+
+    # Failed measurement is reported as a supervision failure, not ok.
+    result_path2 = tmp_path / "result2.json"
+    env2 = dict(env, TAGGER_ENGINE_CALIBRATION_RESULT_PATH=str(result_path2),
+                TAGGER_ENGINE_CALIBRATION_RUN_ID="run-2")
+
+    class _FailedResult:
+        total = 1
+        errors = 1
+        stopped_at = None
+
+    rc2 = CHILD.execute_calibration_job(
+        job, env=env2,
+        build_tagger_fn=lambda _job: (_fake_tagger(), SimpleNamespace(config={"ui": {}}), None),
+        run_pipeline_fn=lambda *a, **k: _FailedResult(),
+    )
+    assert rc2 == 0
+    payload2 = json.loads(result_path2.read_text(encoding="utf-8"))
+    assert payload2["status"] == "failed"
+    assert "error" in payload2
+
+
+def test_calibration_worker_command_source_and_frozen(monkeypatch, tmp_path):
+    cmd = C.build_calibration_worker_command(tmp_path / "job.json")
+    assert C.CALIBRATION_WORKER_FLAG in cmd
+    assert cmd[-1].endswith("job.json")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", "/opt/app/ImageTaggerGUI.exe")
+    cmd2 = C.build_calibration_worker_command(tmp_path / "job.json")
+    assert cmd2[0].endswith("ImageTaggerGUI.exe")
+    assert cmd2[1] == C.CALIBRATION_WORKER_FLAG
+
+
+# --- dialog / MainWindow integration ---------------------------------------
+
+def _qapp():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def test_calibration_dialog_material_choice_and_delete(tmp_path):
+    _qapp()
+    from calibration_dialog import CalibrationDialog
+
+    settings = _settings(input_dir=str(tmp_path))
+    calls = []
+    status = C.SavedCalibrationStatus(
+        status="valid", payload={}, problems=(), batch=3, workers=2,
+        provider="CPUExecutionProvider", material_source="synthetic")
+    strings = {
+        "Window_Title": "Calibration", "Description": "desc",
+        "Material_Label": "Material", "Material_Charts": "Charts",
+        "Material_Real": "Real", "Real_Folder_Label": "Folder",
+        "Real_Folder_Placeholder": "Folder", "Browse_Button": "Browse",
+        "Select_Real_Folder_Title": "Select", "Saved_Group": "Saved",
+        "Saved_None": "None", "Saved_Valid": "Valid {batch} {workers} {material_source} {provider}",
+        "Saved_Invalid": "Invalid {reasons}", "Saved_Unreadable": "Unreadable {reasons}",
+        "Calibrate_Button": "Calibrate", "Recalibrate_Button": "Recalibrate",
+        "Delete_Button": "Delete", "Close_Button": "Close",
+        "Status_Running": "Running",
+    }
+
+    def get_string(section, key, **kwargs):
+        assert section == "Calibration"
+        value = strings[key]
+        return value.format(**kwargs) if kwargs else value
+
+    dialog = CalibrationDialog(
+        None, get_string=get_string, settings=settings,
+        on_calibrate=lambda mode, folder: calls.append(("cal", mode, folder)),
+        on_delete=lambda: calls.append(("del",)),
+        status_provider=lambda: status,
+    )
+    try:
+        assert dialog.material_combo.count() == 2
+        assert dialog.material_combo.itemData(0) == "charts"
+        assert dialog.material_combo.itemData(1) == "real"
+        assert dialog.calibrate_button.text() == "Recalibrate"
+        assert dialog.delete_button.isEnabled() is True
+        dialog.material_combo.setCurrentIndex(1)
+        dialog.real_dir_line.setText(str(tmp_path / "imgs"))
+        dialog.calibrate_button.click()
+        assert calls[-1] == ("cal", "real", str(tmp_path / "imgs"))
+        dialog.delete_button.click()
+        assert calls[-1] == ("del",)
+        status = C.SavedCalibrationStatus(status="none", payload=None, problems=())
+        dialog.refresh_saved_status()
+        assert dialog.calibrate_button.text() == "Calibrate"
+        assert dialog.delete_button.isEnabled() is False
+    finally:
+        dialog.close()
+
+
+def _main_window_for_calibration(monkeypatch, tmp_path):
+    _qapp()
+    import app_settings
+    import main_window
+    import tagging_core
+    import utils
+
+    config_path = tmp_path / "config.ini"
+    monkeypatch.setattr(app_settings, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(constants, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(utils, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(tagging_core, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_gpu_setup", lambda self: None)
+    monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_update_check", lambda self: None)
+    return main_window.MainWindow()
+
+
+def test_main_window_calibration_button_and_inline_failure_continues(monkeypatch, tmp_path):
+    w = _main_window_for_calibration(monkeypatch, tmp_path)
+    try:
+        _qapp().processEvents()
+        assert hasattr(w, "calibration_button")
+        assert w.calibration_button.text() == w.locale_manager.get_string(
+            "MainWindow", "Calibration_Button")
+        started = []
+        monkeypatch.setattr(w, "_start_tagging_thread", lambda: started.append(True))
+        w._calibration_pending_start = True
+        w._on_calibration_finished({
+            "status": "cancelled", "reason": "cancelled", "payload": None,
+            "material_elapsed_s": 1.0, "measurement_elapsed_s": 2.0,
+            "problems": ["cancelled"], "storage_action": "dropped",
+        })
+        assert started == [True]
+    finally:
+        w.close()
+
+
+def test_main_window_large_run_prompt_accept_queues_inline_calibration(monkeypatch, tmp_path):
+    w = _main_window_for_calibration(monkeypatch, tmp_path)
+    try:
+        _qapp().processEvents()
+        import calibration_core
+        import main_window
+
+        started_tagging = []
+        workflow_starts = []
+        monkeypatch.setattr(w, "_start_tagging_thread", lambda: started_tagging.append(True))
+        monkeypatch.setattr(w, "_is_model_available", lambda: True)
+        monkeypatch.setattr(
+            w, "_current_model_entry",
+            lambda: SimpleNamespace(model_type="tagger", model_id="camie_tagger_v2"))
+        monkeypatch.setattr(w, "_target_image_count", lambda: 1000)
+        w._calibration_workflow = SimpleNamespace(
+            is_running=lambda: False,
+            start=lambda **kw: workflow_starts.append(kw) or True,
+            stop_all=lambda: None,
+        )
+
+        class _FakeBox:
+            Icon = main_window.QMessageBox.Icon
+            ButtonRole = main_window.QMessageBox.ButtonRole
+
+            def __init__(self, parent):
+                self.buttons = []
+
+            def setIcon(self, icon):
+                pass
+
+            def setWindowTitle(self, title):
+                pass
+
+            def setText(self, text):
+                self.text = text
+
+            def addButton(self, label, role):
+                btn = object()
+                self.buttons.append(btn)
+                return btn
+
+            def exec(self):
+                pass
+
+            def clickedButton(self):
+                return self.buttons[0]
+
+            def deleteLater(self):
+                pass
+
+        monkeypatch.setattr(main_window, "QMessageBox", _FakeBox)
+        monkeypatch.setattr(
+            calibration_core, "propose_calibration", lambda *a, **k: True)
+        w._request_tagging_start_with_calibration()
+        assert workflow_starts == [{
+            "material_mode": "charts", "real_dir": None, "show_progress_dialog": True}]
+        assert w._calibration_pending_start is True
+        assert started_tagging == []
+        # When calibration finishes successfully/fails, original processing starts.
+        w._on_calibration_finished({
+            "status": "failed", "reason": "material_failed", "payload": None,
+            "material_elapsed_s": 1.0, "measurement_elapsed_s": 0.0,
+            "problems": ["offline"], "storage_action": "dropped",
+        })
+        assert started_tagging == [True]
+        assert w._calibration_pending_start is False
+    finally:
+        w.close()

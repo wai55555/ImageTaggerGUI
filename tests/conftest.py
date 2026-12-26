@@ -57,7 +57,11 @@ _ORIGINAL: dict[tuple[object, str], object] = {}
 
 _SESSION_PATCHES: dict[object, dict[str, object]] = {
     app_settings: {"CONFIG_PATH": _SESSION_TMP / "config.ini"},
-    constants: {"CONFIG_PATH": _SESSION_TMP / "config.ini"},
+    constants: {
+        "CONFIG_PATH": _SESSION_TMP / "config.ini",
+        "CALIBRATION_STORE_PATH": _SESSION_TMP / "calibration.json",
+        "CALIBRATION_MATERIAL_DIR": _SESSION_TMP / "calibration_material",
+    },
     utils: {
         "CONFIG_PATH": _SESSION_TMP / "config.ini",
         "LOG_FILE_PATH": _SESSION_TMP / "debug_log.txt",
