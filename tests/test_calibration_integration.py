@@ -661,6 +661,13 @@ def test_remaining_timeout_is_bounded_by_shared_deadline():
     assert C._remaining_timeout(100.0, 15.0, now=40.0) == pytest.approx(15.0)
     assert C._remaining_timeout(100.0, 180.0, now=100.0) is None
     assert C._remaining_timeout(100.0, 180.0, now=101.0) is None
+    # Floating-point deadline arithmetic must not produce a timeout slightly
+    # above the shared budget.
+    overshoot = C._remaining_timeout(
+        120.0 + 1e-14, 180.0, now=0.0, budget=120.0)
+    assert overshoot == 120.0
+    assert C._remaining_timeout(
+        120.0 + 1e-14, 180.0, now=0.0, budget=120.0) <= 120.0
 
 
 def test_pipeline_batch_resolution_falls_back_on_calibration_error(monkeypatch):
@@ -1209,6 +1216,53 @@ def test_cancelled_calibration_resumes_original_target_after_folder_change(monke
         assert resumed.behavior.target_mode == "FAILED"
         assert captured_args == [(old_image, [old_failed])]
     finally:
+        w.close()
+
+
+def test_calibration_finish_discards_pending_resume_when_processing(monkeypatch, tmp_path):
+    w = _main_window_for_calibration(monkeypatch, tmp_path)
+    try:
+        _qapp().processEvents()
+        logs = []
+        started = []
+        monkeypatch.setattr(w, "update_log", lambda message, color="black": logs.append(message))
+        monkeypatch.setattr(w, "_start_tagging_thread", lambda: started.append(True))
+        old_snapshot = SimpleNamespace()
+        w._calibration_pending_start = True
+        w._calibration_pending_snapshot = (old_snapshot, None, [], "tagger")
+        w._is_bulk_deleting = True  # another run is active
+        w._on_calibration_finished({
+            "status": "cancelled", "reason": "cancelled", "payload": None,
+            "material_elapsed_s": 0.0, "measurement_elapsed_s": 0.0,
+            "problems": ["cancelled"], "storage_action": "dropped",
+        })
+        assert started == []
+        assert w._pending_start_snapshot is None
+        assert w._calibration_pending_snapshot is None
+        assert logs
+        assert logs[-1] == w.locale_manager.get_string(
+            "Calibration", "Log_Pending_Resume_Cancelled")
+    finally:
+        w._is_bulk_deleting = False
+        w.close()
+
+
+def test_worker_host_discards_pending_resume_on_processing_guard(monkeypatch, tmp_path):
+    w = _main_window_for_calibration(monkeypatch, tmp_path)
+    try:
+        _qapp().processEvents()
+        logs = []
+        monkeypatch.setattr(w, "update_log", lambda message, color="black": logs.append(message))
+        old_snapshot = SimpleNamespace()
+        w._pending_start_snapshot = (old_snapshot, None, [], "tagger")
+        w._is_bulk_deleting = True
+        w._workers._start_tagging_thread()
+        assert w._pending_start_snapshot is None
+        assert logs
+        assert logs[-1] == w.locale_manager.get_string(
+            "Calibration", "Log_Pending_Resume_Cancelled")
+    finally:
+        w._is_bulk_deleting = False
         w.close()
 
 

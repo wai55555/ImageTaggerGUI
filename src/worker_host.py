@@ -171,20 +171,31 @@ class WorkerHost:
         開始時点の設定の複製をワーカーへ渡す（次回開始から新しい値が効く）。"""
         return copy.deepcopy(self.mw.settings)
 
+    def _discard_pending_start(self, pending: Any, reason: str) -> None:
+        if pending is None:
+            return
+        write_debug_log(
+            f"_start_tagging_thread: discarding pending calibration resume ({reason})")
+        self.mw.update_log(
+            self.mw.locale_manager.get_string("Calibration", "Log_Pending_Resume_Cancelled"),
+            "orange")
+
     def _start_tagging_thread(self):
         """Initializes and starts the _ui("TaggerThreadWorker")."""
+        take_pending = getattr(self.mw, "_take_pending_start_context", None)
+        pending: Any = take_pending() if callable(take_pending) else None
         if self._is_processing():
             # REQ-2.3: 一括処理中などに開始経路が生きていても、ここで止まる。
             write_debug_log("_start_tagging_thread ignored while processing")
+            self._discard_pending_start(pending, "another run is active")
             return
         if self.mw._tagger_thread and self.mw._tagger_thread.isRunning():
             self.mw.update_log(self.mw.locale_manager.get_string("MainWindow", "Warning_Tagging_Already_Running"), "orange")
+            self._discard_pending_start(pending, "tagger thread is already running")
             return
 
         self.mw._cleanup_tagger_thread()
 
-        take_pending = getattr(self.mw, "_take_pending_start_context", None)
-        pending: Any = take_pending() if callable(take_pending) else None
         if pending is not None:
             snapshot, selected_path, failed_paths, model_type = pending
             effective_settings = snapshot

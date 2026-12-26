@@ -2091,13 +2091,23 @@ class MainWindow(QMainWindow):
             pending_snapshot = self._calibration_pending_snapshot
             self._calibration_pending_snapshot = None
             if not self._is_shutting_down:
-                # Whether calibration succeeded, failed, was cancelled or was
-                # undetermined, continue the original processing with the snapshot
-                # captured at proposal time (input folder changes during the
-                # cancellation wait must not retarget the pending run).
-                if pending_snapshot is not None:
-                    self._pending_start_snapshot = pending_snapshot
-                self._start_tagging_thread()
+                if self._is_processing():
+                    # Another run started during the calibration wait; discard the
+                    # stored target so a later manual start cannot reuse stale settings.
+                    write_debug_log(
+                        "calibration resume discarded because another run is active")
+                    self.update_log(
+                        self.locale_manager.get_string(
+                            "Calibration", "Log_Pending_Resume_Cancelled"),
+                        "orange")
+                else:
+                    # Whether calibration succeeded, failed, was cancelled or was
+                    # undetermined, continue the original processing with the snapshot
+                    # captured at proposal time (input folder changes during the
+                    # cancellation wait must not retarget the pending run).
+                    if pending_snapshot is not None:
+                        self._pending_start_snapshot = pending_snapshot
+                    self._start_tagging_thread()
 
     def _settings_snapshot(self):
         return self._workers._settings_snapshot()

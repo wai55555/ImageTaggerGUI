@@ -868,10 +868,16 @@ def _remaining_timeout(
     cap: float,
     *,
     now: float | None = None,
+    budget: float | None = None,
 ) -> float | None:
     """Limit a child timeout to the remaining shared measurement budget."""
     moment = time.monotonic() if now is None else float(now)
     remaining = float(deadline) - moment
+    if budget is not None:
+        # Floating-point deadline arithmetic can exceed the budget by an ulp
+        # (e.g. start + 120 - start == 120.00000000000003); clamp it so callers
+        # never receive a timeout slightly larger than the shared budget.
+        remaining = min(remaining, float(budget))
     if remaining <= 0.0:
         return None
     return max(0.001, min(float(cap), remaining))
@@ -1001,7 +1007,8 @@ def run_calibration(
                     progress_callback(
                         "measure",
                         {"batch": condition.batch, "workers": condition.workers})
-                timeout = _remaining_timeout(deadline, CALIBRATION_CONDITION_TIMEOUT_S)
+                timeout = _remaining_timeout(
+                    deadline, CALIBRATION_CONDITION_TIMEOUT_S, budget=CALIBRATION_BUDGET_S)
                 if timeout is None:
                     return {"batch": condition.batch, "workers": condition.workers,
                             "failed": True}
@@ -1057,7 +1064,8 @@ def run_calibration(
                     measurement_elapsed_s=measurement_elapsed,
                     problems=tuple(transition_problems), storage_action=action)
 
-            verify_timeout = _remaining_timeout(deadline, CALIBRATION_VERIFY_TIMEOUT_S)
+            verify_timeout = _remaining_timeout(
+                deadline, CALIBRATION_VERIFY_TIMEOUT_S, budget=CALIBRATION_BUDGET_S)
             if verify_timeout is None:
                 measurement_elapsed = max(0.0, time.monotonic() - measurement_started)
                 _, action, transition_problems = _finalize_storage(
