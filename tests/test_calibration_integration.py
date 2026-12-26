@@ -730,6 +730,153 @@ def test_early_cancel_cleans_stale_storage(monkeypatch, tmp_path):
     assert C.load_stored_calibration_payload()[0] is None
 
 
+# --- R3 regressions --------------------------------------------------------
+
+def test_unknown_fixed_batch_dim_keeps_valid_saved_result(monkeypatch, tmp_path):
+    settings = _settings()
+    entry = _entry()
+    tagger = _fake_tagger(fixed_dim=8)  # fixed dim exceeds declared max_batch=4
+    ctx = C.build_calibration_context(settings, entry=entry, tagger=tagger)
+    old = _valid_payload(ctx, batch=8, workers=1)
+    _save_payload(old, ctx)
+    monkeypatch.setattr(C, "_predicted_effective_provider", lambda _s: "CPUExecutionProvider")
+
+    early = C.build_calibration_context(settings, entry=entry, material_source=None)
+    assert early.fixed_batch_dim is None
+    assert early.max_batch is None
+    assert calibration_payload_problems(old, context=early) == []
+
+    assert C.proposal_suppressed_for_settings(settings) is True
+    assert C.describe_saved_calibration(settings).status == "valid"
+
+    monkeypatch.setattr(
+        C, "_build_context_tagger",
+        lambda _s: (SimpleNamespace(tagger=None, reason="missing", kind="missing"), entry))
+    monkeypatch.setattr(
+        C, "acquire_material",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not acquire material")))
+    result = C.run_calibration(settings, material_mode="charts")
+    assert result.status == "failed" and result.reason == "tagger_init_failed"
+    assert C.load_stored_calibration_payload()[0] == old
+
+
+def test_calibration_dialog_reports_folder_check_oserror(monkeypatch, tmp_path):
+    _qapp()
+    import calibration_dialog as CD
+    from calibration_dialog import CalibrationDialog
+
+    settings = _settings(input_dir=str(tmp_path))
+    calls = []
+    strings = {
+        "Window_Title": "Calibration", "Description": "desc",
+        "Material_Label": "Material", "Material_Charts": "Charts",
+        "Material_Real": "Real", "Real_Folder_Label": "Folder",
+        "Real_Folder_Placeholder": "Folder", "Browse_Button": "Browse",
+        "Select_Real_Folder_Title": "Select", "Saved_Group": "Saved",
+        "Saved_None": "None", "Saved_Valid": "Valid {batch} {workers} {material_source} {provider}",
+        "Saved_Invalid": "Invalid {reasons}", "Saved_Unreadable": "Unreadable {reasons}",
+        "Calibrate_Button": "Calibrate", "Recalibrate_Button": "Recalibrate",
+        "Delete_Button": "Delete", "Close_Button": "Close",
+        "Status_Running": "Running",
+        "Error_Real_Folder_Required": "Real folder required",
+        "Error_Real_Folder_Not_Found": "Real folder not found",
+        "Error_Real_Folder_Check_Failed": "Folder check failed: {reason}",
+    }
+
+    def get_string(section, key, **kwargs):
+        assert section == "Calibration"
+        value = strings[key]
+        return value.format(**kwargs) if kwargs else value
+
+    dialog = CalibrationDialog(
+        None, get_string=get_string, settings=settings,
+        on_calibrate=lambda mode, folder: calls.append((mode, folder)),
+        on_delete=lambda: None,
+        status_provider=lambda: C.SavedCalibrationStatus(status="none", payload=None, problems=()),
+    )
+    try:
+        dialog.material_combo.setCurrentIndex(1)
+        dialog.real_dir_line.setText(str(tmp_path / "restricted"))
+
+        class _BadPath:
+            def __init__(self, value):
+                pass
+
+            def is_dir(self):
+                raise PermissionError("permission denied")
+
+        monkeypatch.setattr(CD, "Path", _BadPath)
+        dialog.calibrate_button.click()
+        assert calls == []
+        assert dialog.status_label.text() == "Folder check failed: permission denied"
+    finally:
+        dialog.close()
+
+
+def test_main_window_prompt_uses_at_least_count_when_capped(monkeypatch, tmp_path):
+    w = _main_window_for_calibration(monkeypatch, tmp_path)
+    try:
+        _qapp().processEvents()
+        import main_window
+
+        started = []
+        workflow_starts = []
+        shown_texts = []
+        monkeypatch.setattr(w, "_start_tagging_thread", lambda: started.append(True))
+        monkeypatch.setattr(w, "_is_model_available", lambda: True)
+        monkeypatch.setattr(
+            w, "_current_model_entry",
+            lambda: SimpleNamespace(model_type="tagger", model_id="camie_tagger_v2"))
+        monkeypatch.setattr(w, "_target_image_count", lambda limit=None: limit)
+        w._calibration_workflow = SimpleNamespace(
+            is_running=lambda: False,
+            start=lambda **kw: workflow_starts.append(kw) or True,
+            stop_all=lambda: None,
+        )
+
+        class _FakeBox:
+            Icon = main_window.QMessageBox.Icon
+            ButtonRole = main_window.QMessageBox.ButtonRole
+
+            def __init__(self, parent):
+                self.buttons = []
+
+            def setIcon(self, icon):
+                pass
+
+            def setWindowTitle(self, title):
+                pass
+
+            def setText(self, text):
+                shown_texts.append(text)
+
+            def addButton(self, label, role):
+                btn = object()
+                self.buttons.append(btn)
+                return btn
+
+            def exec(self):
+                pass
+
+            def clickedButton(self):
+                return self.buttons[1]
+
+            def deleteLater(self):
+                pass
+
+        monkeypatch.setattr(main_window, "QMessageBox", _FakeBox)
+        import calibration_core
+        monkeypatch.setattr(calibration_core, "propose_calibration", lambda *a, **k: True)
+        w._request_tagging_start_with_calibration()
+        min_images = constants.CALIBRATION_PROPOSAL_MIN_IMAGES
+        assert shown_texts == [
+            w.locale_manager.get_string(
+                "Calibration", "Prompt_Body_At_Least", count=min_images)]
+        assert started == [True]
+    finally:
+        w.close()
+
+
 # --- dialog / MainWindow integration ---------------------------------------
 
 def _qapp():
@@ -924,6 +1071,145 @@ def _main_window_for_calibration(monkeypatch, tmp_path):
     monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_gpu_setup", lambda self: None)
     monkeypatch.setattr(main_window.MainWindow, "_maybe_prompt_update_check", lambda self: None)
     return main_window.MainWindow()
+
+
+def test_cancelled_calibration_resumes_original_target_after_folder_change(monkeypatch, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QListWidgetItem
+
+    import main_window
+    import worker_host
+
+    w = _main_window_for_calibration(monkeypatch, tmp_path)
+    try:
+        _qapp().processEvents()
+        old_dir = tmp_path / "old"
+        new_dir = tmp_path / "new"
+        old_dir.mkdir()
+        new_dir.mkdir()
+        old_image = old_dir / "old.png"
+        old_image.write_bytes(b"x")
+        old_failed = old_dir / "failed.png"
+        old_failed.write_bytes(b"x")
+        w.settings.paths.input_dir = str(old_dir)
+        w.settings.behavior.target_mode = "FAILED"
+        w.settings.model.model_id = "camie_tagger_v2"
+        w._batch_failed_paths = [old_failed]
+        item = QListWidgetItem("old.png")
+        item.setData(Qt.ItemDataRole.UserRole + 1, "old.png")
+        w.image_list.addItem(item)
+        w.image_list.setCurrentItem(item)
+
+        monkeypatch.setattr(w, "_is_model_available", lambda: True)
+        monkeypatch.setattr(w, "_target_image_count", lambda limit=None: 1000)
+        workflow_starts = []
+        w._calibration_workflow = SimpleNamespace(
+            is_running=lambda: False,
+            start=lambda **kw: workflow_starts.append(kw) or True,
+            stop_all=lambda: None,
+        )
+
+        class _ConfirmBox:
+            Icon = main_window.QMessageBox.Icon
+            ButtonRole = main_window.QMessageBox.ButtonRole
+
+            def __init__(self, parent):
+                self.buttons = []
+
+            def setIcon(self, icon):
+                pass
+
+            def setWindowTitle(self, title):
+                pass
+
+            def setText(self, text):
+                pass
+
+            def addButton(self, label, role):
+                btn = object()
+                self.buttons.append(btn)
+                return btn
+
+            def exec(self):
+                pass
+
+            def clickedButton(self):
+                return self.buttons[0]
+
+            def deleteLater(self):
+                pass
+
+        monkeypatch.setattr(main_window, "QMessageBox", _ConfirmBox)
+        import calibration_core
+        monkeypatch.setattr(calibration_core, "propose_calibration", lambda *a, **k: True)
+        w._request_tagging_start_with_calibration()
+        assert workflow_starts
+        assert w._calibration_pending_snapshot is not None
+
+        # Simulate changing the folder/target during the cancel wait.
+        w.settings.paths.input_dir = str(new_dir)
+        w.settings.behavior.target_mode = "ALL"
+        w._batch_failed_paths = []
+        w.image_list.clear()
+
+        captured = []
+        captured_args = []
+
+        class _Signal:
+            def connect(self, *args, **kwargs):
+                pass
+
+        class _FakeThread:
+            def __init__(self):
+                self.started = _Signal()
+                self.finished = _Signal()
+
+            def isRunning(self):
+                return False
+
+            def start(self):
+                pass
+
+            def quit(self):
+                pass
+
+            def deleteLater(self):
+                pass
+
+        class _FakeWorker:
+            def __init__(self, snapshot, *args, **kwargs):
+                captured.append(snapshot)
+                captured_args.append((kwargs.get("selected_file_path"), kwargs.get("failed_paths")))
+                self.log_message = _Signal()
+                self.batch_completed = _Signal()
+                self.batch_failed = _Signal()
+                self.progress_update = _Signal()
+                self.model_status_changed = _Signal()
+                self.finished = _Signal()
+
+            def moveToThread(self, thread):
+                pass
+
+            def run_tagging(self):
+                pass
+
+            def deleteLater(self):
+                pass
+
+        monkeypatch.setattr(worker_host, "new_qthread", lambda: _FakeThread())
+        monkeypatch.setattr(main_window, "TaggerThreadWorker", _FakeWorker)
+        w._on_calibration_finished({
+            "status": "cancelled", "reason": "cancelled", "payload": None,
+            "material_elapsed_s": 1.0, "measurement_elapsed_s": 0.0,
+            "problems": ["cancelled"], "storage_action": "dropped",
+        })
+        assert captured, "pending run must start after cancelled calibration"
+        resumed = captured[0]
+        assert resumed.paths.input_dir == str(old_dir)
+        assert resumed.behavior.target_mode == "FAILED"
+        assert captured_args == [(old_image, [old_failed])]
+    finally:
+        w.close()
 
 
 def test_main_window_calibration_button_and_inline_failure_continues(monkeypatch, tmp_path):

@@ -1,3 +1,4 @@
+import copy
 import os
 import sys
 import time
@@ -437,6 +438,11 @@ class MainWindow(QMainWindow):
         self._calibration_workflow.progress.connect(self._on_calibration_progress)
         self._calibration_workflow.finished.connect(self._on_calibration_finished)
         self._calibration_pending_start = False
+        # Snapshot of settings/target captured when the user accepts the
+        # pre-run calibration proposal; used when the pending run resumes after
+        # calibration (even if the input folder changed while cancelling).
+        self._calibration_pending_snapshot = None
+        self._pending_start_snapshot = None
         
         self.tag_translation_map: dict[str, list[str]] = {}
         # REQ-4.7 / R31-1: 翻訳 CSV の「正本」が現れたかを判定するためのスタンプ。
@@ -1895,8 +1901,10 @@ class MainWindow(QMainWindow):
         msg = QMessageBox(self)
         msg.setIcon(QMessageBox.Icon.Question)
         msg.setWindowTitle(self.locale_manager.get_string("Calibration", "Prompt_Title"))
+        prompt_key = (
+            "Prompt_Body_At_Least" if count >= min_images else "Prompt_Body")
         msg.setText(self.locale_manager.get_string(
-            "Calibration", "Prompt_Body", count=count))
+            "Calibration", prompt_key, count=count))
         calibrate_btn = msg.addButton(
             self.locale_manager.get_string("Calibration", "Prompt_Calibrate"),
             QMessageBox.ButtonRole.AcceptRole)
@@ -1907,13 +1915,25 @@ class MainWindow(QMainWindow):
         clicked = msg.clickedButton()
         msg.deleteLater()
         if clicked is calibrate_btn:
+            snapshot = copy.deepcopy(self.settings)
+            input_dir = Path(snapshot.paths.input_dir)
+            selected_path = None
+            current_item = self.image_list.currentItem()
+            if current_item is not None:
+                selected_path = input_dir / current_item.data(Qt.ItemDataRole.UserRole + 1)
+            failed_paths = [Path(p) for p in self._batch_failed_paths]
+            model_type = str(getattr(entry, "model_type", "tagger"))
+            self._calibration_pending_snapshot = (
+                snapshot, selected_path, failed_paths, model_type)
             self._calibration_pending_start = True
             started = self._calibration_workflow.start(
                 material_mode="charts", real_dir=None, show_progress_dialog=True)
             if not started:
                 self._calibration_pending_start = False
+                self._calibration_pending_snapshot = None
                 self._start_tagging_thread()
         else:
+            self._calibration_pending_snapshot = None
             self._start_tagging_thread()
 
     @Slot()
@@ -1979,6 +1999,8 @@ class MainWindow(QMainWindow):
                     self._calibration_dialog.set_status(message)
                 return
         self._calibration_pending_start = False
+        self._calibration_pending_snapshot = None
+        self._pending_start_snapshot = None
         dialog = self._calibration_dialog
         if dialog is not None:
             dialog.set_running(True)
@@ -2000,6 +2022,11 @@ class MainWindow(QMainWindow):
         self.update_log(
             self.locale_manager.get_string("Calibration", key),
             "blue" if ok else "red")
+
+    def _take_pending_start_context(self):
+        context = self._pending_start_snapshot
+        self._pending_start_snapshot = None
+        return context
 
     @Slot(str)
     def _on_calibration_progress(self, text: str) -> None:
@@ -2061,10 +2088,15 @@ class MainWindow(QMainWindow):
             dialog.refresh_saved_status()
         if self._calibration_pending_start:
             self._calibration_pending_start = False
+            pending_snapshot = self._calibration_pending_snapshot
+            self._calibration_pending_snapshot = None
             if not self._is_shutting_down:
                 # Whether calibration succeeded, failed, was cancelled or was
-                # undetermined, continue the original processing (the worker applies a
-                # saved result when valid, otherwise the table automatic values).
+                # undetermined, continue the original processing with the snapshot
+                # captured at proposal time (input folder changes during the
+                # cancellation wait must not retarget the pending run).
+                if pending_snapshot is not None:
+                    self._pending_start_snapshot = pending_snapshot
                 self._start_tagging_thread()
 
     def _settings_snapshot(self):

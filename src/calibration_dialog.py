@@ -172,7 +172,13 @@ class CalibrationDialog(QDialog):
                 self.status_label.setText(
                     self._get_string("Calibration", "Error_Real_Folder_Required"))
                 return
-            if not Path(real_dir).is_dir():
+            try:
+                is_dir = Path(real_dir).is_dir()
+            except OSError as exc:
+                self.status_label.setText(self._get_string(
+                    "Calibration", "Error_Real_Folder_Check_Failed", reason=str(exc)))
+                return
+            if not is_dir:
                 self.status_label.setText(
                     self._get_string("Calibration", "Error_Real_Folder_Not_Found"))
                 return

@@ -183,9 +183,25 @@ class WorkerHost:
 
         self.mw._cleanup_tagger_thread()
 
+        take_pending = getattr(self.mw, "_take_pending_start_context", None)
+        pending: Any = take_pending() if callable(take_pending) else None
+        if pending is not None:
+            snapshot, selected_path, failed_paths, model_type = pending
+            effective_settings = snapshot
+            has_selected = selected_path is not None
+        else:
+            snapshot = None
+            effective_settings = self.mw.settings
+            model_type = str(getattr(
+                self.mw._current_model_entry(), "model_type", "tagger"))
+            current_item = self.mw.image_list.currentItem()
+            has_selected = current_item is not None
+            selected_path = None
+
         # 「選択画像のみ」で画像が未選択なら空実行。専用の1行ログを出して即戻る
         # （既存の「画像がありません」を流用しない。260903_vlm-gap-fix.md todo 5）。
-        if str(self.mw.settings.behavior.target_mode).upper() == "SELECTED" and self.mw.image_list.currentItem() is None:
+        if (str(effective_settings.behavior.target_mode).upper() == "SELECTED"
+                and not has_selected):
             self.mw.update_log(self.mw.locale_manager.get_string("MainWindow", "Target_No_Selected"), "orange")
             return
 
@@ -195,25 +211,23 @@ class WorkerHost:
         self.mw._update_ui_for_processing(True, 'tagging')
 
         # Get selected file to prioritize it
-        selected_path: Path | None = None
-        current_item = self.mw.image_list.currentItem()
-        if current_item:
-            relative_path = current_item.data(Qt.ItemDataRole.UserRole + 1)
-            selected_path = Path(self.mw.settings.paths.input_dir) / relative_path
+        if pending is None:
+            current_item = self.mw.image_list.currentItem()
+            if current_item:
+                relative_path = current_item.data(Qt.ItemDataRole.UserRole + 1)
+                selected_path = Path(self.mw.settings.paths.input_dir) / relative_path
+            failed_paths = list(self.mw._batch_failed_paths)
+            snapshot = self.mw._settings_snapshot()
 
         # Which worker class to instantiate is the one piece of model_type branching that
         # lives outside ModelModeController: it's a thread/worker-startup decision, not a
         # UI display-state one (design.md 6.8節 "スコープ外の明記").
         # 「VLM接続を使う」が ON ならネットワーク VLM（ローカルモデル不要、tagger でも
         # captioner でも VLM が担当）。OFF なら従来どおりモデル種別で分岐。
-        use_vlm = bool(self.mw.settings.vlm.enabled)
-        is_captioner = (not use_vlm) and self.mw._current_model_entry().model_type == "captioner"
-
-        # 「失敗のみ」モード用のセッション失敗集合を渡す（他モードでは無視される）。
-        failed_paths = list(self.mw._batch_failed_paths)
+        use_vlm = bool(effective_settings.vlm.enabled)
+        is_captioner = (not use_vlm) and model_type == "captioner"
 
         self.mw._tagger_thread = new_qthread()
-        snapshot = self.mw._settings_snapshot()
         if use_vlm:
             self.mw._tagger_worker = _ui("VlmCaptionWorker")(
                 snapshot, self.mw._make_decision_requester(), self.mw.locale_manager.get_string,

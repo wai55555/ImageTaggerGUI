@@ -341,19 +341,13 @@ def build_calibration_context(
         except Exception:  # noqa: BLE001 - fall back to config mapping below
             cfg = None
     provider_class = classify_provider(provider)
+    # The fixed batch dimension is known only from a built tagger. Before that
+    # probe (proposal/suppression/status/early failure), skip the declared
+    # max_batch check so a fixed-dimension model (which may legitimately exceed
+    # its declared cap) is not treated as invalid.
     max_batch = None
-    if cfg is not None:
+    if tagger is not None and cfg is not None:
         max_batch = _max_batch_for_provider(getattr(cfg, "max_batch", ()), provider_class)
-    elif isinstance(getattr(entry, "config", None), dict):
-        raw = entry.config.get("inference", {})
-        if isinstance(raw, dict):
-            raw_max = raw.get("max_batch")
-            if isinstance(raw_max, int) and not isinstance(raw_max, bool):
-                max_batch = raw_max if raw_max > 0 else None
-            elif isinstance(raw_max, dict):
-                value = raw_max.get(provider_class)
-                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                    max_batch = value
     return CalibrationContext(
         app=constants.APP_NAME,
         model_identity=_model_identity(entry),
