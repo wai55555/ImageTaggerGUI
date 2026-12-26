@@ -27,7 +27,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -144,20 +144,33 @@ def calibration_material_dir() -> Path:
     return Path(constants.CALIBRATION_MATERIAL_DIR)
 
 
-def load_stored_calibration_text() -> str | None:
+def _read_stored_calibration() -> tuple[str | None, tuple[str, ...]]:
+    """Read calibration.json; unreadable/corrupt files count as existing-invalid."""
     path = calibration_store_path()
     try:
         if not path.is_file():
-            return None
-        return path.read_text(encoding="utf-8")
+            return None, ()
     except OSError:
-        return None
+        return None, ()
+    try:
+        return path.read_text(encoding="utf-8"), ()
+    except UnicodeDecodeError:
+        return "", ("saved calibration is not valid UTF-8",)
+    except OSError as exc:
+        return "", (f"saved calibration could not be read: {type(exc).__name__}",)
+
+
+def load_stored_calibration_text() -> str | None:
+    text, _problems = _read_stored_calibration()
+    return text
 
 
 def load_stored_calibration_payload() -> tuple[dict[str, Any] | None, str | None, tuple[str, ...]]:
-    text = load_stored_calibration_text()
+    text, read_problems = _read_stored_calibration()
     if text is None:
         return None, None, ()
+    if text == "":
+        return None, text, read_problems or ("saved calibration is not readable",)
     payload, problems = deserialize_calibration(text)
     if payload is None or problems:
         return None, text, tuple(problems) or ("saved calibration is not readable",)
@@ -441,6 +454,39 @@ def resolve_effective_pipeline_values(
 # Proposal decision and saved-result status
 # ---------------------------------------------------------------------------
 
+def proposal_suppressed_for_settings(
+    settings: Any,
+    *,
+    model_type: str = "tagger",
+    stored_text: str | None = None,
+) -> bool:
+    """Whether calibration proposal is suppressed without scanning image counts.
+
+    True for non-tagger models, explicit batch/worker settings, or a valid saved
+    result matching the current conditions. Any check failure suppresses the
+    proposal instead of blocking the normal start flow.
+    """
+    if model_type != "tagger":
+        return True
+    batch_setting = getattr(settings.behavior, "onnx_batch_size", 0)
+    workers_setting = getattr(settings.behavior, "onnx_preprocess_workers", 0)
+    try:
+        if _normalized_positive_setting(batch_setting) or _normalized_positive_setting(workers_setting):
+            return True
+        if stored_text is None:
+            stored_text = load_stored_calibration_text()
+        context = build_calibration_context(settings, material_source=None)
+        return bool(calibration_proposal_suppressed(
+            payload=stored_text,
+            context=context,
+            batch_setting=batch_setting,
+            workers_setting=workers_setting,
+        ))
+    except Exception as exc:  # noqa: BLE001 - never block the start flow
+        write_debug_log(f"calibration: proposal check failed: {exc!r}")
+        return True
+
+
 def propose_calibration(
     settings: Any,
     image_count: int,
@@ -451,25 +497,10 @@ def propose_calibration(
     """True only for a large local-tagger run without saved/explicit values."""
     if model_type != "tagger":
         return False
-    if int(image_count) < int(constants.CALIBRATION_PROPOSAL_MIN_IMAGES):
+    if proposal_suppressed_for_settings(
+            settings, model_type=model_type, stored_text=stored_text):
         return False
-    batch_setting = getattr(settings.behavior, "onnx_batch_size", 0)
-    workers_setting = getattr(settings.behavior, "onnx_preprocess_workers", 0)
-    try:
-        if _normalized_positive_setting(batch_setting) or _normalized_positive_setting(workers_setting):
-            return False
-        if stored_text is None:
-            stored_text = load_stored_calibration_text()
-        context = build_calibration_context(settings, material_source=None)
-        return not calibration_proposal_suppressed(
-            payload=stored_text,
-            context=context,
-            batch_setting=batch_setting,
-            workers_setting=workers_setting,
-        )
-    except Exception as exc:  # noqa: BLE001 - never block the start flow
-        write_debug_log(f"calibration: proposal check failed: {exc!r}")
-        return False
+    return int(image_count) >= int(constants.CALIBRATION_PROPOSAL_MIN_IMAGES)
 
 
 def _normalized_positive_setting(value: Any) -> bool:
@@ -477,6 +508,76 @@ def _normalized_positive_setting(value: Any) -> bool:
         return int(value) > 0 and not isinstance(value, bool)
     except (TypeError, ValueError):
         return False
+
+
+def count_target_images(
+    settings: Any,
+    *,
+    selected_path: Path | None = None,
+    failed_paths: Sequence[Path] = (),
+    stop_at: int | None = None,
+) -> int:
+    """Count images for the configured target mode, optionally stopping early."""
+    input_dir = Path(str(getattr(settings.paths, "input_dir", "") or ""))
+    if not str(input_dir) or not input_dir.is_dir():
+        return 0
+    mode = str(getattr(settings.behavior, "target_mode", "ALL") or "ALL").strip().upper()
+    if mode not in ("ALL", "UNPROCESSED", "FAILED", "SELECTED"):
+        mode = "ALL"
+    exts = {ext.lower() for ext in constants.IMAGE_EXTENSIONS}
+    limit = int(stop_at) if isinstance(stop_at, int) and stop_at > 0 else None
+
+    def _has_image_ext(path: Path) -> bool:
+        return path.suffix.lower() in exts
+
+    if mode == "SELECTED":
+        if selected_path is None:
+            return 0
+        path = Path(selected_path)
+        try:
+            return 1 if (path.is_file() and _has_image_ext(path)) else 0
+        except OSError:
+            return 0
+    if mode == "FAILED":
+        count = 0
+        seen: set[Path] = set()
+        for raw in failed_paths:
+            path = Path(raw)
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                if not path.is_file() or not _has_image_ext(path):
+                    continue
+                resolved = path.resolve()
+                base = input_dir.resolve()
+                if resolved != base and base not in resolved.parents:
+                    continue
+            except OSError:
+                continue
+            count += 1
+            if limit is not None and count >= limit:
+                return count
+        return count
+    count = 0
+    try:
+        for root, _dirs, files in os.walk(input_dir):
+            for name in files:
+                path = Path(root) / name
+                if not _has_image_ext(path):
+                    continue
+                if mode == "UNPROCESSED":
+                    try:
+                        if path.with_suffix(".txt").is_file():
+                            continue
+                    except OSError:
+                        continue
+                count += 1
+                if limit is not None and count >= limit:
+                    return count
+    except OSError:
+        return count
+    return count
 
 
 def describe_saved_calibration(settings: Any) -> SavedCalibrationStatus:
@@ -507,6 +608,25 @@ def describe_saved_calibration(settings: Any) -> SavedCalibrationStatus:
 # Material acquisition
 # ---------------------------------------------------------------------------
 
+def validate_real_material_dir(real_dir: str | os.PathLike[str] | None) -> str | None:
+    """Return an error code when the real-image folder choice is unusable."""
+    if real_dir is None:
+        return "real_image_folder_required"
+    try:
+        raw = os.fspath(real_dir)
+    except TypeError:
+        return "real_image_folder_required"
+    if not str(raw).strip():
+        return "real_image_folder_required"
+    try:
+        path = Path(raw)
+        if not path.is_dir():
+            return "real_image_folder_not_found"
+    except OSError:
+        return "real_image_folder_not_found"
+    return None
+
+
 def extract_real_material(
     source_dir: str | os.PathLike[str],
     dest_dir: str | os.PathLike[str],
@@ -514,7 +634,15 @@ def extract_real_material(
     max_images: int = CALIBRATION_MAX_REAL_IMAGES,
 ) -> list[Path]:
     """Copy a deterministic bounded sample of real images into the cache dir."""
-    src = Path(source_dir)
+    if source_dir is None:
+        raise ValueError("real image folder is required")
+    try:
+        raw_source = os.fspath(source_dir)
+    except TypeError:
+        raise ValueError("real image folder is required") from None
+    if not str(raw_source).strip():
+        raise ValueError("real image folder is required")
+    src = Path(raw_source)
     if not src.is_dir():
         raise ValueError(f"real image folder not found: {src}")
     exts = {ext.lower() for ext in constants.IMAGE_EXTENSIONS}
@@ -579,7 +707,15 @@ def acquire_material(
         progress_callback("material", {})
     try:
         if material_mode == "real":
-            paths = extract_real_material(real_dir or "", calibration_material_dir() / "extracted_real")
+            dir_problem = validate_real_material_dir(real_dir)
+            if dir_problem is not None:
+                elapsed = max(0.0, time.perf_counter() - started)
+                message = ("real image folder is required"
+                           if dir_problem == "real_image_folder_required"
+                           else f"real image folder not found: {real_dir}")
+                return None, elapsed, (message,)
+            assert real_dir is not None
+            paths = extract_real_material(real_dir, calibration_material_dir() / "extracted_real")
             elapsed = max(0.0, time.perf_counter() - started)
             if not paths:
                 return None, elapsed, ("no real images found in the selected folder",)
@@ -645,13 +781,19 @@ def _fallback_model_path(settings: Any, entry: Any) -> Path:
     return Path(constants.BASE_DIR) / settings.paths.model_dir / settings.paths.model_filename
 
 
-def _build_job_payload(settings: Any, image_paths: Sequence[Path], entry: Any) -> dict[str, Any]:
+def _build_job_payload(
+    settings: Any,
+    image_paths: Sequence[Path],
+    entry: Any,
+    context: CalibrationContext,
+) -> dict[str, Any]:
     return {
         "model_id": str(settings.model.model_id),
         "models_dir": str(constants.MODELS_DIR),
         "resource_root": str(constants.MODELS_RESOURCE_DIR),
         "base_dir": str(constants.WRITABLE_BASE_DIR),
         "fallback_model_path": str(_fallback_model_path(settings, entry)),
+        "expected_provider": str(context.effective_provider),
         "onnx_device": str(getattr(settings.behavior, "onnx_device", "auto") or "auto"),
         "onnx_threads": _normalized_onnx_threads(
             getattr(settings.behavior, "onnx_threads", 0)),
@@ -727,6 +869,48 @@ def _run_child_condition(
     )
 
 
+def _remaining_timeout(
+    deadline: float,
+    cap: float,
+    *,
+    now: float | None = None,
+) -> float | None:
+    """Limit a child timeout to the remaining shared measurement budget."""
+    moment = time.monotonic() if now is None else float(now)
+    remaining = float(deadline) - moment
+    if remaining <= 0.0:
+        return None
+    return max(0.001, min(float(cap), remaining))
+
+
+def _retention_context_without_tagger(settings: Any, entry: Any) -> CalibrationContext | None:
+    try:
+        return build_calibration_context(settings, entry=entry, material_source=None)
+    except Exception as exc:  # noqa: BLE001 - best-effort early cleanup context
+        write_debug_log(f"calibration: could not build early retention context: {exc!r}")
+        return None
+
+
+def _finalize_failure_storage(
+    existing_text: str | None,
+    context: CalibrationContext | None,
+) -> tuple[str, tuple[str, ...]]:
+    """Drop invalid/stale saved results on early failure paths when possible."""
+    if existing_text is None:
+        return "", ()
+    if context is None:
+        payload, problems = (
+            deserialize_calibration(existing_text) if existing_text
+            else (None, ["saved calibration is not readable"]))
+        if payload is None:
+            delete_stored_calibration()
+            return "dropped", tuple(problems) or ("saved calibration is not readable",)
+        return "", ()
+    _, action, problems = _finalize_storage(
+        None, context=context, existing_text=existing_text)
+    return action, tuple(problems)
+
+
 def run_calibration(
     settings: Any,
     *,
@@ -735,7 +919,7 @@ def run_calibration(
     cancel_checker: Callable[[], bool] | None = None,
     progress_callback: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> CalibrationRunResult:
-    """Acquire material, sweep in child processes, verify, and save the result."""
+    """Build context, acquire material, sweep in child processes, verify, and save."""
     def _cancelled() -> bool:
         if cancel_checker is None:
             return False
@@ -747,29 +931,33 @@ def run_calibration(
     existing_text = load_stored_calibration_text()
     entry = _resolve_model_entry(settings)
     if _cancelled():
+        retention = _retention_context_without_tagger(settings, entry)
+        action, storage_problems = _finalize_failure_storage(existing_text, retention)
         return CalibrationRunResult(
             status="cancelled", reason="cancelled", payload=None,
             material_elapsed_s=0.0, measurement_elapsed_s=0.0,
-            problems=("cancelled",))
-    # Acquire material first; its elapsed time is separate from the measurement.
-    material, material_elapsed, material_problems = acquire_material(
-        material_mode, real_dir=real_dir, progress_callback=progress_callback)
-    expected_source = "original" if material_mode == "real" else "synthetic"
+            problems=("cancelled",) + storage_problems, storage_action=action)
 
+    # Validate that the model can be built before fetching calibration material.
     built, entry = _build_context_tagger(settings)
     if getattr(built, "tagger", None) is None:
-        reason = str(getattr(built, "reason", "") or getattr(built, "kind", "") or "tagger initialization failed")
+        reason = str(
+            getattr(built, "reason", "") or getattr(built, "kind", "")
+            or "tagger initialization failed")
+        retention = _retention_context_without_tagger(settings, entry)
+        action, storage_problems = _finalize_failure_storage(existing_text, retention)
         return CalibrationRunResult(
             status="failed", reason="tagger_init_failed", payload=None,
-            material_elapsed_s=material_elapsed, measurement_elapsed_s=0.0,
-            problems=(reason,))
+            material_elapsed_s=0.0, measurement_elapsed_s=0.0,
+            problems=(reason,) + storage_problems, storage_action=action)
     tagger = built.tagger
     try:
-        context_material_source = (
-            material.material_source if material is not None else expected_source)
-        context = build_calibration_context(
-            settings, entry=entry, tagger=tagger, material_source=context_material_source)
-        batch_step, workers_step, batch_ceiling, workers_ceiling = _sweep_grid(context, tagger)
+        # Retention checks ignore material_source so changing the material type
+        # does not delete an otherwise valid saved result on failure/cancel.
+        retention_context = build_calibration_context(
+            settings, entry=entry, tagger=tagger, material_source=None)
+        batch_step, workers_step, batch_ceiling, workers_ceiling = _sweep_grid(
+            retention_context, tagger)
     finally:
         try:
             tagger.__dict__.pop("session", None)
@@ -778,32 +966,37 @@ def run_calibration(
         del tagger
         gc.collect()
 
-    if material is None:
-        transition_payload, action, transition_problems = _finalize_storage(
-            None, context=context, existing_text=existing_text)
-        return CalibrationRunResult(
-            status="failed", reason="material_failed", payload=transition_payload,
-            material_elapsed_s=material_elapsed, measurement_elapsed_s=0.0,
-            problems=tuple(material_problems) + tuple(transition_problems),
-            storage_action=action)
+    # Acquire material after the context probe; its elapsed time is separate.
+    material, material_elapsed, material_problems = acquire_material(
+        material_mode, real_dir=real_dir, progress_callback=progress_callback)
     if _cancelled():
         _, action, transition_problems = _finalize_storage(
-            None, context=context, existing_text=existing_text)
+            None, context=retention_context, existing_text=existing_text)
         return CalibrationRunResult(
             status="cancelled", reason="cancelled", payload=None,
             material_elapsed_s=material_elapsed, measurement_elapsed_s=0.0,
-            problems=tuple(transition_problems), storage_action=action)
+            problems=("cancelled",) + tuple(transition_problems), storage_action=action)
+    if material is None:
+        _, action, transition_problems = _finalize_storage(
+            None, context=retention_context, existing_text=existing_text)
+        return CalibrationRunResult(
+            status="failed", reason="material_failed", payload=None,
+            material_elapsed_s=material_elapsed, measurement_elapsed_s=0.0,
+            problems=tuple(material_problems) + tuple(transition_problems),
+            storage_action=action)
 
+    save_context = replace(retention_context, material_source=material.material_source)
     if progress_callback is not None:
         progress_callback("material_done", {"seconds": material_elapsed})
 
-    measurement_started = time.perf_counter()
+    measurement_started = time.monotonic()
+    deadline = measurement_started + CALIBRATION_BUDGET_S
     try:
         with tempfile.TemporaryDirectory(
                 prefix="calibration-", dir=str(constants.WRITABLE_BASE_DIR)) as tmp:
             work = Path(tmp)
             job_path = work / "job.json"
-            job_payload = _build_job_payload(settings, material.paths, entry)
+            job_payload = _build_job_payload(settings, material.paths, entry, save_context)
             job_path.write_text(json.dumps(job_payload, ensure_ascii=False), encoding="utf-8")
             result_dir = work / "results"
             result_dir.mkdir(parents=True, exist_ok=True)
@@ -814,6 +1007,10 @@ def run_calibration(
                     progress_callback(
                         "measure",
                         {"batch": condition.batch, "workers": condition.workers})
+                timeout = _remaining_timeout(deadline, CALIBRATION_CONDITION_TIMEOUT_S)
+                if timeout is None:
+                    return {"batch": condition.batch, "workers": condition.workers,
+                            "failed": True}
                 run_id = f"{base_run}-m-{condition.batch}x{condition.workers}"
                 return _run_child_condition(
                     job_path=job_path,
@@ -821,13 +1018,13 @@ def run_calibration(
                     run_id=run_id,
                     batch=condition.batch,
                     workers=condition.workers,
-                    timeout_s=CALIBRATION_CONDITION_TIMEOUT_S,
+                    timeout_s=timeout,
                     cancel_checker=cancel_checker,
                 )
 
             sweep = run_calibration_sweep(
                 measure=measure,
-                context=context,
+                context=save_context,
                 material_source=material.material_source,
                 batch_step=batch_step,
                 workers_step=workers_step,
@@ -835,18 +1032,18 @@ def run_calibration(
                 workers_ceiling=workers_ceiling,
                 budget_s=CALIBRATION_BUDGET_S,
                 knee_fraction=CALIBRATION_KNEE_FRACTION,
-                max_batch=context.max_batch,
-                fixed_batch_dim=context.fixed_batch_dim,
+                max_batch=save_context.max_batch,
+                fixed_batch_dim=save_context.fixed_batch_dim,
                 composition="measured",
                 full_verification=False,
                 cancel_checker=cancel_checker,
             )
             if sweep.status != "ok" or sweep.payload is None:
-                measurement_elapsed = max(0.0, time.perf_counter() - measurement_started)
+                measurement_elapsed = max(0.0, time.monotonic() - measurement_started)
                 status = "cancelled" if sweep.status == "cancelled" else (
                     "undetermined" if sweep.status in ("undetermined", "rejected") else "failed")
                 _, action, transition_problems = _finalize_storage(
-                    None, context=context, existing_text=existing_text)
+                    None, context=retention_context, existing_text=existing_text)
                 return CalibrationRunResult(
                     status=status, reason=str(sweep.reason or sweep.status),
                     payload=None,
@@ -857,15 +1054,27 @@ def run_calibration(
 
             selected = sweep.selection.values
             if selected is None or selected.batch is None or selected.workers is None:
-                measurement_elapsed = max(0.0, time.perf_counter() - measurement_started)
+                measurement_elapsed = max(0.0, time.monotonic() - measurement_started)
                 _, action, transition_problems = _finalize_storage(
-                    None, context=context, existing_text=existing_text)
+                    None, context=retention_context, existing_text=existing_text)
                 return CalibrationRunResult(
                     status="undetermined", reason="no_selection", payload=None,
                     material_elapsed_s=material_elapsed,
                     measurement_elapsed_s=measurement_elapsed,
                     problems=tuple(transition_problems), storage_action=action)
 
+            verify_timeout = _remaining_timeout(deadline, CALIBRATION_VERIFY_TIMEOUT_S)
+            if verify_timeout is None:
+                measurement_elapsed = max(0.0, time.monotonic() - measurement_started)
+                _, action, transition_problems = _finalize_storage(
+                    None, context=retention_context, existing_text=existing_text)
+                return CalibrationRunResult(
+                    status="undetermined", reason="budget_exceeded", payload=None,
+                    material_elapsed_s=material_elapsed,
+                    measurement_elapsed_s=measurement_elapsed,
+                    problems=("measurement budget exhausted before full verification",)
+                    + tuple(transition_problems),
+                    storage_action=action)
             if progress_callback is not None:
                 progress_callback(
                     "verify",
@@ -877,13 +1086,13 @@ def run_calibration(
                 run_id=verify_run,
                 batch=int(selected.batch),
                 workers=int(selected.workers),
-                timeout_s=CALIBRATION_VERIFY_TIMEOUT_S,
+                timeout_s=verify_timeout,
                 cancel_checker=cancel_checker,
             )
-            measurement_elapsed = max(0.0, time.perf_counter() - measurement_started)
+            measurement_elapsed = max(0.0, time.monotonic() - measurement_started)
             if verify.status == "cancelled" or _cancelled():
                 _, action, transition_problems = _finalize_storage(
-                    None, context=context, existing_text=existing_text)
+                    None, context=retention_context, existing_text=existing_text)
                 return CalibrationRunResult(
                     status="cancelled", reason="cancelled", payload=None,
                     material_elapsed_s=material_elapsed,
@@ -892,7 +1101,7 @@ def run_calibration(
                     storage_action=action)
             if not verify.adopted:
                 _, action, transition_problems = _finalize_storage(
-                    None, context=context, existing_text=existing_text)
+                    None, context=retention_context, existing_text=existing_text)
                 problems = tuple(verify.problems) or ("full verification failed",)
                 return CalibrationRunResult(
                     status="failed", reason="full_verification_failed", payload=None,
@@ -905,10 +1114,10 @@ def run_calibration(
                 "synthetic" if material.provenance == "generated_test_charts" else "measured")
             try:
                 final_payload = make_calibration_payload(
-                    app=context.app,
-                    model_identity=context.model_identity,
-                    effective_provider=context.effective_provider,
-                    onnx_threads=context.onnx_threads,
+                    app=save_context.app,
+                    model_identity=save_context.model_identity,
+                    effective_provider=save_context.effective_provider,
+                    onnx_threads=save_context.onnx_threads,
                     material_source=material.material_source,
                     batch=int(selected.batch),
                     workers=int(selected.workers),
@@ -917,17 +1126,17 @@ def run_calibration(
                 )
             except ValueError as exc:
                 _, action, transition_problems = _finalize_storage(
-                    None, context=context, existing_text=existing_text)
+                    None, context=retention_context, existing_text=existing_text)
                 return CalibrationRunResult(
                     status="failed", reason="invalid_payload", payload=None,
                     material_elapsed_s=material_elapsed,
                     measurement_elapsed_s=measurement_elapsed,
                     problems=(str(exc),) + tuple(transition_problems),
                     storage_action=action)
-            save_problems = calibration_save_problems(final_payload, context=context)
+            save_problems = calibration_save_problems(final_payload, context=save_context)
             if save_problems:
                 _, action, transition_problems = _finalize_storage(
-                    None, context=context, existing_text=existing_text)
+                    None, context=retention_context, existing_text=existing_text)
                 return CalibrationRunResult(
                     status="failed", reason="not_saveable", payload=None,
                     material_elapsed_s=material_elapsed,
@@ -935,7 +1144,7 @@ def run_calibration(
                     problems=tuple(save_problems) + tuple(transition_problems),
                     storage_action=action)
             stored_payload, action, write_problems = _finalize_storage(
-                final_payload, context=context, existing_text=existing_text)
+                final_payload, context=save_context, existing_text=existing_text)
             if stored_payload is None or write_problems:
                 return CalibrationRunResult(
                     status="failed", reason="save_failed", payload=None,
@@ -948,9 +1157,9 @@ def run_calibration(
                 measurement_elapsed_s=measurement_elapsed,
                 storage_action=action)
     except Exception as exc:  # noqa: BLE001 - calibration failure must never break the run
-        measurement_elapsed = max(0.0, time.perf_counter() - measurement_started)
+        measurement_elapsed = max(0.0, time.monotonic() - measurement_started)
         _, action, transition_problems = _finalize_storage(
-            None, context=context, existing_text=existing_text)
+            None, context=retention_context, existing_text=existing_text)
         return CalibrationRunResult(
             status="failed", reason="exception", payload=None,
             material_elapsed_s=material_elapsed,
@@ -973,13 +1182,16 @@ __all__ = [
     "build_calibration_worker_command",
     "calibration_material_dir",
     "calibration_store_path",
+    "count_target_images",
     "delete_stored_calibration",
     "describe_saved_calibration",
     "extract_real_material",
     "load_stored_calibration_payload",
     "load_stored_calibration_text",
+    "proposal_suppressed_for_settings",
     "propose_calibration",
     "resolve_calibration_values_for_tagger",
     "resolve_effective_pipeline_values",
     "run_calibration",
+    "validate_real_material_dir",
 ]

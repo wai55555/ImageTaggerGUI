@@ -1829,28 +1829,22 @@ class MainWindow(QMainWindow):
 
     # --- Calibration (batch/worker auto values) ---
 
-    def _target_image_count(self) -> int:
-        """Count images the next local-tagger run would process."""
+    def _target_image_count(self, limit: int | None = None) -> int:
+        """Count images the next local-tagger run would process, optionally capped."""
         try:
-            from tagging_core import (
-                filter_target_images,
-                get_image_paths_recursive,
-                parse_target_mode,
-            )
+            import calibration_core
 
             input_dir = Path(self.settings.paths.input_dir)
-            paths = get_image_paths_recursive(input_dir)
             selected_path = None
             current_item = self.image_list.currentItem()
             if current_item is not None:
                 selected_path = input_dir / current_item.data(Qt.ItemDataRole.UserRole + 1)
-            target_mode = parse_target_mode(
-                getattr(self.settings.behavior, "target_mode", "ALL"),
-                self.locale_manager.get_string)
-            paths = filter_target_images(
-                paths, target_mode, failed_paths=self._batch_failed_paths,
-                selected=selected_path)
-            return len(paths)
+            return calibration_core.count_target_images(
+                self.settings,
+                selected_path=selected_path,
+                failed_paths=self._batch_failed_paths,
+                stop_at=limit,
+            )
         except Exception as exc:  # noqa: BLE001 - count failure means no proposal
             write_debug_log(f"calibration: target image count failed: {exc!r}")
             return 0
@@ -1870,10 +1864,25 @@ class MainWindow(QMainWindow):
                 or not self._is_model_available()):
             self._start_tagging_thread()
             return
-        count = self._target_image_count()
         try:
             import calibration_core
 
+            # Suppression (explicit settings / valid saved result) is checked
+            # before any directory scan; the scan below is capped at the threshold.
+            if calibration_core.proposal_suppressed_for_settings(
+                    self.settings, model_type="tagger"):
+                self._start_tagging_thread()
+                return
+        except Exception as exc:  # noqa: BLE001 - proposal must never block processing
+            write_debug_log(f"calibration: proposal precheck failed: {exc!r}")
+            self._start_tagging_thread()
+            return
+        min_images = int(constants.CALIBRATION_PROPOSAL_MIN_IMAGES)
+        count = self._target_image_count(limit=min_images)
+        if count < min_images:
+            self._start_tagging_thread()
+            return
+        try:
             should_propose = calibration_core.propose_calibration(
                 self.settings, count, model_type="tagger")
         except Exception as exc:  # noqa: BLE001 - proposal must never block processing
@@ -1954,6 +1963,21 @@ class MainWindow(QMainWindow):
                 self.locale_manager.get_string("Calibration", "Error_Calibration_Busy"),
                 "orange")
             return
+        if material_mode == "real":
+            try:
+                import calibration_core
+
+                problem = calibration_core.validate_real_material_dir(real_dir)
+            except Exception:  # noqa: BLE001 - validation failure blocks real material
+                problem = "real_image_folder_not_found"
+            if problem is not None:
+                key = ("Error_Real_Folder_Required" if problem == "real_image_folder_required"
+                       else "Error_Real_Folder_Not_Found")
+                message = self.locale_manager.get_string("Calibration", key)
+                self.update_log(message, "red")
+                if self._calibration_dialog is not None:
+                    self._calibration_dialog.set_status(message)
+                return
         self._calibration_pending_start = False
         dialog = self._calibration_dialog
         if dialog is not None:

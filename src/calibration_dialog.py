@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtWidgets import (
@@ -166,6 +167,15 @@ class CalibrationDialog(QDialog):
 
     def _handle_calibrate(self) -> None:
         mode, real_dir = self.current_material()
+        if mode == "real":
+            if real_dir is None:
+                self.status_label.setText(
+                    self._get_string("Calibration", "Error_Real_Folder_Required"))
+                return
+            if not Path(real_dir).is_dir():
+                self.status_label.setText(
+                    self._get_string("Calibration", "Error_Real_Folder_Not_Found"))
+                return
         self._on_calibrate(mode, real_dir)
 
     def _handle_delete(self) -> None:

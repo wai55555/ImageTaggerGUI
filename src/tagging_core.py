@@ -290,6 +290,28 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
         return None, {}
 
 
+def _resolve_pipeline_batch_workers(tagger: Any, settings: dict[str, Any]) -> tuple[int, int]:
+    """Resolve explicit settings + injected calibration values safely.
+
+    Calibration failures must fall back to the explicit/table path rather than
+    aborting the tagging loop.
+    """
+    batch = settings.get('ONNX_BATCH_SIZE', 0)
+    workers = settings.get('ONNX_PREPROCESS_WORKERS', 0)
+    if 'CALIBRATION_VALUES' in settings:
+        try:
+            import calibration_core
+
+            batch, workers, _ = calibration_core.resolve_effective_pipeline_values(
+                tagger, settings)
+        except Exception as exc:  # noqa: BLE001 - calibration must not abort tagging
+            _engine_core.log_dbg(
+                f"calibration: resolution failed; using explicit/table values: {exc!r}")
+            batch = settings.get('ONNX_BATCH_SIZE', 0)
+            workers = settings.get('ONNX_PREPROCESS_WORKERS', 0)
+    return batch, workers
+
+
 def _write_tag_outcome(
     *,
     results,
@@ -599,13 +621,7 @@ def process_image_loop(
             localize=_get_string_internal,
             on_accounted=(lambda change: changes_out.append(change)) if changes_out is not None else None,
         )
-        _run_batch = settings.get('ONNX_BATCH_SIZE', 0)
-        _run_workers = settings.get('ONNX_PREPROCESS_WORKERS', 0)
-        if 'CALIBRATION_VALUES' in settings:
-            import calibration_core
-
-            _run_batch, _run_workers, _ = calibration_core.resolve_effective_pipeline_values(
-                tagger, settings)
+        _run_batch, _run_workers = _resolve_pipeline_batch_workers(tagger, settings)
         _pipe_result = run_tagging(
             tagger, image_paths,
             thresholds=settings.get('TAG_THRESHOLDS'),

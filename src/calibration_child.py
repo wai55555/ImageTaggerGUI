@@ -152,6 +152,16 @@ def execute_calibration_job(
                 reason = str(getattr(build_result, "reason", "") or getattr(build_result, "kind", ""))
             _write_failure(result_path, run_id, batch, workers, reason or "tagger initialization failed")
             return 0
+        expected_provider = str(job.get("expected_provider", "") or "").strip()
+        if not expected_provider:
+            raise ValueError("calibration job has no expected provider")
+        actual_provider = str(getattr(tagger, "effective_provider", "") or "")
+        if actual_provider != expected_provider:
+            _write_failure(
+                result_path, run_id, batch, workers,
+                f"calibration provider mismatch: expected {expected_provider}, "
+                f"got {actual_provider or 'unknown'}")
+            return 0
         thresholds, max_tags = _thresholds_for_entry(entry)
         runner = run_pipeline_fn or _default_run_pipeline
         started = clock()
