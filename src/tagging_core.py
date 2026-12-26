@@ -239,6 +239,22 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
         tagger = built.tagger
         model_path = built.model_path
 
+        # 保存済みの較正結果を、実効 provider / 固定 batch 次元を含む現在の条件で
+        # 検証してから、明示設定とは別の型（CalibrationValues）の注入点へ渡す。
+        # 明示設定（onnx_batch_size / onnx_preprocess_workers）は書き換えない。
+        calibration_values = None
+        try:
+            import calibration_core
+
+            calibration_values, calibration_problems = (
+                calibration_core.resolve_calibration_values_for_tagger(tagger, app_settings))
+            if calibration_problems:
+                _engine_core.log_dbg(
+                    "calibration: saved result is not applied: "
+                    + "; ".join(str(p) for p in calibration_problems))
+        except Exception as exc:  # noqa: BLE001 - calibration must never block tagging
+            _engine_core.log_dbg(f"calibration: could not resolve saved result: {exc!r}")
+
         settings_dict: dict[str, Any] = {
             'INPUT_DIR': Path(app_settings.paths.input_dir),
             'MODEL_PATH': model_path,
@@ -252,6 +268,9 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
             'ONNX_BATCH_SIZE': normalize_hidden_onnx_value(getattr(app_settings.behavior, "onnx_batch_size", 0), 64),
             'ONNX_PREPROCESS_WORKERS': normalize_hidden_onnx_value(getattr(app_settings.behavior, "onnx_preprocess_workers", 0), 16),
             'ONNX_THREADS': _normalize_onnx_threads(getattr(app_settings.behavior, "onnx_threads", 0)),
+            # 較正値は明示設定と区別できる注入点。None でもキーを置き、ループ側で
+            # エンジンの resolve_batch_workers_with_calibration を通す。
+            'CALIBRATION_VALUES': calibration_values,
         }
 
         # Surface a model_config.json whose ui.categories does not cover what its tag file
@@ -269,6 +288,28 @@ def setup_tagger_from_settings(app_settings: AppSettings, get_string: GetString 
         _engine_core.log_dbg(f"Error during Tagger initialization: {type(e).__name__}: {e}")
         _engine_core.log_dbg(f"Traceback: {traceback.format_exc()}")
         return None, {}
+
+
+def _resolve_pipeline_batch_workers(tagger: Any, settings: dict[str, Any]) -> tuple[int, int]:
+    """Resolve explicit settings + injected calibration values safely.
+
+    Calibration failures must fall back to the explicit/table path rather than
+    aborting the tagging loop.
+    """
+    batch = settings.get('ONNX_BATCH_SIZE', 0)
+    workers = settings.get('ONNX_PREPROCESS_WORKERS', 0)
+    if 'CALIBRATION_VALUES' in settings:
+        try:
+            import calibration_core
+
+            batch, workers, _ = calibration_core.resolve_effective_pipeline_values(
+                tagger, settings)
+        except Exception as exc:  # noqa: BLE001 - calibration must not abort tagging
+            _engine_core.log_dbg(
+                f"calibration: resolution failed; using explicit/table values: {exc!r}")
+            batch = settings.get('ONNX_BATCH_SIZE', 0)
+            workers = settings.get('ONNX_PREPROCESS_WORKERS', 0)
+    return batch, workers
 
 
 def _write_tag_outcome(
@@ -580,12 +621,13 @@ def process_image_loop(
             localize=_get_string_internal,
             on_accounted=(lambda change: changes_out.append(change)) if changes_out is not None else None,
         )
+        _run_batch, _run_workers = _resolve_pipeline_batch_workers(tagger, settings)
         _pipe_result = run_tagging(
             tagger, image_paths,
             thresholds=settings.get('TAG_THRESHOLDS'),
             max_tags=settings.get('MAX_TAGS_PER_CATEGORY'),
-            batch_setting=settings.get('ONNX_BATCH_SIZE', 0),
-            workers_setting=settings.get('ONNX_PREPROCESS_WORKERS', 0),
+            batch_setting=_run_batch,
+            workers_setting=_run_workers,
             onnx_threads_setting=settings.get('ONNX_THREADS', 0),
             hooks=_hooks,
             progress_cb=progress_cb, stop_checker=stop_checker,
