@@ -69,6 +69,13 @@ else:
         if sys.stderr is not None:
             print(f"prepare_runtime unavailable: {_prepare_error!r}", file=sys.stderr)
 
+# Calibration measurement child process (isolated by calibration_core's
+# supervisor). Handle it before importing Qt / constructing the main window.
+if len(sys.argv) >= 2 and sys.argv[1] == "--calibration-worker":
+    from calibration_child import main as _calibration_child_main
+
+    sys.exit(_calibration_child_main(sys.argv[2:]))
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle

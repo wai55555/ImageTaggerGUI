@@ -582,8 +582,18 @@ class Ui_MainWindow:
         main_window.category_settings_button.setStyleSheet("font-size: 12pt; padding: 4px 10px;")
         main_window.category_settings_button.clicked.connect(main_window._open_category_settings_dialog)
 
+        main_window.calibration_button = QPushButton(
+            main_window.locale_manager.get_string("MainWindow", "Calibration_Button"))
+        main_window.calibration_button.setToolTip(
+            main_window.locale_manager.get_string("MainWindow", "Calibration_Tooltip"))
+        main_window.calibration_button.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        main_window.calibration_button.setStyleSheet("font-size: 12pt; padding: 4px 10px;")
+        main_window.calibration_button.clicked.connect(main_window._open_calibration_dialog)
+
         layout.addWidget(thresh_group, 1)
         layout.addWidget(limit_group, 1)
+        layout.addWidget(main_window.calibration_button, 0)
         layout.addWidget(main_window.category_settings_button, 0)
         return widget
 

@@ -206,6 +206,13 @@ else:
     _PIXAI_DIR = _NEW_PIXAI_DIR
 MODEL_PATH = _PIXAI_DIR / "model.onnx"
 
+# --- Calibration (batch/workers auto values) ---
+# 較正材料キャッシュと保存結果は書き込み可能なユーザーデータ置き場に置く。
+CALIBRATION_MATERIAL_DIR = WRITABLE_BASE_DIR / "calibration_material"
+CALIBRATION_STORE_PATH = WRITABLE_BASE_DIR / "calibration.json"
+# 較正を開始前に提案するのは「大規模処理」だけ。小規模処理では通知しない。
+CALIBRATION_PROPOSAL_MIN_IMAGES = 500
+
 
 def model_roots() -> list[Path]:
     """Model search order: user-writable models/ before the bundled resource copy."""

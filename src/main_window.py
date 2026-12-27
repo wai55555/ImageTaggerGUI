@@ -1,3 +1,4 @@
+import copy
 import os
 import sys
 import time
@@ -72,6 +73,7 @@ import constants
 import tag_utils
 import vlm_config
 from app_settings import load_config, load_settings, save_config  # Updated import
+from calibration_workflow import CalibrationWorkflow
 from custom_dialogs import ClickableLabel, ImageViewerDialog
 from custom_widgets import PathLineEdit, TagListWidget
 from grid_view_widget import GridViewWidget
@@ -414,6 +416,7 @@ class MainWindow(QMainWindow):
         # _rebalance_right_splitter がモード切替時だけ縦割当を組み替えるための差分基準。
         self._last_text_ui: bool | None = None
         self._category_settings_dialog: QDialog | None = None
+        self._calibration_dialog = None
         self._image_viewer_dialog: ImageViewerDialog | None = None
         
         
@@ -430,6 +433,16 @@ class MainWindow(QMainWindow):
         self._settings_binding = SettingsBinding(self)
         # スレッド・ワーカーの生成/停止/後始末（REQ-6.1）。
         self._workers = WorkerHost(self)
+        # 較正（バッチ/ワーカー自動値）の実行と進行管理。
+        self._calibration_workflow = CalibrationWorkflow(self)
+        self._calibration_workflow.progress.connect(self._on_calibration_progress)
+        self._calibration_workflow.finished.connect(self._on_calibration_finished)
+        self._calibration_pending_start = False
+        # Snapshot of settings/target captured when the user accepts the
+        # pre-run calibration proposal; used when the pending run resumes after
+        # calibration (even if the input folder changed while cancelling).
+        self._calibration_pending_snapshot = None
+        self._pending_start_snapshot = None
         
         self.tag_translation_map: dict[str, list[str]] = {}
         # REQ-4.7 / R31-1: 翻訳 CSV の「正本」が現れたかを判定するためのスタンプ。
@@ -1417,6 +1430,8 @@ class MainWindow(QMainWindow):
         # 書き換えるので同じ錠に入れる。
         if hasattr(self, "use_gpu_check"):
             self.use_gpu_check.setEnabled(enabled)
+        if hasattr(self, "calibration_button"):
+            self.calibration_button.setEnabled(enabled)
         self.undo_button.setEnabled(enabled and self.undo_manager.can_undo())
         self.redo_button.setEnabled(enabled and self.undo_manager.can_redo())
         if enabled:
@@ -1487,6 +1502,8 @@ class MainWindow(QMainWindow):
 
         # 更新チェックと GPU ダウンロードは StartupPrompts が自分の系統を止めて待つ
         self._startup.stop_all()
+        # 実行中の較正（子プロセス監督を含む）も停止して待つ。
+        self._calibration_workflow.stop_all()
 
         # Now, wait for them to finish
         for thread, worker in threads_to_stop:
@@ -1811,10 +1828,286 @@ class MainWindow(QMainWindow):
             # 「VLM接続を使う」ならローカルモデル不要 -> モデル未DLでも起動できる。
             if self.settings.vlm.enabled or self._is_model_available():
                 self.update_log(self.locale_manager.get_string("MainWindow", "Starting_Tagging_Process"), "black")
-                self._start_tagging_thread()
+                self._request_tagging_start_with_calibration()
             else:
                 # _start_download_thread() logs "Starting_Model_Download" itself.
                 self._start_download_thread()
+
+    # --- Calibration (batch/worker auto values) ---
+
+    def _target_image_count(self, limit: int | None = None) -> int:
+        """Count images the next local-tagger run would process, optionally capped."""
+        try:
+            import calibration_core
+
+            input_dir = Path(self.settings.paths.input_dir)
+            selected_path = None
+            current_item = self.image_list.currentItem()
+            if current_item is not None:
+                selected_path = input_dir / current_item.data(Qt.ItemDataRole.UserRole + 1)
+            return calibration_core.count_target_images(
+                self.settings,
+                selected_path=selected_path,
+                failed_paths=self._batch_failed_paths,
+                stop_at=limit,
+            )
+        except Exception as exc:  # noqa: BLE001 - count failure means no proposal
+            write_debug_log(f"calibration: target image count failed: {exc!r}")
+            return 0
+
+    def _request_tagging_start_with_calibration(self) -> None:
+        """Offer calibration before large local-tagger runs, then start tagging."""
+        if self._calibration_workflow.is_running():
+            self.update_log(
+                self.locale_manager.get_string("Calibration", "Error_Calibration_Busy"),
+                "orange")
+            return
+        if self._is_shutting_down:
+            return
+        entry = self._current_model_entry()
+        if (bool(getattr(self.settings.vlm, "enabled", False))
+                or getattr(entry, "model_type", "tagger") != "tagger"
+                or not self._is_model_available()):
+            self._start_tagging_thread()
+            return
+        try:
+            import calibration_core
+
+            # Suppression (explicit settings / valid saved result) is checked
+            # before any directory scan; the scan below is capped at the threshold.
+            if calibration_core.proposal_suppressed_for_settings(
+                    self.settings, model_type="tagger"):
+                self._start_tagging_thread()
+                return
+        except Exception as exc:  # noqa: BLE001 - proposal must never block processing
+            write_debug_log(f"calibration: proposal precheck failed: {exc!r}")
+            self._start_tagging_thread()
+            return
+        min_images = int(constants.CALIBRATION_PROPOSAL_MIN_IMAGES)
+        count = self._target_image_count(limit=min_images)
+        if count < min_images:
+            self._start_tagging_thread()
+            return
+        try:
+            should_propose = calibration_core.propose_calibration(
+                self.settings, count, model_type="tagger")
+        except Exception as exc:  # noqa: BLE001 - proposal must never block processing
+            write_debug_log(f"calibration: proposal check failed: {exc!r}")
+            should_propose = False
+        if not should_propose:
+            self._start_tagging_thread()
+            return
+
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setWindowTitle(self.locale_manager.get_string("Calibration", "Prompt_Title"))
+        prompt_key = (
+            "Prompt_Body_At_Least" if count >= min_images else "Prompt_Body")
+        msg.setText(self.locale_manager.get_string(
+            "Calibration", prompt_key, count=count))
+        calibrate_btn = msg.addButton(
+            self.locale_manager.get_string("Calibration", "Prompt_Calibrate"),
+            QMessageBox.ButtonRole.AcceptRole)
+        msg.addButton(
+            self.locale_manager.get_string("Calibration", "Prompt_Skip"),
+            QMessageBox.ButtonRole.RejectRole)
+        msg.exec()
+        clicked = msg.clickedButton()
+        msg.deleteLater()
+        if clicked is calibrate_btn:
+            snapshot = copy.deepcopy(self.settings)
+            input_dir = Path(snapshot.paths.input_dir)
+            selected_path = None
+            current_item = self.image_list.currentItem()
+            if current_item is not None:
+                selected_path = input_dir / current_item.data(Qt.ItemDataRole.UserRole + 1)
+            failed_paths = [Path(p) for p in self._batch_failed_paths]
+            model_type = str(getattr(entry, "model_type", "tagger"))
+            self._calibration_pending_snapshot = (
+                snapshot, selected_path, failed_paths, model_type)
+            self._calibration_pending_start = True
+            started = self._calibration_workflow.start(
+                material_mode="charts", real_dir=None, show_progress_dialog=True)
+            if not started:
+                self._calibration_pending_start = False
+                self._calibration_pending_snapshot = None
+                self._start_tagging_thread()
+        else:
+            self._calibration_pending_snapshot = None
+            self._start_tagging_thread()
+
+    @Slot()
+    def _open_calibration_dialog(self):
+        """Open the calibration settings dialog (material, result, recalibrate/delete)."""
+        from calibration_dialog import CalibrationDialog
+
+        if self._calibration_dialog is not None and self._calibration_dialog.isVisible():
+            self._calibration_dialog.raise_()
+            self._calibration_dialog.activateWindow()
+            return
+        dialog = CalibrationDialog(
+            self,
+            get_string=self.locale_manager.get_string,
+            settings=self.settings,
+            on_calibrate=self._start_calibration_from_dialog,
+            on_delete=self._delete_saved_calibration,
+            status_provider=self._saved_calibration_status,
+        )
+        self._calibration_dialog = dialog
+        if self._calibration_workflow.is_running():
+            dialog.set_running(True)
+        dialog.finished.connect(self._on_calibration_dialog_finished)
+        dialog.show()
+
+    @Slot(int)
+    def _on_calibration_dialog_finished(self, _result: int = 0):
+        self._calibration_dialog = None
+
+    def _saved_calibration_status(self):
+        try:
+            import calibration_core
+
+            return calibration_core.describe_saved_calibration(self.settings)
+        except Exception as exc:  # noqa: BLE001
+            write_debug_log(f"calibration: saved status check failed: {exc!r}")
+            return None
+
+    def _start_calibration_from_dialog(self, material_mode: str, real_dir: str | None) -> None:
+        if self._calibration_workflow.is_running():
+            self.update_log(
+                self.locale_manager.get_string("Calibration", "Error_Calibration_Busy"),
+                "orange")
+            return
+        if self._is_processing():
+            self.update_log(
+                self.locale_manager.get_string("Calibration", "Error_Calibration_Busy"),
+                "orange")
+            return
+        if material_mode == "real":
+            try:
+                import calibration_core
+
+                problem = calibration_core.validate_real_material_dir(real_dir)
+            except Exception:  # noqa: BLE001 - validation failure blocks real material
+                problem = "real_image_folder_not_found"
+            if problem is not None:
+                key = ("Error_Real_Folder_Required" if problem == "real_image_folder_required"
+                       else "Error_Real_Folder_Not_Found")
+                message = self.locale_manager.get_string("Calibration", key)
+                self.update_log(message, "red")
+                if self._calibration_dialog is not None:
+                    self._calibration_dialog.set_status(message)
+                return
+        self._calibration_pending_start = False
+        self._calibration_pending_snapshot = None
+        self._pending_start_snapshot = None
+        dialog = self._calibration_dialog
+        if dialog is not None:
+            dialog.set_running(True)
+        started = self._calibration_workflow.start(
+            material_mode=material_mode, real_dir=real_dir,
+            show_progress_dialog=True)
+        if not started and dialog is not None:
+            dialog.set_running(False)
+
+    def _delete_saved_calibration(self) -> None:
+        try:
+            import calibration_core
+
+            ok = calibration_core.delete_stored_calibration()
+        except Exception as exc:  # noqa: BLE001
+            write_debug_log(f"calibration: delete failed: {exc!r}")
+            ok = False
+        key = "Log_Delete_Done" if ok else "Log_Delete_Failed"
+        self.update_log(
+            self.locale_manager.get_string("Calibration", key),
+            "blue" if ok else "red")
+
+    def _take_pending_start_context(self):
+        context = self._pending_start_snapshot
+        self._pending_start_snapshot = None
+        return context
+
+    @Slot(str)
+    def _on_calibration_progress(self, text: str) -> None:
+        dialog = self._calibration_dialog
+        if dialog is not None:
+            dialog.set_status(text)
+
+    def _calibration_result_text(self, result: Mapping[str, Any]) -> str:
+        status = str(result.get("status", "failed"))
+        material = float(result.get("material_elapsed_s", 0.0) or 0.0)
+        measurement = float(result.get("measurement_elapsed_s", 0.0) or 0.0)
+        raw_payload = result.get("payload")
+        payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
+        if status == "ok":
+            return self.locale_manager.get_string(
+                "Calibration", "Log_Result_Ok",
+                batch=payload.get("batch", "?"),
+                workers=payload.get("workers", "?"),
+                material_seconds=material,
+                measurement_seconds=measurement)
+        if status == "cancelled":
+            return self.locale_manager.get_string(
+                "Calibration", "Log_Result_Cancelled",
+                material_seconds=material, measurement_seconds=measurement)
+        reason = str(result.get("reason", "") or "unknown")
+        if status == "undetermined":
+            return self.locale_manager.get_string(
+                "Calibration", "Log_Result_Undetermined", reason=reason,
+                material_seconds=material, measurement_seconds=measurement)
+        return self.locale_manager.get_string(
+            "Calibration", "Log_Result_Failed", reason=reason,
+            material_seconds=material, measurement_seconds=measurement)
+
+    @Slot(object)
+    def _on_calibration_finished(self, result: Any) -> None:
+        data = result if isinstance(result, Mapping) else {
+            "status": "failed", "reason": "invalid_result", "payload": None,
+            "material_elapsed_s": 0.0, "measurement_elapsed_s": 0.0,
+            "problems": ["invalid calibration result"],
+        }
+        text = self._calibration_result_text(data)
+        status = str(data.get("status", "failed"))
+        color = "green" if status == "ok" else ("orange" if status in ("cancelled", "undetermined") else "red")
+        self.update_log(text, color)
+        write_debug_log(
+            f"calibration result: status={status} reason={data.get('reason')} "
+            f"material_s={float(data.get('material_elapsed_s', 0.0) or 0.0):.3f} "
+            f"measurement_s={float(data.get('measurement_elapsed_s', 0.0) or 0.0):.3f} "
+            f"problems={list(data.get('problems', []) or [])} "
+            f"storage={data.get('storage_action', '')}")
+        if str(data.get("storage_action", "")) == "kept_previous":
+            self.update_log(
+                self.locale_manager.get_string("Calibration", "Log_Result_Kept_Previous"),
+                "blue")
+        dialog = self._calibration_dialog
+        if dialog is not None:
+            dialog.set_running(False)
+            dialog.set_status(text)
+            dialog.refresh_saved_status()
+        if self._calibration_pending_start:
+            self._calibration_pending_start = False
+            pending_snapshot = self._calibration_pending_snapshot
+            self._calibration_pending_snapshot = None
+            if not self._is_shutting_down:
+                if self._is_processing():
+                    # Another run started during the calibration wait; discard the
+                    # stored target so a later manual start cannot reuse stale settings.
+                    write_debug_log(
+                        "calibration resume discarded because another run is active")
+                    self.update_log(
+                        self.locale_manager.get_string(
+                            "Calibration", "Log_Pending_Resume_Cancelled"),
+                        "orange")
+                else:
+                    # Whether calibration succeeded, failed, was cancelled or was
+                    # undetermined, continue the original processing with the snapshot
+                    # captured at proposal time (input folder changes during the
+                    # cancellation wait must not retarget the pending run).
+                    if pending_snapshot is not None:
+                        self._pending_start_snapshot = pending_snapshot
+                    self._start_tagging_thread()
 
     def _settings_snapshot(self):
         return self._workers._settings_snapshot()

@@ -171,21 +171,48 @@ class WorkerHost:
         開始時点の設定の複製をワーカーへ渡す（次回開始から新しい値が効く）。"""
         return copy.deepcopy(self.mw.settings)
 
+    def _discard_pending_start(self, pending: Any, reason: str) -> None:
+        if pending is None:
+            return
+        write_debug_log(
+            f"_start_tagging_thread: discarding pending calibration resume ({reason})")
+        self.mw.update_log(
+            self.mw.locale_manager.get_string("Calibration", "Log_Pending_Resume_Cancelled"),
+            "orange")
+
     def _start_tagging_thread(self):
         """Initializes and starts the _ui("TaggerThreadWorker")."""
+        take_pending = getattr(self.mw, "_take_pending_start_context", None)
+        pending: Any = take_pending() if callable(take_pending) else None
         if self._is_processing():
             # REQ-2.3: 一括処理中などに開始経路が生きていても、ここで止まる。
             write_debug_log("_start_tagging_thread ignored while processing")
+            self._discard_pending_start(pending, "another run is active")
             return
         if self.mw._tagger_thread and self.mw._tagger_thread.isRunning():
             self.mw.update_log(self.mw.locale_manager.get_string("MainWindow", "Warning_Tagging_Already_Running"), "orange")
+            self._discard_pending_start(pending, "tagger thread is already running")
             return
 
         self.mw._cleanup_tagger_thread()
 
+        if pending is not None:
+            snapshot, selected_path, failed_paths, model_type = pending
+            effective_settings = snapshot
+            has_selected = selected_path is not None
+        else:
+            snapshot = None
+            effective_settings = self.mw.settings
+            model_type = str(getattr(
+                self.mw._current_model_entry(), "model_type", "tagger"))
+            current_item = self.mw.image_list.currentItem()
+            has_selected = current_item is not None
+            selected_path = None
+
         # 「選択画像のみ」で画像が未選択なら空実行。専用の1行ログを出して即戻る
         # （既存の「画像がありません」を流用しない。260903_vlm-gap-fix.md todo 5）。
-        if str(self.mw.settings.behavior.target_mode).upper() == "SELECTED" and self.mw.image_list.currentItem() is None:
+        if (str(effective_settings.behavior.target_mode).upper() == "SELECTED"
+                and not has_selected):
             self.mw.update_log(self.mw.locale_manager.get_string("MainWindow", "Target_No_Selected"), "orange")
             return
 
@@ -195,25 +222,23 @@ class WorkerHost:
         self.mw._update_ui_for_processing(True, 'tagging')
 
         # Get selected file to prioritize it
-        selected_path: Path | None = None
-        current_item = self.mw.image_list.currentItem()
-        if current_item:
-            relative_path = current_item.data(Qt.ItemDataRole.UserRole + 1)
-            selected_path = Path(self.mw.settings.paths.input_dir) / relative_path
+        if pending is None:
+            current_item = self.mw.image_list.currentItem()
+            if current_item:
+                relative_path = current_item.data(Qt.ItemDataRole.UserRole + 1)
+                selected_path = Path(self.mw.settings.paths.input_dir) / relative_path
+            failed_paths = list(self.mw._batch_failed_paths)
+            snapshot = self.mw._settings_snapshot()
 
         # Which worker class to instantiate is the one piece of model_type branching that
         # lives outside ModelModeController: it's a thread/worker-startup decision, not a
         # UI display-state one (design.md 6.8節 "スコープ外の明記").
         # 「VLM接続を使う」が ON ならネットワーク VLM（ローカルモデル不要、tagger でも
         # captioner でも VLM が担当）。OFF なら従来どおりモデル種別で分岐。
-        use_vlm = bool(self.mw.settings.vlm.enabled)
-        is_captioner = (not use_vlm) and self.mw._current_model_entry().model_type == "captioner"
-
-        # 「失敗のみ」モード用のセッション失敗集合を渡す（他モードでは無視される）。
-        failed_paths = list(self.mw._batch_failed_paths)
+        use_vlm = bool(effective_settings.vlm.enabled)
+        is_captioner = (not use_vlm) and model_type == "captioner"
 
         self.mw._tagger_thread = new_qthread()
-        snapshot = self.mw._settings_snapshot()
         if use_vlm:
             self.mw._tagger_worker = _ui("VlmCaptionWorker")(
                 snapshot, self.mw._make_decision_requester(), self.mw.locale_manager.get_string,
