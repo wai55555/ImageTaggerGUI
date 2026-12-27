@@ -1983,6 +1983,19 @@ class MainWindow(QMainWindow):
                 self.locale_manager.get_string("Calibration", "Error_Calibration_Busy"),
                 "orange")
             return
+        entry = self._current_model_entry()
+        if getattr(entry, "model_type", "tagger") != "tagger":
+            message = self.locale_manager.get_string("Calibration", "Error_Not_Tagger")
+            self.update_log(message, "red")
+            if self._calibration_dialog is not None:
+                self._calibration_dialog.set_status(message)
+            return
+        if not self._is_model_available():
+            message = self.locale_manager.get_string("Calibration", "Error_Model_Not_Installed")
+            self.update_log(message, "red")
+            if self._calibration_dialog is not None:
+                self._calibration_dialog.set_status(message)
+            return
         if material_mode == "real":
             try:
                 import calibration_core
@@ -2071,6 +2084,12 @@ class MainWindow(QMainWindow):
         status = str(data.get("status", "failed"))
         color = "green" if status == "ok" else ("orange" if status in ("cancelled", "undetermined") else "red")
         self.update_log(text, color)
+        if status == "failed":
+            problem_texts = [str(p) for p in (data.get("problems", []) or []) if str(p)]
+            if problem_texts:
+                self.update_log(self.locale_manager.get_string(
+                    "Calibration", "Log_Result_Problems",
+                    problems="; ".join(problem_texts)), "red")
         write_debug_log(
             f"calibration result: status={status} reason={data.get('reason')} "
             f"material_s={float(data.get('material_elapsed_s', 0.0) or 0.0):.3f} "

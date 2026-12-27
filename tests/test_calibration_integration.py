@@ -1016,6 +1016,10 @@ def test_main_window_rejects_missing_real_folder_before_workflow(monkeypatch, tm
         statuses = []
         workflow_starts = []
         monkeypatch.setattr(w, "update_log", lambda message, color="black": logs.append(message))
+        monkeypatch.setattr(w, "_is_model_available", lambda: True)
+        monkeypatch.setattr(
+            w, "_current_model_entry",
+            lambda: SimpleNamespace(model_type="tagger", model_id="camie_tagger_v2"))
         monkeypatch.setattr(w, "_calibration_workflow", SimpleNamespace(
             is_running=lambda: False,
             start=lambda **kw: workflow_starts.append(kw) or True,
@@ -1263,6 +1267,71 @@ def test_worker_host_discards_pending_resume_on_processing_guard(monkeypatch, tm
             "Calibration", "Log_Pending_Resume_Cancelled")
     finally:
         w._is_bulk_deleting = False
+        w.close()
+
+
+def test_calibration_start_rejects_unavailable_or_non_tagger_model(monkeypatch, tmp_path):
+    w = _main_window_for_calibration(monkeypatch, tmp_path)
+    try:
+        _qapp().processEvents()
+        logs = []
+        statuses = []
+        running = []
+        starts = []
+        monkeypatch.setattr(w, "update_log", lambda message, color="black": logs.append(message))
+        monkeypatch.setattr(w, "_is_model_available", lambda: False)
+        monkeypatch.setattr(
+            w, "_current_model_entry",
+            lambda: SimpleNamespace(model_type="tagger", model_id="camie_tagger_v2"))
+        w._calibration_dialog = SimpleNamespace(
+            set_status=statuses.append, set_running=running.append)
+        w._calibration_workflow = SimpleNamespace(
+            is_running=lambda: False,
+            start=lambda **kw: starts.append(kw) or True,
+            stop_all=lambda: None,
+        )
+        w._start_calibration_from_dialog("charts", None)
+        assert starts == []
+        assert logs[-1] == w.locale_manager.get_string(
+            "Calibration", "Error_Model_Not_Installed")
+        assert statuses[-1] == logs[-1]
+
+        monkeypatch.setattr(w, "_is_model_available", lambda: True)
+        monkeypatch.setattr(
+            w, "_current_model_entry",
+            lambda: SimpleNamespace(model_type="captioner", model_id="florence2_base_ft"))
+        w._start_calibration_from_dialog("charts", None)
+        assert starts == []
+        assert logs[-1] == w.locale_manager.get_string(
+            "Calibration", "Error_Not_Tagger")
+        assert statuses[-1] == logs[-1]
+
+        monkeypatch.setattr(
+            w, "_current_model_entry",
+            lambda: SimpleNamespace(model_type="tagger", model_id="camie_tagger_v2"))
+        w._start_calibration_from_dialog("charts", None)
+        assert len(starts) == 1
+    finally:
+        w.close()
+
+
+def test_calibration_failure_logs_problem_details(monkeypatch, tmp_path):
+    w = _main_window_for_calibration(monkeypatch, tmp_path)
+    try:
+        _qapp().processEvents()
+        logs = []
+        monkeypatch.setattr(w, "update_log", lambda message, color="black": logs.append(message))
+        w._on_calibration_finished({
+            "status": "failed", "reason": "tagger_init_failed", "payload": None,
+            "material_elapsed_s": 0.0, "measurement_elapsed_s": 0.0,
+            "problems": ["model file not found: C:/missing/model.onnx"],
+            "storage_action": "dropped",
+        })
+        detail = w.locale_manager.get_string(
+            "Calibration", "Log_Result_Problems",
+            problems="model file not found: C:/missing/model.onnx")
+        assert detail in logs
+    finally:
         w.close()
 
 
