@@ -9,6 +9,7 @@ Run:  rtk pytest tests/test_gpu_main_window.py -q
 import os
 import sys
 from pathlib import Path
+from typing import ClassVar
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -334,31 +335,27 @@ def _patch_gpu_usable(monkeypatch, *, usable: bool):
     monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: usable)
 
 
-def test_gpu_checkbox_hidden_when_cuda_provider_unavailable(monkeypatch):
-    """No CUDAExecutionProvider (CPU-only onnxruntime build) -> the checkbox must
-    not be offered at all, matching _maybe_prompt_gpu_setup's own gating.
-
-    Uses isHidden() rather than isVisible(): the MainWindow in these tests is
-    never .show()n, so isVisible() (which also checks the whole ancestor chain)
-    would be False for every child widget regardless of setVisible(), making
-    that assertion pass even if the gating logic were deleted entirely.
-    isHidden() reflects only this widget's own explicit hidden/shown state."""
+def test_gpu_checkbox_visible_when_cuda_provider_unavailable(monkeypatch):
+    """No CUDAExecutionProvider (CPU-only build) -> checkbox is still visible
+    but starts unchecked because the GPU runtime is not ready."""
     _patch_gpu_usable(monkeypatch, usable=False)
     w = _mw_ready()
-    assert w.use_gpu_check.isHidden() is True
+    assert w.use_gpu_check.isHidden() is False
+    assert w.use_gpu_check.isChecked() is False
     w.close()
 
 
-def test_gpu_checkbox_hidden_when_components_not_downloaded(monkeypatch):
-    """CUDAExecutionProvider is compiled in, but GPU components haven't been
-    downloaded yet -> still hidden (there is nothing to actually run on)."""
+def test_gpu_checkbox_visible_when_components_not_downloaded(monkeypatch):
+    """Components not downloaded -> checkbox stays visible and unchecked so
+    checking it offers the download confirmation."""
     import onnxruntime
     monkeypatch.setattr(onnxruntime, "get_available_providers",
                         lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
     from tagger_engine import providers as OP
     monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: False)
     w = _mw_ready()
-    assert w.use_gpu_check.isHidden() is True
+    assert w.use_gpu_check.isHidden() is False
+    assert w.use_gpu_check.isChecked() is False
     w.close()
 
 
@@ -628,7 +625,8 @@ def test_gpu_checkbox_hidden_when_only_other_kind_usable(monkeypatch, tmp_path):
     (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = auto\n", encoding="utf-8")
     w = _mw_ready()
     assert w.use_gpu_check.property("gpu_kind") == "directml"
-    assert w.use_gpu_check.isHidden() is True  # 実効CPUなのにON表示にしない
+    assert w.use_gpu_check.isHidden() is False
+    assert w.use_gpu_check.isChecked() is False
     w.close()
 
 
@@ -666,3 +664,164 @@ def test_gpu_checkbox_kind_prefers_nvidia_smi_over_vendor(monkeypatch, tmp_path)
     w = _mw_ready()
     assert w.use_gpu_check.property("gpu_kind") == "cuda"
     w.close()
+
+class _GpuConfirmBox:
+    """Fake QMessageBox for the GPU checkbox download confirmation."""
+    instances: ClassVar[list] = []
+    choose_download = True
+    Icon = QMessageBox.Icon
+    ButtonRole = QMessageBox.ButtonRole
+
+    def __init__(self, parent=None):
+        self.buttons = []
+        self.text = ""
+        self.title = ""
+        _GpuConfirmBox.instances.append(self)
+
+    def setIcon(self, icon):
+        pass
+
+    def setWindowTitle(self, title):
+        self.title = title
+
+    def setText(self, text):
+        self.text = text
+
+    def addButton(self, label, role):
+        btn = object()
+        self.buttons.append((label, btn))
+        return btn
+
+    def exec(self):
+        pass
+
+    def clickedButton(self):
+        return self.buttons[0][1] if _GpuConfirmBox.choose_download else self.buttons[-1][1]
+
+    def deleteLater(self):
+        pass
+
+
+def _gpu_confirm_fixture(monkeypatch):
+    _GpuConfirmBox.instances = []
+    _GpuConfirmBox.choose_download = True
+    import main_window as MW
+    monkeypatch.setattr(MW, "QMessageBox", _GpuConfirmBox)
+
+
+def test_gpu_checkbox_missing_components_decline_unchecks_without_download(monkeypatch, tmp_path):
+    from tagger_engine import providers as OP
+
+    monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: False)
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = auto\n", encoding="utf-8")
+    _gpu_confirm_fixture(monkeypatch)
+    _GpuConfirmBox.choose_download = False
+    import main_window as MW
+    downloads = []
+    monkeypatch.setattr(
+        MW.MainWindow, "_start_gpu_runtime_download",
+        lambda self, kind="cuda": downloads.append(kind))
+    w = _mw_ready()
+    try:
+        assert w.use_gpu_check.isHidden() is False
+        assert w.use_gpu_check.isChecked() is False
+        w.use_gpu_check.setChecked(True)
+        assert len(_GpuConfirmBox.instances) == 1
+        box = _GpuConfirmBox.instances[0]
+        assert box.text == w.locale_manager.get_string("Gpu", "Checkbox_Download_Body")
+        assert w.use_gpu_check.isChecked() is False
+        assert w.settings.behavior.onnx_device == "auto"
+        assert downloads == []
+    finally:
+        w.close()
+
+
+def test_gpu_checkbox_missing_components_accept_runs_download_and_rolls_back_on_failure(
+        monkeypatch, tmp_path):
+    from tagger_engine import providers as OP
+
+    ready = {"ok": False}
+    monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: ready["ok"])
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = auto\n", encoding="utf-8")
+    _gpu_confirm_fixture(monkeypatch)
+    import main_window as MW
+    downloads = []
+    monkeypatch.setattr(
+        MW.MainWindow, "_start_gpu_runtime_download",
+        lambda self, kind="cuda": downloads.append(kind))
+    w = _mw_ready()
+    try:
+        saved = []
+        monkeypatch.setattr(w, "save_current_config", lambda: saved.append(True))
+        monkeypatch.setattr(w._startup, "_on_gpu_runtime_finished", lambda ok: None)
+        assert w.use_gpu_check.isChecked() is False
+        w.use_gpu_check.setChecked(True)
+        assert len(_GpuConfirmBox.instances) == 1
+        assert downloads == [w._gpu_checkbox_kind()]
+        assert w.settings.behavior.onnx_device == w._gpu_checkbox_kind()
+        assert w.use_gpu_check.isChecked() is True
+        assert saved
+
+        # Download failure/cancel restores the previous setting and unchecks.
+        w._on_gpu_runtime_finished(False)
+        assert w.settings.behavior.onnx_device == "auto"
+        assert w.use_gpu_check.isChecked() is False
+    finally:
+        w.close()
+
+
+def test_gpu_checkbox_installed_components_toggle_without_prompt(monkeypatch, tmp_path):
+    from tagger_engine import providers as OP
+
+    monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: True)
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = cpu\n", encoding="utf-8")
+
+    class _NoBox:
+        def __init__(self, *a, **k):
+            raise AssertionError("installed components must not show the download prompt")
+
+    import main_window as MW
+    monkeypatch.setattr(MW, "QMessageBox", _NoBox)
+    downloads = []
+    monkeypatch.setattr(
+        MW.MainWindow, "_start_gpu_runtime_download",
+        lambda self, kind="cuda": downloads.append(kind))
+    w = _mw_ready()
+    try:
+        saved = []
+        monkeypatch.setattr(w, "save_current_config", lambda: saved.append(True))
+        assert w.use_gpu_check.isHidden() is False
+        assert w.use_gpu_check.isChecked() is False
+        w.use_gpu_check.setChecked(True)
+        kind = w._gpu_checkbox_kind()
+        assert w.settings.behavior.onnx_device == kind
+        assert saved == [True]
+        assert downloads == []
+        assert w.use_gpu_check.isChecked() is True
+
+        w.use_gpu_check.setChecked(False)
+        assert w.settings.behavior.onnx_device == "cpu"
+        assert saved == [True, True]
+        assert downloads == []
+    finally:
+        w.close()
+
+
+def test_gpu_checkbox_reflects_components_installed_by_startup_prompt(monkeypatch, tmp_path):
+    from tagger_engine import providers as OP
+
+    ready = {"ok": False}
+    monkeypatch.setattr(OP, "gpu_runtime_ready", lambda *a, **k: ready["ok"])
+    (tmp_path / "config.ini").write_text("[Behavior]\nonnx_device = auto\n", encoding="utf-8")
+    w = _mw_ready()
+    try:
+        assert w.use_gpu_check.isChecked() is False
+        # The startup prompt installs the components (e.g. next launch or sync).
+        ready["ok"] = True
+        monkeypatch.setattr(w._startup, "_on_gpu_runtime_finished", lambda ok: None)
+        w._on_gpu_runtime_finished(True)
+        assert w.use_gpu_check.isChecked() is True
+        assert w.settings.behavior.onnx_device == "auto"
+    finally:
+        w.close()
+

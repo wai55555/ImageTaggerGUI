@@ -443,6 +443,8 @@ class MainWindow(QMainWindow):
         # calibration (even if the input folder changed while cancelling).
         self._calibration_pending_snapshot = None
         self._pending_start_snapshot = None
+        # GPU checkbox download flow: (kind, previous onnx_device) while waiting.
+        self._gpu_checkbox_pending_download: tuple[str, str] | None = None
         
         self.tag_translation_map: dict[str, list[str]] = {}
         # REQ-4.7 / R31-1: 翻訳 CSV の「正本」が現れたかを判定するためのスタンプ。
@@ -756,7 +758,20 @@ class MainWindow(QMainWindow):
 
     @Slot(bool)
     def _on_gpu_runtime_finished(self, ok: bool):
-        return self._startup._on_gpu_runtime_finished(ok)
+        result = self._startup._on_gpu_runtime_finished(ok)
+        pending = self._gpu_checkbox_pending_download
+        self._gpu_checkbox_pending_download = None
+        if pending is not None and not ok:
+            _kind, previous = pending
+            if self.settings.behavior.onnx_device != previous:
+                self.settings.behavior.onnx_device = previous
+                self.save_current_config()
+                write_debug_log(
+                    f"use_gpu download failed/cancelled; restored onnx_device={previous}")
+            self._set_gpu_checkbox_silent(False)
+            return result
+        self._sync_gpu_checkbox_with_runtime()
+        return result
 
     def _apply_image_list_selection_style(self):
         """ダークモード時にファイルリストの選択色を見やすい色に上書きする。"""
@@ -1202,19 +1217,25 @@ class MainWindow(QMainWindow):
         # カテゴリ既定値や captioner の既定タスクを再シード＆永続化しない（R33-1）。
         self._model_mode.on_model_changed(self._current_model_entry(), seed_defaults=False)
 
-    def _on_use_gpu_toggled(self, checked: bool):
-        """タガーの実行プロバイダーをGPU(CUDA)/CPUで切り替える。「VLM接続を使う」行の
-        右端にあるチェックボックスで、GPUが実際に使える（ビルド対応＋コンポーネント
-        導入済み）場合のみ表示される（ui_main_window._create_input_group）。
+    @staticmethod
+    def _gpu_components_ready_for_kind(kind: str) -> bool:
+        """Whether the installed runtime components can provide ``kind``."""
+        try:
+            from tagger_engine import providers as OP
 
-        ONでその種別（cuda/directml。種別はチェックボックスの gpu_kind プロパティ、
-        無ければ現在の設定値）で、OFFで`cpu`を`config.ini [Behavior] onnx_device`に書く。
-        起動時に既にプロセスへpreload済みなので、次回のタグ付け実行から即座に反映
-        される（アプリ再起動が要るのはGPUコンポーネントの初回導入直後だけ）。
-        `auto`のまま一度もこのチェックボックスに触れていないユーザーの設定は、
-        toggled シグナルが発火しない限り上書きしない（ui_main_window 側で
-        setChecked() を toggled.connect() より先に呼んでいるのはこのため）。"""
-        checked = bool(checked)
+            if kind == "cuda":
+                import onnxruntime
+
+                if "CUDAExecutionProvider" not in set(onnxruntime.get_available_providers()):
+                    return False
+                return bool(OP.gpu_runtime_ready(provider_name="CUDAExecutionProvider"))
+            if kind == "directml":
+                return bool(OP.gpu_runtime_ready(provider_name="DmlExecutionProvider"))
+        except Exception as exc:  # noqa: BLE001 - probe failures mean unavailable
+            write_debug_log(f"gpu: component readiness probe failed for {kind!r}: {exc!r}")
+        return False
+
+    def _gpu_checkbox_kind(self) -> str:
         kind = ""
         try:
             kind = str(self.use_gpu_check.property("gpu_kind") or "")
@@ -1223,25 +1244,95 @@ class MainWindow(QMainWindow):
         if kind not in ("cuda", "directml"):
             current = str(self.settings.behavior.onnx_device or "").lower()
             kind = current if current in ("cuda", "directml") else "cuda"
-        new_device = kind if checked else "cpu"
+        return kind
+
+    def _set_gpu_checkbox_silent(self, checked: bool) -> None:
+        try:
+            self.use_gpu_check.blockSignals(True)
+            try:
+                self.use_gpu_check.setChecked(bool(checked))
+            finally:
+                self.use_gpu_check.blockSignals(False)
+        except (AttributeError, RuntimeError):
+            pass
+
+    def _sync_gpu_checkbox_with_runtime(self) -> None:
+        try:
+            checkbox = self.use_gpu_check
+            if not hasattr(checkbox, "isChecked"):
+                return
+            kind = self._gpu_checkbox_kind()
+            device = str(self.settings.behavior.onnx_device or "auto").lower()
+            desired = bool(
+                device != "cpu" and self._gpu_components_ready_for_kind(kind))
+            if checkbox.isChecked() != desired:
+                self._set_gpu_checkbox_silent(desired)
+        except (AttributeError, RuntimeError):
+            pass
+
+    def _confirm_gpu_component_download(self, _kind: str) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(self.locale_manager.get_string(
+            "Gpu", "Checkbox_Download_Title"))
+        box.setText(self.locale_manager.get_string(
+            "Gpu", "Checkbox_Download_Body"))
+        download_btn = box.addButton(
+            self.locale_manager.get_string("Gpu", "Prompt_Download"),
+            QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(
+            self.locale_manager.get_string("Gpu", "Download_Cancel"),
+            QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        accepted = box.clickedButton() is download_btn
+        box.deleteLater()
+        return accepted
+
+    def _apply_gpu_device_choice(self, new_device: str, *, checked: bool) -> None:
         if new_device == self.settings.behavior.onnx_device:
             return
         self.settings.behavior.onnx_device = new_device
         self.save_current_config()
         write_debug_log(f"use_gpu -> {checked} (onnx_device={new_device})")
+        if not checked:
+            return
         # 種別切替（コア差し替えが要る）は再起動するまで効かないことを表示する。
-        if checked:
-            try:
-                from tagger_engine import providers as _op_prepared
+        try:
+            from tagger_engine import providers as _op_prepared
 
-                _prepared_kind = _op_prepared._prepared_kind_state()
-            except (ImportError, AttributeError):
-                _prepared_kind = None
-            # cpu起動時は _prepared_kind が None（差し替え未実施）なので、
-            # そのままONにしてもコア差し替えが走らない＝再起動が必要、と案内する。
-            if _prepared_kind != kind:
-                self.update_log(self.locale_manager.get_string(
-                    "Gpu", "Runtime_Kind_Restart_Log", kind=kind), "orange")
+            _prepared_kind = _op_prepared._prepared_kind_state()
+        except (ImportError, AttributeError):
+            _prepared_kind = None
+        # cpu起動時は _prepared_kind が None（差し替え未実施）なので、
+        # そのままONにしてもコア差し替えが走らない＝再起動が必要、と案内する。
+        if _prepared_kind != new_device:
+            self.update_log(self.locale_manager.get_string(
+                "Gpu", "Runtime_Kind_Restart_Log", kind=new_device), "orange")
+
+    def _on_use_gpu_toggled(self, checked: bool):
+        """GPU利用チェックボックスの ON/OFF を設定へ反映する。
+
+        ON 時に GPU コンポーネントが未導入ならダウンロード確認を出し、承諾で
+        既存のダウンロード経路へ進む。拒否時はチェックを外した状態へ戻す。
+        OFF は従来どおり onnx_device を cpu にして保存する。
+        """
+        checked = bool(checked)
+        kind = self._gpu_checkbox_kind()
+        if not checked:
+            self._gpu_checkbox_pending_download = None
+            self._apply_gpu_device_choice("cpu", checked=False)
+            return
+        if not self._gpu_components_ready_for_kind(kind):
+            if not self._confirm_gpu_component_download(kind):
+                self._set_gpu_checkbox_silent(False)
+                return
+            previous_device = str(getattr(self.settings.behavior, "onnx_device", "auto") or "auto")
+            self._gpu_checkbox_pending_download = (kind, previous_device)
+            self._apply_gpu_device_choice(kind, checked=True)
+            self._start_gpu_runtime_download(kind)
+            return
+        self._gpu_checkbox_pending_download = None
+        self._apply_gpu_device_choice(kind, checked=True)
 
     @Slot()
     def _open_vlm_settings(self):

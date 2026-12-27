@@ -225,11 +225,9 @@ class Ui_MainWindow:
         # まとめて設定する(このため _vlm_on を main_window へ一時保存しておく)。
         main_window._initial_vlm_visible = _vlm_on  # type: ignore
 
-        # GPU/CPU トグル（同じ行の右端）。その種別の実行系が実際に使える場合、
-        # つまり対応EP入りのビルドかつその種別のGPUコンポーネント導入済みの
-        # 場合だけ表示する — 使えない選択肢は見せない。判定は起動時1回のみ（GPU
-        # コンポーネントの導入自体がアプリ再起動を要求する既存仕様と揃える）。
-        # 種別はチェックボックスのプロパティに保持し、ON時の保存値に使う
+        # GPU/CPU トグル（同じ行の右端）。GPU 経路の有無にかかわらず常時表示し、
+        # ON 時にコンポーネント未導入ならダウンロード確認へ進む（判定は操作時）。
+        # 種別はチェックボックスのプロパティに保持し、ON 時の保存値に使う
         # （CUDA前提で書くと DirectML 利用者の設定が cuda に化ける）。
         main_window.use_gpu_check = QCheckBox(
             main_window.locale_manager.get_string("Gpu", "Use_Gpu_Checkbox"))
@@ -238,24 +236,16 @@ class Ui_MainWindow:
         gpu_kind = "cuda"
         gpu_usable = False
         try:
-            import onnxruntime
             from tagger_engine import providers as _op_for_route
+
             _device_pref = main_window.settings.behavior.onnx_device
-            _available = set(onnxruntime.get_available_providers())
-            _cuda_usable = bool("CUDAExecutionProvider" in _available
-                                and _op_for_route.gpu_runtime_ready(
-                                    provider_name="CUDAExecutionProvider"))
-            # DirectMLは「コンポーネント導入済み」も表示条件にする: cpu設定で
-            # 起動すると原本コア復元によりEPが消え、EP条件だけではトグル自体が
-            # 消えてGUIから再有効化できなくなる。ONにすれば次回起動でコアが差し替わる。
-            _dml_usable = bool(_op_for_route.gpu_runtime_ready(
-                                   provider_name="DmlExecutionProvider"))
+            _cuda_usable = main_window._gpu_components_ready_for_kind("cuda")
+            # DirectMLは「コンポーネント導入済み」も判定に含める: cpu設定で
+            # 起動すると原本コア復元によりEPが消え、EP条件だけでは判定できない。
+            _dml_usable = main_window._gpu_components_ready_for_kind("directml")
             # 種別は route 基準（明示設定→列挙ベンダー→route判定）。usable は
-            # 表示可否の判定にだけ使い、両種別導入済みでも route と違う種別を
+            # チェック初期状態の判定にだけ使い、両種別導入済みでも route と違う種別を
             # 既定にしない（OFF→ONで auto が意図しない明示種別に化けるため）。
-            # 列挙証拠が無いときだけ usable な種別へフォールバックする。
-            # 表示条件も route 種別に結び付け、他種別だけusableな状態で
-            # 「チェック済み表示なのに実効CPU」の食い違いを作らない。
             # 証拠階層はセッション・提案側と一本化する: resolve_runtime_route が
             # 明示指定→nvidia-smi→列挙ベンダーの順で判定する（列挙がNVIDIAを
             # 取りこぼす環境でも実効routeと種別が食い違わない）。cpu設定時は
@@ -278,14 +268,18 @@ class Ui_MainWindow:
         except Exception as _route_error:
             write_debug_log(f"ui_main_window: runtime route probe failed: {_route_error!r}")
         main_window.use_gpu_check.setProperty("gpu_kind", gpu_kind)
-        # setChecked() before connecting toggled: matches use_vlm_check above -
-        # otherwise this fires _on_use_gpu_toggled during construction and can
-        # collapse an "auto" onnx_device setting to "cuda"/"cpu" unasked.
-        main_window.use_gpu_check.setChecked(main_window.settings.behavior.onnx_device != "cpu")
+        # Components not installed -> show unchecked so checking ON triggers the
+        # download confirmation flow; installed + enabled GPU -> checked.
+        # setChecked() before connecting toggled so construction never fires the
+        # handler (and never collapses "auto" unasked).
+        initial_checked = bool(
+            str(getattr(main_window.settings.behavior, "onnx_device", "auto") or "").lower() != "cpu"
+            and gpu_usable)
+        main_window.use_gpu_check.setChecked(initial_checked)
         main_window.use_gpu_check.toggled.connect(main_window._on_use_gpu_toggled)  # type: ignore
         vlm_row.addWidget(main_window.use_gpu_check)
         # setVisible(True) はここでは呼ばない(理由は上のvlm_settings_button等と同じ)。
-        main_window._initial_gpu_visible = gpu_usable  # type: ignore
+        main_window._initial_gpu_visible = True  # type: ignore
 
         layout.addLayout(vlm_row)
         return group
